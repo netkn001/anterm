@@ -271,8 +271,17 @@ impl From<TranscriptBatch> for FfiTranscriptBatch {
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiReflowSpan {
+    pub text: String,
+    pub fg_rgba: u32,
+    pub bg_rgba: u32,
+    pub style: u16,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiReflowLine {
     pub text: String,
+    pub spans: Vec<FfiReflowSpan>,
     pub is_wrapped_continuation: bool,
     pub row_index: u32,
 }
@@ -324,6 +333,7 @@ pub enum FfiWorkspaceEventKind {
     LayoutChanged,
     AgentStatusChanged,
     PaneExited,
+    Disconnected,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

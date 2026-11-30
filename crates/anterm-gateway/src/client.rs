@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anterm_core::daemon::control::{
     ControlClientMsg, ControlEvent, ControlHello, ControlHelloOk, ControlReply, ControlRequest,
@@ -66,11 +67,13 @@ impl GatewayClient {
             &bundle.lan_addrs,
             bundle.relay_url.as_deref(),
         )?;
-        let conn = self
-            .endpoint
-            .connect(addr, GATEWAY_ALPN)
-            .await
-            .map_err(|e| anyhow::anyhow!("pair connect failed: {e}"))?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(12),
+            self.endpoint.connect(addr, GATEWAY_ALPN),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("pair connect timed out after 12s"))?
+        .map_err(|e| anyhow::anyhow!("pair connect failed: {e}"))?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -91,11 +94,13 @@ impl GatewayClient {
         relay_url: Option<&str>,
     ) -> anyhow::Result<GatewayConnection> {
         let addr = build_endpoint_addr(node_id, lan_addrs, relay_url)?;
-        let conn = self
-            .endpoint
-            .connect(addr, GATEWAY_ALPN)
-            .await
-            .map_err(|e| anyhow::anyhow!("gateway connect failed: {e}"))?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(12),
+            self.endpoint.connect(addr, GATEWAY_ALPN),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("gateway connect timed out after 12s"))?
+        .map_err(|e| anyhow::anyhow!("gateway connect failed: {e}"))?;
         Ok(GatewayConnection { conn })
     }
 
@@ -113,6 +118,14 @@ pub struct GatewayConnection {
 impl GatewayConnection {
     pub fn remote_node_id(&self) -> String {
         self.conn.remote_id().to_string()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    pub fn close_reason(&self) -> Option<String> {
+        self.conn.close_reason().map(|e| e.to_string())
     }
 
     /// Open a raw bidirectional control stream (`StreamKind::Control`).
@@ -251,6 +264,7 @@ pub struct GatewayControlClient {
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, PendingReply>>>,
     events_rx: Mutex<mpsc::UnboundedReceiver<ControlEvent>>,
+    closed: Arc<AtomicBool>,
     io_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -261,17 +275,23 @@ impl GatewayControlClient {
         device_name: &str,
     ) -> anyhow::Result<Self> {
         let hello = ControlHello::host_rpc("", device_name);
-        write_control_frame(&mut send, &ControlClientMsg::Hello(hello)).await?;
-        let hello_ok = match read_control_frame(&mut recv).await? {
-            ControlServerMsg::HelloOk(ok) => ok,
-            other => anyhow::bail!("expected ControlServerMsg::HelloOk, got {other:?}"),
-        };
+        let hello_ok = tokio::time::timeout(Duration::from_secs(10), async {
+            write_control_frame(&mut send, &ControlClientMsg::Hello(hello)).await?;
+            match read_control_frame(&mut recv).await? {
+                ControlServerMsg::HelloOk(ok) => Ok(ok),
+                other => anyhow::bail!("expected ControlServerMsg::HelloOk, got {other:?}"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("control handshake timed out"))??;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
         let pending: Arc<Mutex<HashMap<u64, PendingReply>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_bg = Arc::clone(&pending);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = Arc::clone(&closed);
 
         let handle = tokio::spawn(async move {
             let write_loop = async {
@@ -306,15 +326,17 @@ impl GatewayControlClient {
                         ControlServerMsg::HelloOk(_) => {}
                     }
                 }
-                let mut map = pending_bg.lock().await;
-                for (_, tx) in map.drain() {
-                    let _ = tx.send(Err(anyhow::anyhow!("control stream closed")));
-                }
             };
 
             tokio::select! {
                 _ = write_loop => {}
                 _ = read_loop => {}
+            }
+
+            closed_bg.store(true, Ordering::Release);
+            let mut map = pending_bg.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("control stream closed")));
             }
         });
 
@@ -324,6 +346,7 @@ impl GatewayControlClient {
             out_tx,
             pending,
             events_rx: Mutex::new(ev_rx),
+            closed,
             io_task: Mutex::new(Some(handle)),
         })
     }
@@ -332,8 +355,21 @@ impl GatewayControlClient {
         &self.hello_ok
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub async fn request(&self, req: ControlRequest) -> anyhow::Result<ReplyOk> {
-        let (ok, _) = self.call_internal(req, None).await?;
+        let (ok, _) = self.call_internal(req, None, Duration::from_secs(10)).await?;
+        Ok(ok)
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        req: ControlRequest,
+        timeout: Duration,
+    ) -> anyhow::Result<ReplyOk> {
+        let (ok, _) = self.call_internal(req, None, timeout).await?;
         Ok(ok)
     }
 
@@ -341,7 +377,7 @@ impl GatewayControlClient {
         &self,
         req: ControlRequest,
     ) -> anyhow::Result<(ReplyOk, Vec<u8>)> {
-        self.call_internal(req, None).await
+        self.call_internal(req, None, Duration::from_secs(15)).await
     }
 
     pub async fn request_with_blob(
@@ -349,7 +385,7 @@ impl GatewayControlClient {
         req: ControlRequest,
         blob: Vec<u8>,
     ) -> anyhow::Result<(ReplyOk, Vec<u8>)> {
-        self.call_internal(req, Some(blob)).await
+        self.call_internal(req, Some(blob), Duration::from_secs(20)).await
     }
 
     pub async fn next_event(&self) -> Option<ControlEvent> {
@@ -357,6 +393,7 @@ impl GatewayControlClient {
     }
 
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(handle) = self.io_task.lock().await.take() {
             handle.abort();
         }
@@ -366,7 +403,11 @@ impl GatewayControlClient {
         &self,
         req: ControlRequest,
         blob: Option<Vec<u8>>,
+        timeout: Duration,
     ) -> anyhow::Result<(ReplyOk, Vec<u8>)> {
+        if self.is_closed() {
+            anyhow::bail!("control stream closed");
+        }
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = match blob {
             Some(blob) => ControlClientMsg::RequestBlob { req_id, req, blob },
@@ -377,10 +418,24 @@ impl GatewayControlClient {
         self.pending.lock().await.insert(req_id, tx);
         if self.out_tx.send(encoded).is_err() {
             self.pending.lock().await.remove(&req_id);
+            self.closed.store(true, Ordering::Release);
             anyhow::bail!("control stream closed");
         }
-        rx.await
-            .map_err(|_| anyhow::anyhow!("control stream dropped before reply"))?
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                self.closed.store(true, Ordering::Release);
+                anyhow::bail!("control stream dropped before reply")
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&req_id);
+                self.closed.store(true, Ordering::Release);
+                if let Some(handle) = self.io_task.lock().await.take() {
+                    handle.abort();
+                }
+                anyhow::bail!("control request timed out")
+            }
+        }
     }
 }
 

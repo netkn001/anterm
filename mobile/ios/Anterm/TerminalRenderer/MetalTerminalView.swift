@@ -25,6 +25,21 @@ struct DecodedPackedCell {
     let style: UInt16
 }
 
+private enum CellStyleFlag {
+    static let bold: UInt16 = 1 << 0
+    static let underline: UInt16 = 1 << 2
+    static let dim: UInt16 = 1 << 4
+    static let inverse: UInt16 = 1 << 5
+    static let wideChar: UInt16 = 1 << 6
+    static let wideCharSpacer: UInt16 = 1 << 7
+}
+
+private struct GlyphCacheKey: Hashable {
+    let codepoint: UInt32
+    let bold: Bool
+    let wide: Bool
+}
+
 private struct MetalCellInstance {
     var origin: SIMD2<Float>
     var size: SIMD2<Float>
@@ -46,8 +61,33 @@ private struct ViewportUniforms {
     var _pad2: Float = 0
 }
 
+/// MTKView subclass that keeps `drawableSize` strictly synchronized with
+/// `bounds * contentScaleFactor` across portrait↔landscape rotations and keyboard
+/// resizes without stretching the previous orientation's Metal framebuffer.
+final class TerminalMTKView: MTKView {
+    var onDrawableSizeChanged: ((CGSize) -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        if contentScaleFactor != scale {
+            contentScaleFactor = scale
+        }
+        let targetW = max(1, (bounds.width * scale).rounded())
+        let targetH = max(1, (bounds.height * scale).rounded())
+        let targetSize = CGSize(width: targetW, height: targetH)
+        if drawableSize != targetSize {
+            drawableSize = targetSize
+            onDrawableSizeChanged?(targetSize)
+            setNeedsDisplay()
+        }
+    }
+}
+
 /// Native 120Hz Metal terminal renderer consuming Rust's packed 16-byte/cell frame buffer,
-/// with smooth pinch-to-zoom Peek scaling and pan scrollback without altering PC PTY columns.
+/// with HiDPI Retina CoreText glyph rasterization, proper CJK double-width cells,
+/// strict aspect-ratio locking across portrait/landscape rotations, focal-point
+/// pinch-to-zoom, and bounded pan/scrollback without altering PC PTY columns.
 struct MetalTerminalView: UIViewRepresentable {
     let frameBytes: Data
     var onScroll: ((Int32) -> Void)?
@@ -56,23 +96,33 @@ struct MetalTerminalView: UIViewRepresentable {
         MetalTerminalRenderer(onScroll: onScroll)
     }
 
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+    func makeUIView(context: Context) -> TerminalMTKView {
+        let view = TerminalMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
         view.enableSetNeedsDisplay = true
         view.isPaused = true
+        view.autoResizeDrawable = false
         view.framebufferOnly = true
         view.preferredFramesPerSecond = 120
+        view.contentScaleFactor = UIScreen.main.scale
+        view.contentMode = .redraw
+        view.layer.contentsGravity = .topLeft
+        view.layer.needsDisplayOnBoundsChange = true
         view.clearColor = MTLClearColor(red: 0.051, green: 0.067, blue: 0.090, alpha: 1.0)
         view.delegate = context.coordinator
+        view.onDrawableSizeChanged = { [weak coordinator = context.coordinator] size in
+            coordinator?.handleDrawableSizeChanged(size)
+        }
 
         let pinch = UIPinchGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handlePinch(_:))
         )
+        pinch.delegate = context.coordinator
         let pan = UIPanGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handlePan(_:))
         )
+        pan.delegate = context.coordinator
         let doubleTap = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handleDoubleTap(_:))
@@ -87,7 +137,7 @@ struct MetalTerminalView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: MTKView, context: Context) {
+    func updateUIView(_ uiView: TerminalMTKView, context: Context) {
         context.coordinator.onScroll = onScroll
         context.coordinator.applyFrame(frameBytes, view: uiView)
     }
@@ -118,6 +168,7 @@ struct ViewportUniforms {
 struct VertexOut {
     float4 position [[position]];
     float2 uv;
+    float2 cellFrac;
     float4 bgColor;
     float4 fgColor;
     uint flags;
@@ -148,6 +199,7 @@ vertex VertexOut terminal_cell_vertex(
     VertexOut out;
     out.position = float4(ndc, 0.0, 1.0);
     out.uv = cell.uvRect.xy + corner * cell.uvRect.zw;
+    out.cellFrac = corner;
     out.bgColor = cell.bgColor;
     out.fgColor = cell.fgColor;
     out.flags = cell.flags;
@@ -163,11 +215,15 @@ fragment float4 terminal_cell_fragment(
     if ((in.flags & 1u) != 0u) {
         alpha = glyphAtlas.sample(glyphSampler, in.uv).r;
     }
+    // Underline rendering (flag bit 1)
+    if ((in.flags & 2u) != 0u && in.cellFrac.y >= 0.90 && in.cellFrac.y <= 0.97) {
+        alpha = max(alpha, 0.85);
+    }
     return mix(in.bgColor, in.fgColor, alpha);
 }
 """
 
-final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
+final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognizerDelegate {
     var onScroll: ((Int32) -> Void)?
 
     private weak var hostView: MTKView?
@@ -186,35 +242,112 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
 
     private var zoomScale: Float = 1.0
     private var panOffset: SIMD2<Float> = .zero
+    private var followBottom: Bool = true
+    private var lastDrawableSize: CGSize = .zero
     private var scrollAccumulator: CGFloat = 0
 
-    private let atlasDim: Int = 1024
-    private let cellPxW: Int = 16
-    private let cellPxH: Int = 32
-    private var glyphMap: [UInt32: SIMD4<Float>] = [:]
-    private var nextAtlasSlot: Int = 0
+    // HiDPI Retina glyph atlas (2048x2048 r8Unorm = 4 MB VRAM):
+    // 40x80 single-width and 80x80 double-width slots remain razor-sharp even at 3.5x zoom.
+    private let atlasDim: Int = 2048
+    private let cellPxW: Int = 40
+    private let cellPxH: Int = 80
+    private let slotPadding: Int = 2
+    private var atlasCursorX: Int = 0
+    private var atlasCursorY: Int = 0
+    private var glyphMap: [GlyphCacheKey: SIMD4<Float>] = [:]
+
+    private lazy var regularFont: CTFont = CTFontCreateWithName("Menlo-Regular" as CFString, 52, nil)
+    private lazy var boldFont: CTFont = CTFontCreateWithName("Menlo-Bold" as CFString, 52, nil)
 
     init(onScroll: ((Int32) -> Void)?) {
         self.onScroll = onScroll
     }
 
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        let isPinchOrPanA = gestureRecognizer is UIPinchGestureRecognizer || gestureRecognizer is UIPanGestureRecognizer
+        let isPinchOrPanB = otherGestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPanGestureRecognizer
+        return isPinchOrPanA && isPinchOrPanB
+    }
+
     @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
-        let next = zoomScale * Float(recognizer.scale)
-        zoomScale = min(max(next, 0.75), 3.0)
-        if zoomScale <= 1.02 {
-            panOffset = .zero
-        }
+        guard let view = hostView else { return }
+        let oldZoom = zoomScale
+        let newZoom = min(max(oldZoom * Float(recognizer.scale), 1.0), 4.0)
         recognizer.scale = 1.0
-        hostView?.setNeedsDisplay()
+
+        guard newZoom != oldZoom else { return }
+
+        // Zoom cleanly around the user's pinch focal point in drawable pixels.
+        let scaleFactor = Float(view.contentScaleFactor)
+        let loc = recognizer.location(in: view)
+        let anchor = SIMD2<Float>(Float(loc.x) * scaleFactor, Float(loc.y) * scaleFactor)
+        let ratio = newZoom / oldZoom
+        panOffset = anchor - (anchor - panOffset) * ratio
+        zoomScale = newZoom
+
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        if zoomScale <= 1.01 {
+            zoomScale = 1.0
+            panOffset.x = 0
+            followBottom = true
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else {
+            followBottom = false
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+        }
+        view.setNeedsDisplay()
     }
 
     @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard let view = hostView else { return }
         let translation = recognizer.translation(in: view)
         let scaleFactor = Float(view.contentScaleFactor)
-        if zoomScale > 1.05 {
-            panOffset.x = min(0, panOffset.x + Float(translation.x) * scaleFactor)
-            panOffset.y = min(0, panOffset.y + Float(translation.y) * scaleFactor)
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        let (_, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
+        let contentH = cellH * Float(rows) * zoomScale
+        let minY = min(0, drawableH - contentH)
+
+        if zoomScale > 1.01 {
+            followBottom = false
+            panOffset.x += Float(translation.x) * scaleFactor
+            panOffset.y += Float(translation.y) * scaleFactor
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+            recognizer.setTranslation(.zero, in: view)
+            view.setNeedsDisplay()
+        } else if minY < -1.0 {
+            // In landscape (or when keyboard is open), content height exceeds viewport height
+            // because cell aspect ratio is strictly preserved. Pan smoothly over the local
+            // rows first, and seamlessly overflow top/bottom drags into terminal scrollback.
+            let dyPx = Float(translation.y) * scaleFactor
+            let proposedY = panOffset.y + dyPx
+            var overflowPts: CGFloat = 0
+            if proposedY > 0 {
+                panOffset.y = 0
+                overflowPts = CGFloat(proposedY / max(scaleFactor, 1.0))
+            } else if proposedY < minY {
+                panOffset.y = minY
+                overflowPts = CGFloat((proposedY - minY) / max(scaleFactor, 1.0))
+            } else {
+                panOffset.y = proposedY
+            }
+            panOffset.x = 0
+            let bottomTarget = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+            followBottom = panOffset.y <= bottomTarget + 4.0
+
+            if overflowPts != 0 {
+                scrollAccumulator += overflowPts
+                let lineStep: CGFloat = 18
+                let lines = Int32(scrollAccumulator / lineStep)
+                if lines != 0 {
+                    scrollAccumulator -= CGFloat(lines) * lineStep
+                    onScroll?(lines)
+                }
+            }
             recognizer.setTranslation(.zero, in: view)
             view.setNeedsDisplay()
         } else {
@@ -231,8 +364,83 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
 
     @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
         zoomScale = 1.0
-        panOffset = .zero
-        hostView?.setNeedsDisplay()
+        followBottom = true
+        panOffset.x = 0
+        if let view = hostView {
+            let drawableW = Float(view.drawableSize.width)
+            let drawableH = Float(view.drawableSize.height)
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+            view.setNeedsDisplay()
+        } else {
+            panOffset = .zero
+        }
+    }
+
+    /// Always lock `cellH / cellW == cellPxH / cellPxW` (exact 1:2 glyph atlas ratio)
+    /// so rotating portrait↔landscape or opening the keyboard never stretches or squashes text.
+    private func cellDimensions(drawableW: Float, drawableH: Float) -> (cellW: Float, cellH: Float) {
+        let aspect = Float(cellPxH) / Float(cellPxW)
+        let rawCellW = drawableW / Float(max(cols, 1))
+        let cellW = min(rawCellW, Float(cellPxW))
+        let cellH = cellW * aspect
+        return (cellW, cellH)
+    }
+
+    /// Computes the vertical pan offset that keeps the cursor and latest non-blank row
+    /// visible when the aspect-locked grid is taller than the current viewport (e.g. landscape).
+    private func preferredBottomPanY(drawableW: Float, drawableH: Float) -> Float {
+        guard drawableW > 0, drawableH > 0 else { return 0 }
+        let (_, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
+        let contentH = cellH * Float(rows) * zoomScale
+        let minY = min(0, drawableH - contentH)
+        guard minY < 0 else { return 0 }
+
+        var lastActiveRow = min(max(cursorRow, 0), max(rows - 1, 0))
+        let defaultBg: UInt32 = 0x0D1117FF
+        outer: for r in stride(from: min(rows, grid.count) - 1, through: 0, by: -1) {
+            for cell in grid[r] {
+                if cell.codepoint > 32 || cell.bgRgba != defaultBg {
+                    lastActiveRow = max(lastActiveRow, r)
+                    break outer
+                }
+            }
+        }
+        let targetBottomPx = Float(lastActiveRow + 1) * cellH * zoomScale + cellH * 0.5
+        return max(minY, min(0, drawableH - targetBottomPx))
+    }
+
+    private func clampPanOffset(drawableW: Float, drawableH: Float) {
+        guard drawableW > 0, drawableH > 0 else { return }
+        let (cellW, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
+        let contentW = cellW * Float(cols) * zoomScale
+        let contentH = cellH * Float(rows) * zoomScale
+        let minX = min(0, drawableW - contentW)
+        let minY = min(0, drawableH - contentH)
+        panOffset.x = min(0, max(minX, panOffset.x))
+        panOffset.y = min(0, max(minY, panOffset.y))
+    }
+
+    func handleDrawableSizeChanged(_ size: CGSize) {
+        let drawableW = Float(size.width)
+        let drawableH = Float(size.height)
+        guard drawableW > 0, drawableH > 0 else { return }
+
+        let prev = lastDrawableSize
+        let orientationFlipped = prev.width > 0 && prev.height > 0
+            && ((prev.width > prev.height) != (size.width > size.height))
+        lastDrawableSize = size
+
+        if orientationFlipped {
+            zoomScale = 1.0
+            followBottom = true
+            panOffset.x = 0
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else if zoomScale <= 1.01 && followBottom {
+            panOffset.x = 0
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else {
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+        }
     }
 
     func attach(view: MTKView) {
@@ -255,8 +463,15 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
         sampDesc.magFilter = .linear
+        sampDesc.mipFilter = .notMipmapped
+        sampDesc.sAddressMode = .clampToEdge
+        sampDesc.tAddressMode = .clampToEdge
         self.samplerState = device.makeSamplerState(descriptor: sampDesc)
 
+        allocateAtlas(device: device)
+    }
+
+    private func allocateAtlas(device: MTLDevice) {
         let texDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm,
             width: atlasDim,
@@ -265,14 +480,15 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         )
         texDesc.usage = [.shaderRead]
         self.atlasTexture = device.makeTexture(descriptor: texDesc)
+        self.atlasCursorX = 0
+        self.atlasCursorY = 0
+        self.glyphMap.removeAll(keepingCapacity: true)
     }
 
     func applyFrame(_ data: Data, view: MTKView) {
         guard data.count >= 24 else { return }
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
-            let revision = base.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
-            _ = revision
             let newCols = Int(base.loadUnaligned(fromByteOffset: 8, as: UInt16.self))
             let newRows = Int(base.loadUnaligned(fromByteOffset: 10, as: UInt16.self))
             let cCol = Int(base.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
@@ -318,10 +534,19 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 offset += rowBytes
             }
         }
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        if zoomScale <= 1.01 && followBottom {
+            panOffset.x = 0
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else {
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+        }
         view.setNeedsDisplay()
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        handleDrawableSizeChanged(size)
         view.setNeedsDisplay()
     }
 
@@ -329,19 +554,35 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         guard let device,
               let queue = commandQueue,
               let pipeline = pipelineState,
-              let atlas = atlasTexture,
+              var atlas = atlasTexture,
               let sampler = samplerState,
               let passDesc = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable else {
             return
         }
 
-        let drawableW = Float(view.drawableSize.width)
-        let drawableH = Float(view.drawableSize.height)
+        // Use the actual Metal drawable texture dimensions for THIS frame so NDC projection
+        // can never mismatch the framebuffer during portrait↔landscape rotation transitions.
+        let drawableW = Float(drawable.texture.width)
+        let drawableH = Float(drawable.texture.height)
         guard drawableW > 0, drawableH > 0, cols > 0, rows > 0 else { return }
 
-        let cellW = drawableW / Float(cols)
-        let cellH = min(drawableH / Float(rows), cellW * 2.15)
+        if zoomScale <= 1.01 && followBottom {
+            panOffset.x = 0
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else {
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+        }
+
+        let (cellW, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
+
+        // Reset the atlas proactively if it is almost full so glyphs never disappear.
+        if atlasCursorY + cellPxH + slotPadding >= atlasDim {
+            allocateAtlas(device: device)
+            if let fresh = atlasTexture {
+                atlas = fresh
+            }
+        }
 
         var instances: [MetalCellInstance] = []
         instances.reserveCapacity(cols * rows)
@@ -350,28 +591,51 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             let row = grid[r]
             for c in 0..<min(cols, row.count) {
                 let cell = row[c]
+                // Trailing half of a double-width CJK glyph is already covered by its leading wide cell.
+                if (cell.style & CellStyleFlag.wideCharSpacer) != 0 {
+                    continue
+                }
+
+                let isWide = (cell.style & CellStyleFlag.wideChar) != 0 && (c + 1 < cols)
+                let isBold = (cell.style & CellStyleFlag.bold) != 0
+                let isDim = (cell.style & CellStyleFlag.dim) != 0
+                let isUnderline = (cell.style & CellStyleFlag.underline) != 0
+
                 var fg = unpackRgba(cell.fgRgba)
                 var bg = unpackRgba(cell.bgRgba)
-                if cursorVisible && r == cursorRow && c == cursorCol {
+                if isDim {
+                    fg.x *= 0.65
+                    fg.y *= 0.65
+                    fg.z *= 0.65
+                }
+                if cursorVisible && r == cursorRow && (c == cursorCol || (isWide && c + 1 == cursorCol)) {
                     swap(&fg, &bg)
                 }
+
                 let uv: SIMD4<Float>
-                let hasGlyph: UInt32
-                if cell.codepoint > 32, let rect = glyphUV(for: cell.codepoint, texture: atlas) {
+                var cellFlags: UInt32 = isUnderline ? 2 : 0
+                if cell.codepoint > 32,
+                   let rect = glyphUV(
+                       codepoint: cell.codepoint,
+                       bold: isBold,
+                       wide: isWide,
+                       texture: atlas
+                   ) {
                     uv = rect
-                    hasGlyph = 1
+                    cellFlags |= 1
                 } else {
                     uv = .zero
-                    hasGlyph = 0
                 }
+
+                let quadW = isWide ? (cellW * 2.0) : cellW
                 instances.append(
                     MetalCellInstance(
                         origin: SIMD2<Float>(Float(c) * cellW, Float(r) * cellH),
-                        size: SIMD2<Float>(cellW, cellH),
+                        size: SIMD2<Float>(quadW, cellH),
                         bgColor: bg,
                         fgColor: fg,
                         uvRect: uv,
-                        flags: hasGlyph
+                        flags: cellFlags
                     )
                 )
             }
@@ -412,73 +676,126 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         cmdBuf.commit()
     }
 
-    private func glyphUV(for codepoint: UInt32, texture: MTLTexture) -> SIMD4<Float>? {
-        if let cached = glyphMap[codepoint] {
+    private func glyphUV(
+        codepoint: UInt32,
+        bold: Bool,
+        wide: Bool,
+        texture: MTLTexture
+    ) -> SIMD4<Float>? {
+        let key = GlyphCacheKey(codepoint: codepoint, bold: bold, wide: wide)
+        if let cached = glyphMap[key] {
             return cached
         }
         guard let scalar = UnicodeScalar(codepoint) else { return nil }
-        let slotsPerRow = atlasDim / cellPxW
-        let maxSlots = slotsPerRow * (atlasDim / cellPxH)
-        guard nextAtlasSlot < maxSlots else { return nil }
 
-        let slotX = (nextAtlasSlot % slotsPerRow) * cellPxW
-        let slotY = (nextAtlasSlot / slotsPerRow) * cellPxH
-        nextAtlasSlot += 1
+        let glyphW = wide ? (cellPxW * 2) : cellPxW
+        let glyphH = cellPxH
+        let stepW = glyphW + slotPadding
+        let stepH = glyphH + slotPadding
 
-        var bitmap = [UInt8](repeating: 0, count: cellPxW * cellPxH)
+        if atlasCursorX + stepW > atlasDim {
+            atlasCursorX = 0
+            atlasCursorY += stepH
+        }
+        guard atlasCursorY + stepH <= atlasDim else { return nil }
+
+        let slotX = atlasCursorX
+        let slotY = atlasCursorY
+        atlasCursorX += stepW
+
+        var bitmap = [UInt8](repeating: 0, count: glyphW * glyphH)
         bitmap.withUnsafeMutableBytes { ptr in
             guard let base = ptr.baseAddress,
                   let ctx = CGContext(
                       data: base,
-                      width: cellPxW,
-                      height: cellPxH,
+                      width: glyphW,
+                      height: glyphH,
                       bitsPerComponent: 8,
-                      bytesPerRow: cellPxW,
+                      bytesPerRow: glyphW,
                       space: CGColorSpaceCreateDeviceGray(),
                       bitmapInfo: CGImageAlphaInfo.none.rawValue
                   ) else {
                 return
             }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.setAllowsFontSmoothing(true)
+            ctx.setShouldSmoothFonts(true)
             ctx.setFillColor(gray: 0, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: cellPxW, height: cellPxH))
+            ctx.fill(CGRect(x: 0, y: 0, width: glyphW, height: glyphH))
             ctx.setFillColor(gray: 1, alpha: 1)
 
             // Crisp pixel-aligned lines for common box-drawing characters so TUI borders never fracture.
-            if drawBoxDrawingIfMatched(codepoint: codepoint, ctx: ctx) {
+            if drawBoxDrawingIfMatched(codepoint: codepoint, width: glyphW, height: glyphH, ctx: ctx) {
                 return
             }
 
-            let font = CTFontCreateWithName("Menlo-Regular" as CFString, 22, nil)
+            let baseFont = bold ? boldFont : regularFont
+            let textStr = String(scalar) as CFString
             let attrs: [CFString: Any] = [
-                kCTFontAttributeName: font,
+                kCTFontAttributeName: baseFont,
                 kCTForegroundColorFromContextAttributeName: true
             ]
-            let attrStr = CFAttributedStringCreate(nil, String(scalar) as CFString, attrs as CFDictionary)!
+            guard let attrStr = CFAttributedStringCreate(nil, textStr, attrs as CFDictionary) else {
+                return
+            }
             let line = CTLineCreateWithAttributedString(attrStr)
-            ctx.textPosition = CGPoint(x: 1, y: 7)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let bounds = CTLineGetImageBounds(line, ctx)
+
+            let availW = CGFloat(glyphW) - 4.0
+            let availH = CGFloat(glyphH) - 4.0
+            let measuredW = max(lineWidth, bounds.width)
+            let measuredH = max(ascent + descent, bounds.height)
+
+            // Gently scale down oversized fallback/CJK/symbol glyphs so nothing is ever clipped.
+            let scaleX = measuredW > availW && measuredW > 0 ? (availW / measuredW) : 1.0
+            let scaleY = measuredH > availH && measuredH > 0 ? (availH / measuredH) : 1.0
+            let fitScale = min(1.0, min(scaleX, scaleY))
+
+            let baseAscent = CTFontGetAscent(baseFont)
+            let baseDescent = CTFontGetDescent(baseFont)
+            let baselineY = (CGFloat(glyphH) - (baseAscent + baseDescent) * fitScale) * 0.5 + baseDescent * fitScale
+            let originX = max(2.0, (CGFloat(glyphW) - lineWidth * fitScale) * 0.5)
+
+            ctx.saveGState()
+            ctx.translateBy(x: originX, y: baselineY)
+            if fitScale < 0.999 {
+                ctx.scaleBy(x: fitScale, y: fitScale)
+            }
+            ctx.textPosition = .zero
             CTLineDraw(line, ctx)
+            ctx.restoreGState()
         }
 
-        let region = MTLRegionMake2D(slotX, slotY, cellPxW, cellPxH)
-        texture.replace(region: region, mipmapLevel: 0, withBytes: bitmap, bytesPerRow: cellPxW)
+        let region = MTLRegionMake2D(slotX, slotY, glyphW, glyphH)
+        texture.replace(region: region, mipmapLevel: 0, withBytes: bitmap, bytesPerRow: glyphW)
 
         let inv = 1.0 / Float(atlasDim)
         let uv = SIMD4<Float>(
             Float(slotX) * inv,
             Float(slotY) * inv,
-            Float(cellPxW) * inv,
-            Float(cellPxH) * inv
+            Float(glyphW) * inv,
+            Float(glyphH) * inv
         )
-        glyphMap[codepoint] = uv
+        glyphMap[key] = uv
         return uv
     }
 
-    private func drawBoxDrawingIfMatched(codepoint: UInt32, ctx: CGContext) -> Bool {
-        let w = CGFloat(cellPxW)
-        let h = CGFloat(cellPxH)
+    private func drawBoxDrawingIfMatched(
+        codepoint: UInt32,
+        width: Int,
+        height: Int,
+        ctx: CGContext
+    ) -> Bool {
+        let w = CGFloat(width)
+        let h = CGFloat(height)
         let mx = w * 0.5
         let my = h * 0.5
-        let t: CGFloat = 2.0
+        let t: CGFloat = 4.0
 
         switch codepoint {
         case 0x2500, 0x2501: // ─ ━
@@ -503,7 +820,23 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             ctx.fill(CGRect(x: 0, y: my - t * 0.5, width: mx + t * 0.5, height: t))
             ctx.fill(CGRect(x: mx - t * 0.5, y: my - t * 0.5, width: t, height: h - my + t * 0.5))
             return true
-        case 0x253C: // ┼
+        case 0x251C, 0x2523: // ├ ┣
+            ctx.fill(CGRect(x: mx - t * 0.5, y: 0, width: t, height: h))
+            ctx.fill(CGRect(x: mx - t * 0.5, y: my - t * 0.5, width: w - mx + t * 0.5, height: t))
+            return true
+        case 0x2524, 0x252B: // ┤ ┫
+            ctx.fill(CGRect(x: mx - t * 0.5, y: 0, width: t, height: h))
+            ctx.fill(CGRect(x: 0, y: my - t * 0.5, width: mx + t * 0.5, height: t))
+            return true
+        case 0x252C, 0x2533: // ┬ ┳
+            ctx.fill(CGRect(x: 0, y: my - t * 0.5, width: w, height: t))
+            ctx.fill(CGRect(x: mx - t * 0.5, y: 0, width: t, height: my + t * 0.5))
+            return true
+        case 0x2534, 0x253B: // ┴ ┻
+            ctx.fill(CGRect(x: 0, y: my - t * 0.5, width: w, height: t))
+            ctx.fill(CGRect(x: mx - t * 0.5, y: my - t * 0.5, width: t, height: h - my + t * 0.5))
+            return true
+        case 0x253C, 0x254B: // ┼ ╋
             ctx.fill(CGRect(x: 0, y: my - t * 0.5, width: w, height: t))
             ctx.fill(CGRect(x: mx - t * 0.5, y: 0, width: t, height: h))
             return true

@@ -68,6 +68,7 @@ struct PairingView: View {
                     Text("Shown in Desktop Settings → Mobile so you can tell multiple phones/iPads apart.")
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .onAppear {
                 deviceNameDraft = store.deviceName
             }

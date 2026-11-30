@@ -26,9 +26,9 @@ use tokio::sync::mpsc;
 
 use crate::types::{
     FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiMobileRole,
-    FfiPairedHost, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiRemoteRoute, FfiTabSummary,
-    FfiTranscriptBatch, FfiTranscriptEntry, FfiWorkspaceEvent, FfiWorkspaceEventKind,
-    FfiWorkspaceSnapshot, MobileError, approval_bytes, parse_cli_agent,
+    FfiPairedHost, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiReflowSpan, FfiRemoteRoute,
+    FfiTabSummary, FfiTranscriptBatch, FfiTranscriptEntry, FfiWorkspaceEvent,
+    FfiWorkspaceEventKind, FfiWorkspaceSnapshot, MobileError, approval_bytes, parse_cli_agent,
 };
 
 const DEVICE_KEY_FILE: &str = "mobile_device.key";
@@ -69,7 +69,7 @@ impl MobileClient {
         });
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(4)
             .build()
             .map_err(|e| MobileError::msg(format!("tokio runtime failed: {e}")))?;
 
@@ -249,17 +249,38 @@ pub struct MobileHostSession {
 
 impl MobileHostSession {
     fn ensure_control(&self) -> Result<Arc<GatewayControlClient>, MobileError> {
+        if !self.connected.load(Ordering::Relaxed) || self.conn.is_closed() {
+            self.connected.store(false, Ordering::Relaxed);
+            *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(MobileError::msg(
+                self.conn
+                    .close_reason()
+                    .unwrap_or_else(|| "connection closed".into()),
+            ));
+        }
         {
-            let guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.as_ref() {
-                return Ok(Arc::clone(existing));
+                if !existing.is_closed() {
+                    return Ok(Arc::clone(existing));
+                }
+                *guard = None;
             }
         }
         let conn = self.conn.clone();
         let dev = self.device_name.clone();
-        let client = self
+        let client = match self
             .rt
-            .block_on(async move { conn.open_control_client(&dev, None).await })?;
+            .block_on(async move { conn.open_control_client(&dev, None).await })
+        {
+            Ok(c) => c,
+            Err(e) => {
+                if self.conn.is_closed() {
+                    self.connected.store(false, Ordering::Relaxed);
+                }
+                return Err(e.into());
+            }
+        };
         let arc = Arc::new(client);
         let mut guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(Arc::clone(&arc));
@@ -299,14 +320,50 @@ impl MobileHostSession {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        if !self.connected.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.conn.is_closed() {
+            self.connected.store(false, Ordering::Relaxed);
+            return false;
+        }
+        if let Some(ctrl) = self.control.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && ctrl.is_closed()
+        {
+            self.connected.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Actively probe whether the E2EE QUIC connection and control stream are
+    /// still responsive (used on iOS foreground resume to detect dead/suspended
+    /// sockets quickly without waiting for a full 30s QUIC idle timeout).
+    pub fn probe_alive(&self, timeout_ms: u64) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        let Ok(ctrl) = self.ensure_control() else {
+            self.connected.store(false, Ordering::Relaxed);
+            return false;
+        };
+        let dur = Duration::from_millis(timeout_ms.clamp(300, 10_000));
+        let ok = self
+            .rt
+            .block_on(async { ctrl.request_with_timeout(ControlRequest::Routes, dur).await })
+            .is_ok();
+        if !ok {
+            self.connected.store(false, Ordering::Relaxed);
+            *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        ok
     }
 
     /// Fetch the live desktop workspace snapshot (tabs, split panes, tags,
     /// coding-agent statuses, active listening ports, and SSH/WSL routes).
     pub fn fetch_workspace(&self) -> Result<FfiWorkspaceSnapshot, MobileError> {
         let ctrl = self.ensure_control()?;
-        let (machine, agent_states, routes) = self.rt.block_on(async {
+        let (machine, agent_states, routes) = match self.rt.block_on(async {
             let machine = match ctrl.request(ControlRequest::MachineGet).await? {
                 ReplyOk::MachineTree(m) => *m,
                 other => anyhow::bail!("unexpected MachineGet reply: {other:?}"),
@@ -320,7 +377,16 @@ impl MobileHostSession {
                 _ => Vec::new(),
             };
             Ok::<_, anyhow::Error>((machine, agents, routes))
-        })?;
+        }) {
+            Ok(tuple) => tuple,
+            Err(e) => {
+                if self.conn.is_closed() || ctrl.is_closed() {
+                    self.connected.store(false, Ordering::Relaxed);
+                    *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                return Err(e.into());
+            }
+        };
 
         let mut ports_by_pane: HashMap<u64, Vec<u16>> = HashMap::new();
         for pane in machine.panes.iter().filter(|p| p.live) {
@@ -344,32 +410,80 @@ impl MobileHostSession {
     }
 
     /// Wait up to `timeout_ms` for the next live desktop control event
-    /// (`Layout`, `LayoutResync`, `AgentStatus`, or `PaneExited`).
+    /// (`Layout`, `LayoutResync`, `AgentStatus`, `PaneExited`, or `Disconnected`).
     pub fn poll_workspace_event(&self, timeout_ms: u64) -> Option<FfiWorkspaceEvent> {
-        let ctrl = self.ensure_control().ok()?;
-        let ev = self.rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), ctrl.next_event())
-                .await
-                .ok()
-                .flatten()
-        })?;
-        match ev {
-            ControlEvent::Layout { .. } | ControlEvent::LayoutResync => Some(FfiWorkspaceEvent {
-                kind: FfiWorkspaceEventKind::LayoutChanged,
+        if !self.is_connected() {
+            return Some(FfiWorkspaceEvent {
+                kind: FfiWorkspaceEventKind::Disconnected,
                 pane_id: None,
-                detail: None,
-            }),
-            ControlEvent::AgentStatus { pane_id, json } => Some(FfiWorkspaceEvent {
-                kind: FfiWorkspaceEventKind::AgentStatusChanged,
-                pane_id: Some(pane_id),
-                detail: Some(json.to_string()),
-            }),
-            ControlEvent::PaneExited { pane_id, code } => Some(FfiWorkspaceEvent {
-                kind: FfiWorkspaceEventKind::PaneExited,
-                pane_id: Some(pane_id),
-                detail: code.map(|c| format!("exit {c}")),
-            }),
-            _ => None,
+                detail: self
+                    .conn
+                    .close_reason()
+                    .or_else(|| Some("connection closed".into())),
+            });
+        }
+        let ctrl = match self.ensure_control() {
+            Ok(c) => c,
+            Err(e) => {
+                self.connected.store(false, Ordering::Relaxed);
+                return Some(FfiWorkspaceEvent {
+                    kind: FfiWorkspaceEventKind::Disconnected,
+                    pane_id: None,
+                    detail: Some(e.to_string()),
+                });
+            }
+        };
+        match self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), ctrl.next_event()).await
+        }) {
+            Ok(Some(ev)) => match ev {
+                ControlEvent::Layout { .. } | ControlEvent::LayoutResync => {
+                    Some(FfiWorkspaceEvent {
+                        kind: FfiWorkspaceEventKind::LayoutChanged,
+                        pane_id: None,
+                        detail: None,
+                    })
+                }
+                ControlEvent::AgentStatus { pane_id, json } => Some(FfiWorkspaceEvent {
+                    kind: FfiWorkspaceEventKind::AgentStatusChanged,
+                    pane_id: Some(pane_id),
+                    detail: Some(json.to_string()),
+                }),
+                ControlEvent::PaneExited { pane_id, code } => Some(FfiWorkspaceEvent {
+                    kind: FfiWorkspaceEventKind::PaneExited,
+                    pane_id: Some(pane_id),
+                    detail: code.map(|c| format!("exit {c}")),
+                }),
+                _ => None,
+            },
+            Ok(None) => {
+                // Control event stream closed cleanly or due to dead QUIC connection.
+                self.connected.store(false, Ordering::Relaxed);
+                *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Some(FfiWorkspaceEvent {
+                    kind: FfiWorkspaceEventKind::Disconnected,
+                    pane_id: None,
+                    detail: self
+                        .conn
+                        .close_reason()
+                        .or_else(|| Some("control stream closed".into())),
+                })
+            }
+            Err(_) => {
+                if self.conn.is_closed() || ctrl.is_closed() {
+                    self.connected.store(false, Ordering::Relaxed);
+                    *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Some(FfiWorkspaceEvent {
+                        kind: FfiWorkspaceEventKind::Disconnected,
+                        pane_id: None,
+                        detail: self
+                            .conn
+                            .close_reason()
+                            .or_else(|| Some("connection lost".into())),
+                    });
+                }
+                None
+            }
         }
     }
 
@@ -575,26 +689,13 @@ impl MobileHostSession {
         let conn = self.conn.clone();
         let since_offset = (resume_offset > 0).then_some(resume_offset);
         let mut stream: GatewayPaneStream = self.rt.block_on(async move {
-            let mut s = conn
-                .open_pane(PaneStreamOpen {
-                    pane_id,
-                    route_key: None,
-                    since_offset,
-                    compress_zstd: true,
-                })
-                .await?;
-            s.send_msg(&ClientMsg::ObserveSince {
+            conn.open_pane(PaneStreamOpen {
                 pane_id,
-                size: WinSize {
-                    cols: 100,
-                    rows: 30,
-                    cell_w: 0,
-                    cell_h: 0,
-                },
+                route_key: None,
                 since_offset,
+                compress_zstd: true,
             })
-            .await?;
-            Ok::<_, anyhow::Error>(s)
+            .await
         })?;
 
         let term = Arc::new(Mutex::new(HeadlessTerminal::new(100, 30)));
@@ -738,7 +839,7 @@ impl MobileHostSession {
         self.conn.close();
         if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = self.rt.spawn(async move {
-                client.close().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), client.close()).await;
             });
         }
     }
@@ -773,6 +874,15 @@ impl MobilePaneSession {
             .consumed_offset()
     }
 
+    /// Monotonic revision bumped whenever the terminal grid changes.
+    pub fn grid_revision(&self) -> u64 {
+        self.term
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mirror()
+            .grid_revision()
+    }
+
     pub fn has_size_lease(&self) -> bool {
         self.has_lease.load(Ordering::Relaxed)
     }
@@ -787,14 +897,31 @@ impl MobilePaneSession {
     }
 
     /// Produce Layer 2 zero-PC-interference logical-line reflowed rows.
+    /// Pass `target_cols == 0` to emit clean unwrapped logical lines for native
+    /// pixel-accurate mobile text wrapping (zero double-wrapping).
     pub fn reflow_lines(&self, target_cols: u16, max_lines: u32) -> Vec<FfiReflowLine> {
         let guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = if target_cols == 0 {
+            0
+        } else {
+            usize::from(target_cols.max(20))
+        };
         guard
-            .reflow_lines(usize::from(target_cols.max(20)), max_lines as usize)
+            .reflow_lines(cols, max_lines as usize)
             .into_iter()
             .enumerate()
             .map(|(i, line)| FfiReflowLine {
                 text: line.text,
+                spans: line
+                    .spans
+                    .into_iter()
+                    .map(|s| FfiReflowSpan {
+                        text: s.text,
+                        fg_rgba: s.fg_rgba,
+                        bg_rgba: s.bg_rgba,
+                        style: s.style,
+                    })
+                    .collect(),
                 is_wrapped_continuation: line.is_continuation,
                 row_index: i as u32,
             })

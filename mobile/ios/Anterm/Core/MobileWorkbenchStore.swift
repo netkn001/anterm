@@ -38,6 +38,9 @@ final class MobileWorkbenchStore: ObservableObject {
     @Published var pairedHosts: [FfiPairedHost] = []
     @Published var activeHost: FfiPairedHost?
     @Published var deviceName: String = UIDevice.current.name
+    @Published var isConnected: Bool = false
+    @Published var isConnecting: Bool = false
+    @Published var isReconnecting: Bool = false
     @Published var connectionStatus: String = "Disconnected"
     @Published var errorBanner: String?
 
@@ -51,6 +54,7 @@ final class MobileWorkbenchStore: ObservableObject {
     @Published var renderLayer: PaneRenderLayer = .transcript
     @Published var transcriptEntries: [FfiTranscriptEntry] = []
     @Published var reflowLines: [FfiReflowLine] = []
+    @Published var reflowRevision: UInt64 = 0
     @Published var metalFrameBytes: Data = Data()
     @Published var hasSizeLease: Bool = false
 
@@ -64,6 +68,9 @@ final class MobileWorkbenchStore: ObservableObject {
     private var previewProxy: MobilePreviewProxy?
     private var pollTask: Task<Void, Never>?
     private var workspaceEventTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var backgroundedAt: Date?
+    private var lastPaneConsumedOffset: [UInt64: UInt64] = [:]
 
     init() {
         bootstrapClient()
@@ -140,8 +147,10 @@ final class MobileWorkbenchStore: ObservableObject {
     }
 
     func connect(host: FfiPairedHost) async {
-        guard let client else { return }
+        guard let client, !isConnecting else { return }
         disconnect()
+        isConnecting = true
+        defer { isConnecting = false }
         errorBanner = nil
         connectionStatus = "Connecting to \(host.hostName)..."
         do {
@@ -150,17 +159,173 @@ final class MobileWorkbenchStore: ObservableObject {
             }.value
             self.hostSession = session
             self.activeHost = host
+            self.isConnected = true
+            self.isReconnecting = false
             self.connectionStatus = "Connected · E2EE QUIC"
             await refreshWorkspace()
             startWorkspaceEventLoop()
         } catch {
+            self.isConnected = false
             self.connectionStatus = "Disconnected"
             self.errorBanner = error.localizedDescription
         }
     }
 
+    /// Called when iOS moves the app into background: pause polling tasks cleanly
+    /// while preserving UI state so returning to foreground can resume seamlessly.
+    func handleEnterBackground() {
+        guard activeHost != nil else { return }
+        backgroundedAt = Date()
+        if let pane = paneSession {
+            lastPaneConsumedOffset[pane.paneId()] = pane.consumedOffset()
+        }
+        pollTask?.cancel()
+        pollTask = nil
+        workspaceEventTask?.cancel()
+        workspaceEventTask = nil
+    }
+
+    /// Called whenever iOS returns the app to `.active` (app switch or unlock).
+    /// iOS suspends background UDP sockets, so after >12s away (or if a fast probe
+    /// fails), we tear down the stale endpoint and seamlessly reconnect + reattach
+    /// any open pane using `resumeOffset`.
+    func handleReturnToForeground() async {
+        guard let host = activeHost else { return }
+        let awaySeconds = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+
+        if let existing = reconnectTask {
+            await existing.value
+            return
+        }
+
+        if awaySeconds >= 12 || hostSession == nil {
+            await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
+            return
+        }
+
+        guard let session = hostSession else {
+            await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
+            return
+        }
+
+        let alive = await Task.detached(priority: .userInitiated) {
+            session.probeAlive(timeoutMs: 2000)
+        }.value
+
+        guard activeHost?.hostNodeId == host.hostNodeId else { return }
+
+        if !alive {
+            await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
+            return
+        }
+
+        isConnected = true
+        isReconnecting = false
+        connectionStatus = "Connected · E2EE QUIC"
+        startWorkspaceEventLoop()
+        await refreshWorkspace()
+        if let pane = activePane {
+            if paneSession?.isAlive() != true {
+                await openPane(pane, preserveLayer: true)
+            } else {
+                startPollingLoop()
+            }
+        }
+    }
+
+    /// Tear down dead/suspended QUIC sockets and transparently re-establish the
+    /// E2EE session + active pane stream without clearing user navigation state.
+    func reconnectActiveHost(reason: String = "Reconnecting...") async {
+        if let existing = reconnectTask {
+            await existing.value
+            return
+        }
+        guard let client, let host = activeHost else { return }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.reconnectTask = nil }
+
+            let paneToRestore = self.activePane
+            if let existingPane = self.paneSession {
+                self.lastPaneConsumedOffset[existingPane.paneId()] = existingPane.consumedOffset()
+            }
+
+            // Tear down stale transport while preserving activeHost/tabs/activePane UI.
+            self.workspaceEventTask?.cancel()
+            self.workspaceEventTask = nil
+            self.pollTask?.cancel()
+            self.pollTask = nil
+            self.transcriptSession?.close()
+            self.transcriptSession = nil
+            self.paneSession?.close()
+            self.paneSession = nil
+            self.stopPreview()
+            self.hostSession?.disconnect()
+            self.hostSession = nil
+
+            self.isConnected = false
+            self.isReconnecting = true
+            self.connectionStatus = reason
+
+            let retryDelaysNs: [UInt64] = [0, 800_000_000, 1_800_000_000]
+            var lastError: String = "Connection timed out"
+
+            for (attempt, delay) in retryDelaysNs.enumerated() {
+                guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
+                    self.isReconnecting = false
+                    return
+                }
+                if delay > 0 {
+                    self.connectionStatus = "Reconnecting (\(attempt + 1)/\(retryDelaysNs.count))..."
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
+                    self.isReconnecting = false
+                    return
+                }
+                do {
+                    let session = try await Task.detached(priority: .userInitiated) {
+                        try client.connectHost(hostNodeId: host.hostNodeId)
+                    }.value
+                    guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
+                        session.disconnect()
+                        self.isReconnecting = false
+                        return
+                    }
+                    self.hostSession = session
+                    self.isConnected = true
+                    self.isReconnecting = false
+                    self.errorBanner = nil
+                    self.connectionStatus = "Connected · E2EE QUIC"
+                    await self.refreshWorkspace()
+                    self.startWorkspaceEventLoop()
+                    if let pane = paneToRestore, self.activePane?.id == pane.id {
+                        await self.openPane(pane, preserveLayer: true)
+                    }
+                    return
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+
+            self.isConnected = false
+            self.isReconnecting = false
+            self.connectionStatus = "Disconnected · Tap Reconnect"
+            self.errorBanner = "Could not reconnect to \(host.hostName): \(lastError)"
+        }
+        reconnectTask = task
+        await task.value
+    }
+
     func refreshWorkspace() async {
-        guard let hostSession else { return }
+        guard let hostSession else {
+            if activeHost != nil && !isReconnecting {
+                await reconnectActiveHost(reason: "Reconnecting...")
+            }
+            return
+        }
         isRefreshingWorkspace = true
         defer { isRefreshingWorkspace = false }
         do {
@@ -168,8 +333,13 @@ final class MobileWorkbenchStore: ObservableObject {
                 try hostSession.fetchWorkspace()
             }.value
             applyWorkspaceSnapshot(snap)
+            isConnected = true
         } catch {
-            errorBanner = "Workspace sync failed: \(error.localizedDescription)"
+            if !hostSession.isConnected() && activeHost != nil {
+                await reconnectActiveHost(reason: "Connection lost — reconnecting...")
+            } else {
+                errorBanner = "Workspace sync failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -252,13 +422,19 @@ final class MobileWorkbenchStore: ObservableObject {
     }
 
     func disconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         workspaceEventTask?.cancel()
         workspaceEventTask = nil
+        backgroundedAt = nil
+        lastPaneConsumedOffset.removeAll()
         closeActivePane()
         stopPreview()
         hostSession?.disconnect()
         hostSession = nil
         activeHost = nil
+        isConnected = false
+        isReconnecting = false
         tabs = []
         routes = []
         desktopActiveTabId = nil
@@ -266,29 +442,58 @@ final class MobileWorkbenchStore: ObservableObject {
     }
 
     /// Opens a pane on iOS without altering the PC's active tab or PTY size.
-    func openPane(_ pane: MobilePaneItem) async {
+    func openPane(_ pane: MobilePaneItem, preserveLayer: Bool = false) async {
+        let savedLayer = renderLayer
+        let savedReflow = reflowLines
+        let savedMetal = metalFrameBytes
+        let savedTranscript = transcriptEntries
+
         closeActivePane()
         activePane = pane
-        renderLayer = pane.hasTranscript ? .transcript : .reflow
+        renderLayer = preserveLayer ? savedLayer : (pane.hasTranscript ? .transcript : .reflow)
+        if preserveLayer {
+            reflowLines = savedReflow
+            metalFrameBytes = savedMetal
+            transcriptEntries = savedTranscript
+        }
+
+        if hostSession == nil || hostSession?.isConnected() != true {
+            if activeHost != nil && !isReconnecting {
+                await reconnectActiveHost(reason: "Reconnecting...")
+            }
+            return
+        }
 
         guard let hostSession else { return }
         do {
+            // A freshly created MobilePaneSession starts with an empty HeadlessTerminal,
+            // so pass resumeOffset: 0 to receive the full VT snapshot immediately.
             let openedPane = try await Task.detached(priority: .userInitiated) {
                 try hostSession.openPane(paneId: pane.id, resumeOffset: 0)
             }.value
+            guard activePane?.id == pane.id else {
+                openedPane.close()
+                return
+            }
             self.paneSession = openedPane
 
             if pane.hasTranscript {
                 let openedTranscript = try? await Task.detached(priority: .userInitiated) {
                     try hostSession.openTranscript(paneId: pane.id, sinceSeq: 0)
                 }.value
-                if let openedTranscript {
+                if let openedTranscript, activePane?.id == pane.id {
                     self.transcriptSession = openedTranscript
+                } else {
+                    openedTranscript?.close()
                 }
             }
             startPollingLoop()
         } catch {
-            errorBanner = "Could not attach pane #\(pane.id): \(error.localizedDescription)"
+            if !hostSession.isConnected() && activeHost != nil && !isReconnecting {
+                await reconnectActiveHost(reason: "Connection lost — reconnecting...")
+            } else {
+                errorBanner = "Could not attach pane #\(pane.id): \(error.localizedDescription)"
+            }
         }
     }
 
@@ -302,6 +507,7 @@ final class MobileWorkbenchStore: ObservableObject {
         hasSizeLease = false
         transcriptEntries = []
         reflowLines = []
+        reflowRevision = 0
         metalFrameBytes = Data()
         activePane = nil
     }
@@ -439,8 +645,15 @@ final class MobileWorkbenchStore: ObservableObject {
                     hostSession.pollWorkspaceEvent(timeoutMs: 1500)
                 }.value
                 guard let self, !Task.isCancelled else { return }
-                if ev != nil {
+                if let ev {
+                    if ev.kind == .disconnected {
+                        await self.reconnectActiveHost(reason: "Connection lost — reconnecting...")
+                        return
+                    }
                     await self.refreshWorkspace()
+                } else if !hostSession.isConnected() {
+                    await self.reconnectActiveHost(reason: "Connection lost — reconnecting...")
+                    return
                 }
             }
         }
@@ -449,7 +662,10 @@ final class MobileWorkbenchStore: ObservableObject {
     private func startPollingLoop() {
         let pane = paneSession
         let transcript = transcriptSession
+        pollTask?.cancel()
         pollTask = Task { [weak self] in
+            var lastMetalRevision: UInt64 = .max
+            var lastReflowRevision: UInt64 = .max
             while !Task.isCancelled {
                 guard let self else { return }
                 if let transcript {
@@ -465,19 +681,34 @@ final class MobileWorkbenchStore: ObservableObject {
                     }
                 }
                 if let pane {
+                    if !pane.isAlive() {
+                        if let host = self.hostSession, host.isConnected(), let currentPane = self.activePane {
+                            await self.openPane(currentPane, preserveLayer: true)
+                        } else if self.activeHost != nil {
+                            await self.reconnectActiveHost(reason: "Session interrupted — reconnecting...")
+                        }
+                        return
+                    }
+                    self.lastPaneConsumedOffset[pane.paneId()] = pane.consumedOffset()
                     let currentLayer = self.renderLayer
-                    if currentLayer == .metal {
+                    let revision = pane.gridRevision()
+                    if currentLayer == .metal && revision != lastMetalRevision {
                         let bytes = await Task.detached(priority: .userInitiated) {
                             pane.packMetalFrame()
                         }.value
                         if !bytes.isEmpty {
                             self.metalFrameBytes = Data(bytes)
+                            lastMetalRevision = revision
                         }
-                    } else if currentLayer == .reflow {
+                    } else if currentLayer == .reflow && revision != lastReflowRevision {
+                        // Pass targetCols == 0 so Rust unwraps desktop WRAPLINEs cleanly and
+                        // SwiftUI/CoreText wraps once to the exact iPhone viewport width.
                         let lines = await Task.detached(priority: .utility) {
-                            pane.reflowLines(targetCols: 44, maxLines: 400)
+                            pane.reflowLines(targetCols: 0, maxLines: 500)
                         }.value
                         self.reflowLines = lines
+                        self.reflowRevision = revision
+                        lastReflowRevision = revision
                     }
                     self.hasSizeLease = pane.hasSizeLease()
                 }

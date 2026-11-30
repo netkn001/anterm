@@ -133,7 +133,11 @@ struct WorkbenchView: View {
     private var connectionHeader: some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(store.activeHost != nil ? Color.green : Color.secondary)
+                .fill(
+                    store.activeHost == nil
+                        ? Color.secondary
+                        : (store.isConnected ? Color.green : (store.isReconnecting ? Color.orange : Color.red))
+                )
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -158,6 +162,16 @@ struct WorkbenchView: View {
             }
             Spacer()
             if store.activeHost != nil {
+                if store.isReconnecting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if !store.isConnected {
+                    Button("Reconnect") {
+                        Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                }
                 Button("Disconnect") {
                     store.disconnect()
                 }
@@ -242,10 +256,11 @@ struct WorkbenchView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Rename \(host.hostName)")
 
-                        Button("Connect") {
+                        Button(store.isConnecting ? "Connecting..." : "Connect") {
                             Task { await store.connect(host: host) }
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(store.isConnecting)
                     }
                     .padding(14)
                     .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))

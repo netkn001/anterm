@@ -14,4 +14,4 @@ pub mod reflow;
 pub use headless::{HeadlessTerminal, TerminalEventSummary};
 pub use mirror::{EventReceiver, TermStateMirror};
 pub use predictive_echo::PredictiveEcho;
-pub use reflow::ReflowedLine;
+pub use reflow::{ReflowSpan, ReflowedLine};

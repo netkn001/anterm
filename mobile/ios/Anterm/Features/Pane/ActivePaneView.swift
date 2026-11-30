@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 
 /// 3-Layer Zero-PC-Interference Pane Screen:
 /// - Layer 1 (`.transcript`): Native SwiftUI Markdown + collapsible tool/diff cards (0% PC impact)
@@ -9,6 +10,7 @@ struct ActivePaneView: View {
     let pane: MobilePaneItem
 
     @EnvironmentObject private var store: MobileWorkbenchStore
+    @FocusState private var composerFocused: Bool
     @State private var promptDraft: String = ""
     @State private var attachedHostPaths: [String] = []
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -19,6 +21,7 @@ struct ActivePaneView: View {
     @State private var selectedDiffEntry: FfiTranscriptEntry?
     @State private var showRepoDiffSheet: Bool = false
     @State private var showFileBrowserSheet: Bool = false
+    @State private var reflowFollowBottom: Bool = true
 
     private var livePane: MobilePaneItem {
         store.activePane ?? pane
@@ -27,6 +30,38 @@ struct ActivePaneView: View {
     var body: some View {
         VStack(spacing: 0) {
             layerSwitcherBar
+
+            if store.isReconnecting || !store.isConnected {
+                HStack(spacing: 8) {
+                    if store.isReconnecting {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(store.connectionStatus)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(store.connectionStatus)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Reconnect") {
+                            Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    if store.isReconnecting {
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.orange.opacity(0.12))
+            }
 
             ZStack {
                 switch store.renderLayer {
@@ -274,6 +309,11 @@ struct ActivePaneView: View {
                 }
                 .padding(14)
             }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onTapGesture {
+                if composerFocused { dismissKeyboard() }
+            }
             .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
                 if let lastSeq {
                     withAnimation(.easeOut(duration: 0.15)) {
@@ -287,18 +327,182 @@ struct ActivePaneView: View {
     // MARK: - Layer 2: Zero-PC-Impact Reflow Terminal
 
     private var reflowTerminalView: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(store.reflowLines, id: \.rowIndex) { line in
-                    Text(line.text.isEmpty ? " " : line.text)
-                        .font(.system(size: 13, weight: .regular, design: .monospaced))
-                        .foregroundStyle(line.isWrappedContinuation ? Color.white.opacity(0.86) : Color.white)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(store.reflowLines, id: \.rowIndex) { line in
+                            if isHorizontalDividerLine(line.text) {
+                                Divider()
+                                    .overlay(reflowDividerColor(for: line))
+                                    .padding(.vertical, 4)
+                            } else {
+                                Text(reflowAttributedLine(line))
+                                    .font(.system(size: 13, weight: .regular, design: .monospaced))
+                                    .lineSpacing(2)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("reflow-bottom")
+                            .onAppear {
+                                reflowFollowBottom = true
+                            }
+                            .onDisappear {
+                                reflowFollowBottom = false
+                            }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollDismissesKeyboard(.interactively)
+                .onTapGesture {
+                    if composerFocused { dismissKeyboard() }
+                }
+                .onAppear {
+                    reflowFollowBottom = true
+                    scrollReflowToBottom(proxy, animated: false)
+                }
+                .onChange(of: store.renderLayer) { _, layer in
+                    if layer == .reflow {
+                        reflowFollowBottom = true
+                        scrollReflowToBottom(proxy, animated: false)
+                    }
+                }
+                .onChange(of: store.reflowRevision) { _, _ in
+                    if reflowFollowBottom {
+                        scrollReflowToBottom(proxy, animated: false)
+                    }
+                }
+                .onChange(of: store.reflowLines.count) { _, _ in
+                    if reflowFollowBottom {
+                        scrollReflowToBottom(proxy, animated: false)
+                    }
+                }
+
+                if !reflowFollowBottom && !store.reflowLines.isEmpty {
+                    Button {
+                        reflowFollowBottom = true
+                        scrollReflowToBottom(proxy, animated: true)
+                    } label: {
+                        Label("Latest", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
                 }
             }
-            .padding(12)
         }
+    }
+
+    private func scrollReflowToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        let perform = {
+            if animated {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("reflow-bottom", anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo("reflow-bottom", anchor: .bottom)
+            }
+        }
+        perform()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            guard reflowFollowBottom else { return }
+            proxy.scrollTo("reflow-bottom", anchor: .bottom)
+        }
+    }
+
+    private func isHorizontalDividerLine(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 12, let first = trimmed.first else { return false }
+        let dividers: Set<Character> = ["─", "━", "═", "⎯", "╌", "╍", "┄", "┅"]
+        return dividers.contains(first) && trimmed.allSatisfy { $0 == first }
+    }
+
+    private enum ReflowStyleFlag {
+        static let bold: UInt16 = 1 << 0
+        static let italic: UInt16 = 1 << 1
+        static let underline: UInt16 = 1 << 2
+        static let strikethrough: UInt16 = 1 << 3
+        static let dim: UInt16 = 1 << 4
+    }
+
+    private func reflowRgbaColor(_ packed: UInt32, opacityScale: Double = 1.0) -> Color {
+        let r = Double((packed >> 24) & 0xFF) / 255.0
+        let g = Double((packed >> 16) & 0xFF) / 255.0
+        let b = Double((packed >> 8) & 0xFF) / 255.0
+        let a = (Double(packed & 0xFF) / 255.0) * opacityScale
+        return Color(red: r, green: g, blue: b, opacity: a)
+    }
+
+    private func reflowDividerColor(for line: FfiReflowLine) -> Color {
+        guard let first = line.spans.first else {
+            return Color.white.opacity(0.14)
+        }
+        return reflowRgbaColor(first.fgRgba, opacityScale: 0.35)
+    }
+
+    private func reflowAttributedLine(_ line: FfiReflowLine) -> AttributedString {
+        if line.spans.isEmpty {
+            var plain = AttributedString(line.text.isEmpty ? " " : line.text)
+            plain.font = .system(size: 13, weight: .regular, design: .monospaced)
+            plain.foregroundColor = Color(red: 0.90, green: 0.93, blue: 0.95, opacity: 0.94)
+            return plain
+        }
+
+        var result = AttributedString()
+        for span in line.spans where !span.text.isEmpty {
+            var part = AttributedString(span.text)
+            let isBold = (span.style & ReflowStyleFlag.bold) != 0
+            let isItalic = (span.style & ReflowStyleFlag.italic) != 0
+            let isUnderline = (span.style & ReflowStyleFlag.underline) != 0
+            let isStrike = (span.style & ReflowStyleFlag.strikethrough) != 0
+            let isDim = (span.style & ReflowStyleFlag.dim) != 0
+
+            var font = Font.system(
+                size: 13,
+                weight: isBold ? .bold : .regular,
+                design: .monospaced
+            )
+            if isItalic {
+                font = font.italic()
+            }
+            part.font = font
+            part.foregroundColor = reflowRgbaColor(
+                span.fgRgba,
+                opacityScale: isDim ? 0.55 : 1.0
+            )
+            if span.bgRgba != 0 {
+                part.backgroundColor = reflowRgbaColor(span.bgRgba)
+            }
+            if isUnderline {
+                part.underlineStyle = .single
+            }
+            if isStrike {
+                part.strikethroughStyle = .single
+            }
+            result.append(part)
+        }
+
+        if result.characters.isEmpty {
+            var blank = AttributedString(" ")
+            blank.font = .system(size: 13, weight: .regular, design: .monospaced)
+            return blank
+        }
+        return result
     }
 
     // MARK: - Layer 3: Native Metal GPU Grid (Peek + Opt-in SizeLease)
@@ -325,6 +529,9 @@ struct ActivePaneView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onTapGesture {
+                if composerFocused { dismissKeyboard() }
+            }
         }
     }
 
@@ -428,6 +635,7 @@ struct ActivePaneView: View {
             .disabled(isUploadingAttachment)
 
             TextField("Message agent or command...", text: $promptDraft, axis: .vertical)
+                .focused($composerFocused)
                 .lineLimit(1...5)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -462,21 +670,51 @@ struct ActivePaneView: View {
     }
 
     private var adaptiveKeyboardAccessoryBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                keyChip("Esc") { store.sendRawText("\u{1B}") }
-                keyChip("Tab") { store.sendRawText("\t") }
-                keyChip("Ctrl+C") { store.sendRawText("\u{03}") }
-                keyChip("↑") { store.sendRawText("\u{1B}[A") }
-                keyChip("↓") { store.sendRawText("\u{1B}[B") }
-                keyChip("/") { promptDraft.append("/") }
-                keyChip("@") { promptDraft.append("@") }
-                keyChip("|") { store.sendRawText("|") }
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    keyChip("Esc") { store.sendRawText("\u{1B}") }
+                    keyChip("Tab") { store.sendRawText("\t") }
+                    keyChip("Ctrl+C") { store.sendRawText("\u{03}") }
+                    keyChip("↑") { store.sendRawText("\u{1B}[A") }
+                    keyChip("↓") { store.sendRawText("\u{1B}[B") }
+                    keyChip("/") { promptDraft.append("/") }
+                    keyChip("@") { promptDraft.append("@") }
+                    keyChip("|") { store.sendRawText("|") }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+
+            if composerFocused {
+                Divider()
+                    .frame(height: 18)
+                    .overlay(Color.white.opacity(0.14))
+                Button {
+                    dismissKeyboard()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Keyboard")
+            }
         }
         .background(Color(red: 0.07, green: 0.08, blue: 0.10))
+    }
+
+    private func dismissKeyboard() {
+        composerFocused = false
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
     }
 
     private func keyChip(_ label: String, action: @escaping () -> Void) -> some View {

@@ -18,7 +18,7 @@ use anterm_protocol::pane::{DaemonMsg, ReplayMode, WinSize};
 use crate::frame::{PaletteRgba, pack_term_frame};
 use crate::mirror::TermStateMirror;
 use crate::predictive_echo::PredictiveEcho;
-use crate::reflow::{ReflowedLine, reflow_terminal};
+use crate::reflow::{ReflowedLine, reflow_terminal_styled};
 
 struct SimpleSize {
     cols: usize,
@@ -248,9 +248,9 @@ impl HeadlessTerminal {
         )
     }
 
-    /// Produce zero-PC-impact locally reflowed lines for mobile portrait reading.
+    /// Produce zero-PC-impact locally reflowed lines (with ANSI styling) for mobile reading.
     pub fn reflow_lines(&self, target_cols: usize, max_logical_lines: usize) -> Vec<ReflowedLine> {
-        reflow_terminal(&self.term, target_cols, max_logical_lines)
+        reflow_terminal_styled(&self.term, &self.palette, target_cols, max_logical_lines)
     }
 
     /// Scroll local viewport by `delta` lines (positive = up into history).

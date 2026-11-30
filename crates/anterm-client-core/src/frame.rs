@@ -223,7 +223,7 @@ pub fn pack_term_frame<T: alacritty_terminal::event::EventListener>(
     buf
 }
 
-fn pack_style(flags: Flags) -> u16 {
+pub(crate) fn pack_style(flags: Flags) -> u16 {
     let mut s = 0u16;
     if flags.contains(Flags::BOLD) {
         s |= cell_style::BOLD;

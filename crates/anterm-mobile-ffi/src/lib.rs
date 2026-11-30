@@ -20,7 +20,7 @@ pub use session::{
 };
 pub use types::{
     FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiMobileRole,
-    FfiPairedHost, FfiPairingInfo, FfiPaneSummary, FfiQuickApproval, FfiReflowLine,
+    FfiPairedHost, FfiPairingInfo, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiReflowSpan,
     FfiRemoteRoute, FfiTabSummary, FfiTranscriptBatch, FfiTranscriptEntry,
     FfiTranscriptEntryKind, FfiWorkspaceEvent, FfiWorkspaceEventKind, FfiWorkspaceSnapshot,
     MobileError,
@@ -429,5 +429,116 @@ mod tests {
         if let Some(server) = server_holder.lock().unwrap().take() {
             host_rt.block_on(server.shutdown());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_detects_dropped_quic_connection_and_recovers_on_reconnect() {
+        use anterm_core::host::local::LocalHost;
+        use anterm_core::host::server::{Services, serve_with};
+        use anterm_core::machine::{MachineStore, PaneSeed};
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let mobile_dir = tempfile::tempdir().unwrap();
+        let machine_store = Arc::new(MachineStore::open(host_dir.path().join("machine.json")));
+        machine_store
+            .tab_create(
+                None,
+                PaneSeed {
+                    pane: 7,
+                    cwd: None,
+                    ssh_spec: None,
+                    agent: None,
+                    shell: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        struct SimpleBackend {
+            services: Services,
+        }
+        impl GatewayBackend for SimpleBackend {
+            fn host_name(&self) -> String {
+                "reconnect-mac".into()
+            }
+            fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                let (c, s) = std::os::unix::net::UnixStream::pair()?;
+                let services = self.services.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_with(s, LocalHost::shared(), services);
+                });
+                Ok(c)
+            }
+            fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "mock"))
+            }
+            fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+                None
+            }
+            fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+                HashSet::new()
+            }
+        }
+
+        let services = Services {
+            machine: Some(Arc::clone(&machine_store)),
+            attachments: Arc::new(Default::default()),
+            panes: None,
+        };
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = GatewayStore::open(host_dir.path().to_path_buf());
+        store
+            .update_config(|c| {
+                c.enabled = true;
+                c.lan_only = true;
+            })
+            .unwrap();
+
+        let (uri, server_holder) = host_rt.block_on(async {
+            let backend = Arc::new(SimpleBackend {
+                services: services.clone(),
+            });
+            let server = GatewayServer::start(store.clone(), backend).await.unwrap();
+            let bundle = server
+                .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+                .unwrap();
+            (bundle.to_uri(), Mutex::new(Some(server)))
+        });
+
+        let client =
+            MobileClient::new(mobile_dir.path().display().to_string(), "iPhone".into()).unwrap();
+        let paired = client.pair_with_uri(uri).unwrap();
+        let session = client.connect_host(paired.host_node_id.clone()).unwrap();
+        assert!(session.is_connected());
+        let ws = session.fetch_workspace().unwrap();
+        assert_eq!(ws.tabs.len(), 1);
+
+        // Simulate the QUIC connection dying (just like iOS suspending UDP sockets).
+        if let Some(server) = server_holder.lock().unwrap().take() {
+            host_rt.block_on(server.shutdown());
+        }
+
+        // Wait briefly for the close frame to arrive, then poll — must detect disconnect
+        // rather than reporting connected=true or silently returning None forever.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let ev = session.poll_workspace_event(500);
+        assert!(
+            !session.is_connected(),
+            "dead QUIC session must report is_connected() == false"
+        );
+        assert!(
+            !session.probe_alive(500),
+            "dead QUIC session must fail probe_alive"
+        );
+        let ev = ev.expect(
+            "poll_workspace_event must report a Disconnected event instead of spinning on None",
+        );
+        assert_eq!(ev.kind, FfiWorkspaceEventKind::Disconnected);
+        session.disconnect();
     }
 }
