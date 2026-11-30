@@ -14,6 +14,9 @@ fn rgb_of((r, g, b): (u8, u8, u8)) -> gpui::Rgba {
 /// The colors a theme is recognised by at a glance.
 struct Swatch {
     bg: gpui::Rgba,
+    rail: gpui::Rgba,
+    divider: gpui::Rgba,
+    selection: gpui::Rgba,
     fg: gpui::Rgba,
     dim: gpui::Rgba,
     ansi: [gpui::Rgba; 16],
@@ -21,17 +24,102 @@ struct Swatch {
 
 impl Swatch {
     fn of(p: &presets::Theme) -> Self {
+        let n = p.neutrals();
         let ansi = std::array::from_fn(|i| rgb_of(p.ansi16[i]));
         Self {
-            bg: rgb(p.background_color()),
-            fg: rgb(p.foreground),
-            dim: rgb_of(p.ansi16[8]),
+            bg: rgb(n.background),
+            rail: rgb(n.rail),
+            divider: rgb(n.divider),
+            selection: rgb(n.selection),
+            fg: rgb(n.foreground),
+            dim: rgb(n.muted_foreground),
             ansi,
         }
     }
 }
 
+const THEME_SLOT_DARK_ID: &str = "theme-slot-dark";
+const THEME_SLOT_LIGHT_ID: &str = "theme-slot-light";
+
 impl SettingsWindow {
+    fn slot_themes(cx: &App, dark_slot: bool, current_id: &str) -> Vec<presets::Theme> {
+        let mut themes: Vec<presets::Theme> = presets::all(cx)
+            .into_iter()
+            .filter(|p| p.dark == dark_slot || p.id == current_id)
+            .collect();
+        themes.sort_by_key(|p| p.path.is_some());
+        themes
+    }
+
+    fn slot_current_id(cx: &App, dark_slot: bool) -> String {
+        let cfg = cx.global::<Config>();
+        match (cfg.theme_follow_system, dark_slot) {
+            (false, _) => cfg.theme_preset.clone(),
+            (true, true) => cfg.theme_preset_dark.clone(),
+            (true, false) => cfg.theme_preset_light.clone(),
+        }
+    }
+
+    /// Live-previews `id` across open windows while browsing themes in the
+    /// Settings popover without mutating `Config` or clobbering an unsaved
+    /// custom-theme draft.
+    pub(crate) fn preview_theme_preset(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_draft_dirty() {
+            return;
+        }
+        if self.state.theme_preview_id.as_deref() == Some(id) {
+            return;
+        }
+        self.state.theme_preview_id = Some(id.to_string());
+        anterm_ui_kit::theme::apply_preset_preview(Some(window), id, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Restores the committed theme if a Settings theme popover preview is active.
+    pub(crate) fn cancel_theme_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.theme_preview_id.take().is_some() {
+            anterm_ui_kit::theme::apply_theme(Some(window), cx);
+            cx.refresh_windows();
+            cx.notify();
+        }
+    }
+
+    /// Drops preview tracking right before committing a selection so closing
+    /// the menu does not flash back to the previous theme for one frame.
+    pub(crate) fn clear_theme_preview_without_restore(&mut self) {
+        self.state.theme_preview_id = None;
+    }
+
+    /// Keeps live preview aligned with the first visible match as the user
+    /// filters the open theme slot menu.
+    pub(crate) fn sync_theme_menu_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dark_slot = match self.state.menu.as_deref() {
+            Some(THEME_SLOT_DARK_ID) => true,
+            Some(THEME_SLOT_LIGHT_ID) => false,
+            _ => return,
+        };
+        let query = self.state.menu_query.read(cx).value().trim().to_lowercase();
+        let current_id = Self::slot_current_id(cx, dark_slot);
+        let visible: Vec<presets::Theme> = Self::slot_themes(cx, dark_slot, &current_id)
+            .into_iter()
+            .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
+            .collect();
+        if let Some(theme) = visible.get(self.state.menu_hi.min(visible.len().saturating_sub(1))) {
+            let id = theme.id.clone();
+            self.preview_theme_preset(&id, window, cx);
+        }
+    }
+
     fn theme_mode(cx: &App) -> ThemeMode {
         let cfg = cx.global::<Config>();
         if cfg.theme_follow_system {
@@ -203,26 +291,17 @@ impl SettingsWindow {
 
     fn theme_slot_dropdown(&self, dark_slot: bool, cx: &mut Context<Self>) -> AnyElement {
         let tk = Tk::of(cx);
-        let cfg = cx.global::<Config>();
-        let current_id = match (cfg.theme_follow_system, dark_slot) {
-            (false, _) => cfg.theme_preset.clone(),
-            (true, true) => cfg.theme_preset_dark.clone(),
-            (true, false) => cfg.theme_preset_light.clone(),
-        };
+        let current_id = Self::slot_current_id(cx, dark_slot);
         let current = presets::by_id(cx, &current_id);
         let id: SharedString = if dark_slot {
-            "theme-slot-dark"
+            THEME_SLOT_DARK_ID
         } else {
-            "theme-slot-light"
+            THEME_SLOT_LIGHT_ID
         }
         .into();
         let open = self.settings_menu_open(&id);
 
-        let mut themes: Vec<presets::Theme> = presets::all(cx)
-            .into_iter()
-            .filter(|p| p.dark == dark_slot || p.id == current_id)
-            .collect();
-        themes.sort_by_key(|p| p.path.is_some());
+        let themes = Self::slot_themes(cx, dark_slot, &current_id);
         let start = themes.iter().position(|p| p.id == current_id).unwrap_or(0);
 
         let sw = Swatch::of(&current);
@@ -283,55 +362,93 @@ impl SettingsWindow {
             .unwrap_or_else(|| presets::by_id(cx, current_id));
         let pv = Swatch::of(&preview_theme);
 
-        // What the highlighted theme does to a shell session, before it is
-        // picked.
+        // Mini workspace preview: left rail surface + terminal pane with ANSI
+        // tokens and a selection wash so hierarchy reads at a glance.
         let (fg, dim) = (pv.fg, pv.dim);
-        let [_, r, g, y, b, m, ..] = pv.ansi;
-        let lines: [Vec<(&str, gpui::Rgba)>; 5] = [
+        let [_, r, g, y, b, m, c, ..] = pv.ansi;
+        let rail_preview = v_flex()
+            .w(px(30.))
+            .flex_shrink_0()
+            .bg(pv.rail)
+            .border_r_1()
+            .border_color(pv.divider)
+            .px(px(5.))
+            .py(px(8.))
+            .gap(px(5.))
+            .child(
+                div()
+                    .h(px(4.))
+                    .w(px(18.))
+                    .rounded(px(1.5))
+                    .bg(pv.selection),
+            )
+            .child(div().h(px(3.)).w(px(14.)).rounded(px(1.)).bg(pv.dim))
+            .child(div().h(px(3.)).w(px(16.)).rounded(px(1.)).bg(pv.dim));
+
+        let lines: [Vec<(&str, gpui::Rgba, bool)>; 5] = [
             vec![
-                ("~/code/orbit ", b),
-                ("main ", m),
-                ("❯ ", g),
-                ("git status -s", fg),
+                ("~/code/orbit ", b, false),
+                ("main ", m, false),
+                ("❯ ", g, false),
+                ("git status -s", fg, false),
             ],
-            vec![(" M ", y), ("src/server.ts", fg)],
-            vec![("?? ", r), ("notes.md", fg)],
             vec![
-                ("~/code/orbit ", b),
-                ("main ", m),
-                ("❯ ", g),
-                ("npm test", fg),
+                (" M ", y, false),
+                ("src/theme.rs", fg, true),
+                ("  ", fg, false),
+                ("+18", g, false),
+            ],
+            vec![("?? ", r, false), ("presets/kanagawa.yaml", c, false)],
+            vec![
+                ("~/code/orbit ", b, false),
+                ("main ", m, false),
+                ("❯ ", g, false),
+                ("cargo test", fg, false),
             ],
             vec![
-                ("✓ 42 passed", g),
-                ("   ", fg),
-                ("✗ 1 failed", r),
-                ("   0.8s", dim),
+                ("✓ 42 passed", g, false),
+                ("   ", fg, false),
+                ("✗ 1 failed", r, false),
+                ("   0.8s", dim, false),
             ],
         ];
         let preview = div().p_2().child(
-            v_flex()
+            h_flex()
                 .rounded_md()
+                .overflow_hidden()
                 .bg(pv.bg)
                 .shadow(vec![kit::ring(tk.k08, 0.5, true)])
-                .px(gpui::rems(11. / 16.))
-                .py(gpui::rems(9. / 16.))
-                .font_family(Tk::mono(cx))
-                .text_size(fs(10.5))
-                .line_height(px(16.))
-                .children(lines.into_iter().map(|spans| {
-                    h_flex().whitespace_nowrap().overflow_hidden().children(
-                        spans
-                            .into_iter()
-                            .map(|(text, c)| div().text_color(c).child(text)),
-                    )
-                })),
+                .child(rail_preview)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .px(gpui::rems(10. / 16.))
+                        .py(gpui::rems(8. / 16.))
+                        .font_family(Tk::mono(cx))
+                        .text_size(fs(10.5))
+                        .line_height(px(16.))
+                        .children(lines.into_iter().map(|spans| {
+                            h_flex().whitespace_nowrap().overflow_hidden().children(
+                                spans.into_iter().map(|(text, col, selected)| {
+                                    div()
+                                        .text_color(col)
+                                        .when(selected, |d| {
+                                            d.bg(pv.selection)
+                                                .rounded(px(2.))
+                                                .px(px(2.))
+                                        })
+                                        .child(text)
+                                }),
+                            )
+                        })),
+                ),
         );
 
         let picks: Rc<Vec<String>> = Rc::new(visible.iter().map(|p| p.id.clone()).collect());
         let mut list = v_flex()
             .id(ElementId::Name(SharedString::from(format!("{id}-list"))))
-            .max_h(px(196.))
+            .max_h(px(256.))
             .overflow_y_scroll()
             .track_scroll(&s.menu_scroll)
             .px_1p5()
@@ -340,6 +457,7 @@ impl SettingsWindow {
         for (row, p) in visible.iter().enumerate() {
             let sw = Swatch::of(p);
             let pick = p.id.clone();
+            let hover_pick = p.id.clone();
             list = list.child(
                 h_flex()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -376,15 +494,21 @@ impl SettingsWindow {
                                 (1..=6).map(|i| div().size(px(5.)).rounded_full().bg(sw.ansi[i])),
                             ),
                     )
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.active_settings_mut()
-                            && s.menu_hi != row
-                        {
-                            s.menu_hi = row;
-                            cx.notify();
+                    .on_mouse_move(cx.listener(move |this, _, window, cx| {
+                        let changed = this.active_settings_mut().is_some_and(|s| {
+                            if s.menu_hi != row {
+                                s.menu_hi = row;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if changed {
+                            this.preview_theme_preset(&hover_pick, window, cx);
                         }
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.clear_theme_preview_without_restore();
                         this.close_settings_menu(window, cx);
                         this.pick_slot_theme(dark_slot, &pick, window, cx);
                     })),
@@ -428,7 +552,7 @@ impl SettingsWindow {
         let key_picks = picks.clone();
 
         kit::menu_panel(&tk)
-            .w(px(300.))
+            .w(px(328.))
             .p_0()
             .gap_0()
             .overflow_hidden()
@@ -437,7 +561,7 @@ impl SettingsWindow {
                 let len = key_picks.len();
                 match key {
                     "down" | "up" => {
-                        if let Some(s) = this.active_settings_mut() {
+                        let next_hi = this.active_settings_mut().map(|s| {
                             let hi = s.menu_hi.min(len.saturating_sub(1));
                             s.menu_hi = if key == "down" {
                                 (hi + 1).min(len.saturating_sub(1))
@@ -445,13 +569,21 @@ impl SettingsWindow {
                                 hi.saturating_sub(1)
                             };
                             s.menu_scroll.scroll_to_item(s.menu_hi);
+                            s.menu_hi
+                        });
+                        if let Some(hi) = next_hi
+                            && let Some(pick) = key_picks.get(hi).cloned()
+                        {
+                            this.preview_theme_preset(&pick, window, cx);
+                        } else {
+                            cx.notify();
                         }
                         cx.stop_propagation();
-                        cx.notify();
                     }
                     "enter" => {
                         let hi = this.active_settings().map(|s| s.menu_hi).unwrap_or(0);
                         if let Some(pick) = key_picks.get(hi.min(len.saturating_sub(1))).cloned() {
+                            this.clear_theme_preview_without_restore();
                             this.close_settings_menu(window, cx);
                             this.pick_slot_theme(dark_slot, &pick, window, cx);
                         }

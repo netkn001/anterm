@@ -125,12 +125,13 @@ impl SettingsWindow {
         let menu_query =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(L10nKey::SearchTheme)));
         subs.push(
-            cx.subscribe_in(&menu_query, window, |this, input, ev, _w, cx| {
+            cx.subscribe_in(&menu_query, window, |this, input, ev, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let typed = !input.read(cx).value().is_empty();
                     if typed {
                         this.state.menu_hi = 0;
                     }
+                    this.sync_theme_menu_preview(window, cx);
                     cx.notify();
                 }
             }),
@@ -210,6 +211,7 @@ impl SettingsWindow {
             theme_editor: None,
             theme_draft: None,
             theme_draft_error: None,
+            theme_preview_id: None,
             save_error: ConfigStore::save_error(cx).map(str::to_owned),
             saved_config: cfg,
             menu: None,
@@ -361,6 +363,7 @@ impl SettingsWindow {
     /// Saves the current section/scroll location, detaches from the owner
     /// workspace, closes this window, and returns focus to the owner workspace.
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_theme_preview(window, cx);
         let scroll_offset = if self.state.search_active {
             self.state.search_return_offset
         } else {
@@ -394,6 +397,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_theme_preview(window, cx);
         let scroll_offset = if self.state.search_active {
             self.state.search_return_offset
         } else {

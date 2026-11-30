@@ -158,12 +158,27 @@ fn apply_reloaded_config(
 }
 
 fn is_theme_file(p: &std::path::Path) -> bool {
-    p.parent().and_then(|d| d.file_name()) == Some(std::ffi::OsStr::new("themes"))
-        && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    if p.parent().and_then(|d| d.file_name()) != Some(std::ffi::OsStr::new("themes")) {
+        return false;
+    }
+    let Some(file_name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.starts_with('.') {
+        return false;
+    }
+    match p.extension().and_then(|e| e.to_str()) {
+        Some(e) => {
             e.eq_ignore_ascii_case("yaml")
                 || e.eq_ignore_ascii_case("yml")
                 || e.eq_ignore_ascii_case("itermcolors")
-        })
+                || e.eq_ignore_ascii_case("ghostty")
+                || e.eq_ignore_ascii_case("conf")
+                || e.eq_ignore_ascii_case("theme")
+        }
+        // Ghostty ships curated theme files without an extension.
+        None => true,
+    }
 }
 
 /// Re-reads what the theme files on disk say. The config watcher covers the
@@ -362,6 +377,9 @@ mod config_reload_tests {
         assert!(is_theme_file(Path::new("/cfg/themes/solar.yaml")));
         assert!(is_theme_file(Path::new("/cfg/themes/solar.YML")));
         assert!(is_theme_file(Path::new("/cfg/themes/solar.itermcolors")));
+        assert!(is_theme_file(Path::new("/cfg/themes/ayu.ghostty")));
+        assert!(is_theme_file(Path::new("/cfg/themes/Ayu Mirage")));
+        assert!(!is_theme_file(Path::new("/cfg/themes/.DS_Store")));
         assert!(!is_theme_file(Path::new("/cfg/themes/notes.txt")));
         assert!(!is_theme_file(Path::new("/cfg/config.json")));
         assert!(!is_theme_file(Path::new("/cfg/solar.yaml")));

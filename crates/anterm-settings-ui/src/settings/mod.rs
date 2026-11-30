@@ -285,6 +285,9 @@ pub struct SettingsState {
     pub theme_editor: Option<ThemeEditor>,
     pub theme_draft: Option<(presets::Theme, presets::Theme)>,
     pub theme_draft_error: Option<String>,
+    /// Preset currently being live-previewed across windows while a theme slot
+    /// popover is open; `None` when the committed theme is active.
+    pub theme_preview_id: Option<String>,
     /// The one popover open on the page — a dropdown, a theme list, a row's
     /// menu — by the id its trigger was drawn with.
     pub menu: Option<SharedString>,

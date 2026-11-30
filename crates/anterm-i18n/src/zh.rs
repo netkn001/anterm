@@ -667,7 +667,7 @@ pub fn translate_zh(key: L10nKey) -> &'static str {
             "提示符 光标形状 光标 块 竖线 下划线 prompt cursor shape caret block bar underline beam"
         }
         L10nKey::SettingsSearchCustomThemesKeywords => {
-            "自定义主题 复制 编辑 颜色 文件夹 背景图片 壁纸 yaml 导入 theme custom edit duplicate colors import background image wallpaper"
+            "自定义主题 复制 编辑 颜色 文件夹 背景图片 壁纸 yaml ghostty itermcolors 导入 theme custom edit duplicate colors import background image wallpaper"
         }
         L10nKey::SettingsSearchDetectUrlsKeywords => {
             "检测URL 链接 超链接 可点击 打开 detect urls links hyperlink open"

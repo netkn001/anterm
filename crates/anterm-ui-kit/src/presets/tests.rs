@@ -1,5 +1,7 @@
 use super::*;
-use super::themes::{FillFile, ThemeFile, id_and_name, load_iterm_theme, parse_hex, parse_rgb};
+use super::themes::{
+    FillFile, ThemeFile, id_and_name, load_iterm_theme, parse_ghostty_theme, parse_hex, parse_rgb,
+};
 
 #[test]
 fn the_current_tab_row_stays_legible_in_every_builtin_theme() {
@@ -28,6 +30,29 @@ fn foreground_is_legible_on_background() {
 
 #[test]
 fn dark_is_inferred_from_background() {
+    let light: Vec<_> = builtins()
+        .into_iter()
+        .filter(|t| !t.dark)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        light,
+        [
+            "light",
+            "one_light",
+            "github_light",
+            "ayu_light",
+            "alabaster",
+            "flexoki_light",
+            "everforest_light",
+            "gruvbox_light",
+            "solarized_light",
+            "catppuccin_latte",
+            "rose_pine_dawn",
+            "tokyo_night_day",
+            "kanagawa_lotus",
+        ]
+    );
     let dark: Vec<_> = builtins()
         .into_iter()
         .filter(|t| t.dark)
@@ -37,14 +62,25 @@ fn dark_is_inferred_from_background() {
         dark,
         [
             "dark",
+            "one_dark_pro",
+            "github_dark",
+            "ayu_dark",
+            "ayu_mirage",
+            "vesper",
+            "flexoki_dark",
+            "everforest_dark",
+            "gruvbox_dark",
+            "solarized_dark",
+            "catppuccin_mocha",
+            "catppuccin_macchiato",
+            "rose_pine",
+            "rose_pine_moon",
+            "tokyo_night",
+            "tokyo_night_storm",
+            "kanagawa_wave",
+            "nord",
             "dracula",
             "harbor",
-            "one_dark_pro",
-            "rose_pine",
-            "catppuccin_mocha",
-            "gruvbox_dark",
-            "nord",
-            "tokyo_night",
         ]
     );
 }
@@ -689,9 +725,9 @@ fn the_rail_is_tinted_and_the_right_panel_is_not() {
         );
     }
     let light = builtins().into_iter().find(|t| t.id == "light").unwrap();
-    assert!(channel_distance(light.neutrals().rail, 0xf5f5f3) <= 1);
+    assert!(channel_distance(light.neutrals().rail, 0xf3f3f1) <= 1);
     let dark = builtins().into_iter().find(|t| t.id == "dark").unwrap();
-    assert!(channel_distance(dark.neutrals().rail, 0x1e1e20) <= 1);
+    assert!(channel_distance(dark.neutrals().rail, 0x141518) <= 1);
 }
 
 #[test]
@@ -1026,4 +1062,125 @@ fn mix_blends_channels() {
     assert_eq!(mix(0x000000, 0xffffff, 0.0), 0x000000);
     assert_eq!(mix(0x000000, 0xffffff, 1.0), 0xffffff);
     assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
+}
+
+#[test]
+fn all_builtins_have_unique_ids_and_names() {
+    let list = builtins();
+    assert_eq!(list.len(), 33);
+    let ids: std::collections::HashSet<_> = list.iter().map(|t| &t.id).collect();
+    let names: std::collections::HashSet<_> = list.iter().map(|t| &t.name).collect();
+    assert_eq!(ids.len(), list.len());
+    assert_eq!(names.len(), list.len());
+}
+
+#[test]
+fn choice_fill_follows_theme_accent_instead_of_hardcoded_blue() {
+    let gruvbox = builtins()
+        .into_iter()
+        .find(|t| t.id == "gruvbox_dark")
+        .unwrap();
+    let choice = gruvbox.interactions().choice;
+    let r = (choice >> 16) & 0xff;
+    let b = choice & 0xff;
+    assert!(
+        r > b,
+        "Gruvbox Dark choice {choice:#08x} should stay warm instead of turning blue"
+    );
+}
+
+#[test]
+fn harbor_bright_chromatic_slots_are_not_darker_than_normal() {
+    let harbor = builtins().into_iter().find(|t| t.id == "harbor").unwrap();
+    for i in 1..=6 {
+        let normal = ((harbor.ansi16[i].0 as u32) << 16)
+            | ((harbor.ansi16[i].1 as u32) << 8)
+            | (harbor.ansi16[i].2 as u32);
+        let bright = ((harbor.ansi16[i + 8].0 as u32) << 16)
+            | ((harbor.ansi16[i + 8].1 as u32) << 8)
+            | (harbor.ansi16[i + 8].2 as u32);
+        assert!(
+            relative_luminance(bright) > relative_luminance(normal),
+            "harbor slot {i}: bright {bright:#08x} should be brighter than normal {normal:#08x}"
+        );
+    }
+}
+
+#[test]
+fn ghostty_theme_parses_palette_cursor_and_selection() {
+    let text = r##"
+# Ghostty theme sample
+background = #1f2430
+foreground = #cccac2
+cursor-color = #ffcc66
+selection-background = #33415e
+selection-foreground = cell-foreground
+palette = 0=#191e2a
+palette = 1=#ed8274
+palette = 2=#a6cc70
+palette = 3=#fad07b
+palette = 4=#6dcbfa
+palette = 5=#cfbafa
+palette = 6=#90e1c6
+palette = 7=#c7c7c7
+palette = 8=#687080
+palette = 9=#f28779
+palette = 10=#bae67e
+palette = 11=#ffd580
+palette = 12=#73d0ff
+palette = 13=#d4bfff
+palette = 14=#95e6cb
+palette = 15=#f0eee6
+"##;
+    let theme = parse_ghostty_theme(std::path::Path::new("/themes/Ayu Mirage"), text).unwrap();
+    assert_eq!(theme.id, "Ayu Mirage");
+    assert_eq!(theme.name, "Ayu Mirage");
+    assert!(theme.dark);
+    assert_eq!(theme.background_color(), 0x1f2430);
+    assert_eq!(theme.foreground, 0xcccac2);
+    assert_eq!(theme.caret, Some(0xffcc66));
+    assert_eq!(theme.accent, 0xffcc66);
+    assert_eq!(theme.selection, Some(0x33415e));
+    assert_eq!(theme.ansi16[1], (0xed, 0x82, 0x74));
+    assert_eq!(theme.ansi16[15], (0xf0, 0xee, 0xe6));
+}
+
+#[test]
+fn iterm_theme_reads_selection_color() {
+    let entry = |key: String, r: &str, g: &str, b: &str| {
+        format!(
+            "<key>{key}</key><dict><key>Red Component</key>{r}\
+             <key>Green Component</key>{g}\
+             <key>Blue Component</key>{b}</dict>"
+        )
+    };
+    let mut body: String = (0..16)
+        .map(|i| entry(format!("Ansi {i} Color"), "<real>0.5</real>", "<real>0.5</real>", "<real>0.5</real>"))
+        .collect();
+    body += &entry("Background Color".into(), "<real>0.1</real>", "<real>0.1</real>", "<real>0.1</real>");
+    body += &entry("Foreground Color".into(), "<real>0.9</real>", "<real>0.9</real>", "<real>0.9</real>");
+    body += &entry("Selection Color".into(), "<real>0.2</real>", "<real>0.4</real>", "<real>0.6</real>");
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <plist version=\"1.0\"><dict>{body}</dict></plist>"
+    );
+    let path =
+        std::env::temp_dir().join(format!("anterm-sel-{}.itermcolors", std::process::id()));
+    std::fs::write(&path, xml).unwrap();
+    let theme = load_iterm_theme(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(theme.selection, Some(0x336699));
+}
+
+#[test]
+fn yaml_round_trips_rail_and_popover_surfaces() {
+    let theme = builtins()
+        .into_iter()
+        .find(|t| t.id == "tokyo_night")
+        .unwrap();
+    let yaml = to_yaml(&theme);
+    assert!(yaml.contains("rail: \"#15161f\""));
+    assert!(yaml.contains("popover: \"#222434\""));
+    let parsed: ThemeFile = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(parsed.background.into_fill().unwrap().color(), 0x1a1b26);
 }

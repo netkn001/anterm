@@ -596,7 +596,7 @@ struct StockUiFont(gpui::SharedString);
 
 impl gpui::Global for StockUiFont {}
 
-pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let follow = cx.global::<Config>().theme_follow_system;
     if follow {
         sync_native_appearance(None);
@@ -609,6 +609,23 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     // OSC 11 background query before anterm's emulator can answer it. Derived
     // state, so it deliberately stays out of the user's `config.json`.
     anterm_core::machine::note_appearance(theme.dark);
+    apply_theme_preset(window, &theme, !follow, cx);
+}
+
+/// Applies `preset_id` to live GPUI theme globals without touching `Config` or
+/// persisting anything — used by Settings' theme dropdown to preview hovered
+/// and arrow-highlighted themes across open windows.
+pub fn apply_preset_preview(window: Option<&mut Window>, preset_id: &str, cx: &mut App) {
+    let theme = presets::by_id(cx, preset_id);
+    apply_theme_preset(window, &theme, true, cx);
+}
+
+fn apply_theme_preset(
+    mut window: Option<&mut Window>,
+    theme: &presets::Theme,
+    pin_native_appearance: bool,
+    cx: &mut App,
+) {
     let config = cx.global::<Config>();
     let mode = if theme.dark {
         ThemeMode::Dark
@@ -620,9 +637,9 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     // opacity override it defaults to SYSTEM_MATERIAL_OPACITY instead of
     // 1.0. Derived from the *resolved* appearance so old builds where
     // Blur/Acrylic fall back to plain transparency stay opaque by default.
-    let fill_opacity = effective_window_opacity(config, &theme, blur);
+    let fill_opacity = effective_window_opacity(config, theme, blur);
     let opacity = (fill_opacity < 1.0).then_some(fill_opacity);
-    if !follow {
+    if pin_native_appearance {
         sync_native_appearance(Some(theme.dark));
     }
     let m = theme.neutrals();
@@ -688,8 +705,8 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     let steps = |c: u32| {
         (
             Hsla::from(rgb(c)),
-            Hsla::from(rgb(presets::mix(c, m.background, 0.15))),
-            Hsla::from(rgb(presets::mix(c, m.foreground, 0.15))),
+            Hsla::from(rgb(presets::oklab_mix(c, m.background, 0.15))),
+            Hsla::from(rgb(presets::oklab_mix(c, m.foreground, 0.15))),
         )
     };
     let (danger_ink, danger_ink_hover, danger_ink_active) = steps(sem.danger.ink);
@@ -713,16 +730,24 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     } else {
         m.foreground
     };
-    let scrollbar_thumb: Hsla = rgb(presets::mix(m.background, m.foreground, 0.18)).into();
-    let scrollbar_thumb_hover: Hsla = rgb(presets::mix(m.background, m.foreground, 0.34)).into();
+    let scrollbar_thumb: Hsla = rgb(presets::oklab_mix(m.background, m.foreground, 0.18)).into();
+    let scrollbar_thumb_hover: Hsla =
+        rgb(presets::oklab_mix(m.background, m.foreground, 0.34)).into();
     let sidebar_bg = Hsla::from(rgb(m.sidebar));
     // The current tab is a place, not an action: a neutral step of the rail's
-    // own ladder plus a heavier title, never the accent. Blue is left to the
-    // things that can be pressed.
+    // own ladder plus a heavier title, never the accent.
     let sidebar_sel: Hsla = rgb(surfaces.sidebar.selected).into();
     let button_hover: Hsla = rgb(surfaces.window.hover).into();
     let button_active: Hsla = rgb(surfaces.window.selected).into();
     let ink: Hsla = rgb(m.foreground).into();
+    let red_ink = theme.ansi_ink(1);
+    let green_ink = theme.ansi_ink(2);
+    let yellow_ink = theme.ansi_ink(3);
+    let blue_ink = theme.ansi_ink(4);
+    let magenta_ink = theme.ansi_ink(5);
+    let cyan_ink = theme.ansi_ink(6);
+    let constant_ink = theme.syntax_constant_ink();
+    let punctuation_ink = presets::oklab_mix(m.foreground, m.muted_foreground, 0.55);
 
     // Update the global theme through `Theme::update` so `colors`, `tokens`,
     // the `gpui-base` projection (`Theme::sync_base`), and every window stay in
@@ -815,16 +840,16 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
         // The command-line highlighter paints commands, flags, paths, strings
         // and operators with these, and the find bar flags a bad regex with
         // `red`. Unset they hold gpui-component's stock ramp.
-        t.red = rgb(theme.ansi_ink(1)).into();
-        t.green = rgb(theme.ansi_ink(2)).into();
-        t.yellow = rgb(theme.ansi_ink(3)).into();
-        t.blue = rgb(theme.ansi_ink(4)).into();
-        t.magenta = rgb(theme.ansi_ink(5)).into();
-        t.cyan = rgb(theme.ansi_ink(6)).into();
+        t.red = rgb(red_ink).into();
+        t.green = rgb(green_ink).into();
+        t.yellow = rgb(yellow_ink).into();
+        t.blue = rgb(blue_ink).into();
+        t.magenta = rgb(magenta_ink).into();
+        t.cyan = rgb(cyan_ink).into();
 
         t.link = rgb(sem.link.ink).into();
-        t.link_hover = rgb(presets::mix(sem.link.ink, m.foreground, 0.25)).into();
-        t.link_active = rgb(presets::mix(sem.link.ink, m.background, 0.20)).into();
+        t.link_hover = rgb(presets::oklab_mix(sem.link.ink, m.foreground, 0.25)).into();
+        t.link_active = rgb(presets::oklab_mix(sem.link.ink, m.background, 0.20)).into();
 
         t.switch = rgb(surfaces.window.selected).into();
         t.switch_thumb = rgb(knob).into();
@@ -872,15 +897,38 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
         t.ring = rgb(m.accent).into();
         t.drag_border = rgb(m.accent).into();
 
-        // Clear the syntax theme's stock opaque gutter/background so the code
-        // panel sits cleanly over custom window fills, gradients, and images.
+        // Synthesize a Zed-style code-panel highlight theme directly from the
+        // active preset so terminal ANSI, git chrome, and syntax tokens share
+        // one palette, while keeping editor/gutter fills transparent over custom
+        // window backdrops.
         let mut highlight = (*t.highlight_theme).clone();
+        highlight.name = theme.name.clone();
+        highlight.appearance = mode;
         highlight.style.editor_background = Some(gpui::transparent_black());
         highlight.style.editor_gutter_background = Some(gpui::transparent_black());
-        highlight.style.editor_active_line = Some(ink.opacity(0.06));
+        highlight.style.editor_foreground = Some(ink);
+        highlight.style.editor_active_line = Some(ink.opacity(if theme.dark { 0.055 } else { 0.045 }));
         highlight.style.editor_line_number = Some(rgb(m.muted_foreground).into());
         highlight.style.editor_active_line_number = Some(ink);
-        highlight.style.editor_invisible = Some(ink.opacity(0.25));
+        highlight.style.editor_invisible = Some(ink.opacity(0.24));
+        if let Some(status) = build_status_colors(&sem, cyan_ink) {
+            highlight.style.status = status;
+        }
+        if let Some(syntax) = build_syntax_colors(
+            m.foreground,
+            m.muted_foreground,
+            punctuation_ink,
+            red_ink,
+            green_ink,
+            yellow_ink,
+            blue_ink,
+            magenta_ink,
+            cyan_ink,
+            constant_ink,
+            sem.link.ink,
+        ) {
+            highlight.style.syntax = syntax;
+        }
         t.highlight_theme = std::sync::Arc::new(highlight);
     });
 
@@ -888,6 +936,89 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     if let Some(window) = window.as_deref_mut() {
         window.set_traffic_light_position(traffic_light_position());
     }
+}
+
+fn hex_str(c: u32) -> String {
+    format!("#{:06x}", c & 0xff_ffff)
+}
+
+fn build_status_colors(
+    sem: &presets::Semantics,
+    hint: u32,
+) -> Option<gpui_kit::component::highlighter::StatusColors> {
+    serde_json::from_value(serde_json::json!({
+        "error": hex_str(sem.danger.ink),
+        "warning": hex_str(sem.warning.ink),
+        "info": hex_str(sem.info.ink),
+        "success": hex_str(sem.success.ink),
+        "hint": hex_str(hint),
+        "created": hex_str(sem.success.ink),
+        "modified": hex_str(sem.warning.ink),
+        "deleted": hex_str(sem.danger.ink),
+    }))
+    .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_syntax_colors(
+    fg: u32,
+    muted: u32,
+    punct: u32,
+    red: u32,
+    green: u32,
+    yellow: u32,
+    blue: u32,
+    magenta: u32,
+    cyan: u32,
+    constant: u32,
+    link: u32,
+) -> Option<gpui_kit::component::highlighter::SyntaxColors> {
+    let col = |c: u32| serde_json::json!({ "color": hex_str(c) });
+    let italic = |c: u32| serde_json::json!({ "color": hex_str(c), "font_style": "italic" });
+    serde_json::from_value(serde_json::json!({
+        "attribute": col(yellow),
+        "boolean": col(constant),
+        "comment": italic(muted),
+        "comment.doc": italic(muted),
+        "constant": col(constant),
+        "constructor": col(blue),
+        "embedded": col(fg),
+        "emphasis": { "font_style": "italic" },
+        "emphasis.strong": { "font_weight": 700 },
+        "enum": col(yellow),
+        "function": col(blue),
+        "hint": col(muted),
+        "keyword": col(magenta),
+        "label": col(red),
+        "link_text": col(blue),
+        "link_uri": italic(link),
+        "number": col(constant),
+        "operator": col(cyan),
+        "predictive": col(muted),
+        "preproc": col(magenta),
+        "primary": col(fg),
+        "property": col(red),
+        "punctuation": col(punct),
+        "punctuation.bracket": col(punct),
+        "punctuation.delimiter": col(punct),
+        "punctuation.list_marker": col(punct),
+        "punctuation.special": col(cyan),
+        "string": col(green),
+        "string.escape": col(cyan),
+        "string.regex": col(cyan),
+        "string.special": col(constant),
+        "string.special.symbol": col(cyan),
+        "tag": col(red),
+        "tag.doctype": col(magenta),
+        "text.code.span": col(green),
+        "text.literal": col(green),
+        "title": col(blue),
+        "type": col(yellow),
+        "variable": col(fg),
+        "variable.special": col(red),
+        "variant": col(constant),
+    }))
+    .ok()
 }
 
 /// Updates the global GPUI Component base font size (application rem zoom)
@@ -1054,6 +1185,47 @@ mod tests {
 
             apply_ui_font_size(15.0, cx);
             assert_eq!(Theme::global(cx).font_size, px(15.0));
+        });
+    }
+
+    #[gpui::test]
+    fn apply_theme_syncs_syntax_colors_and_preview_leaves_config_untouched(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut cfg = Config::default();
+            cfg.theme_preset = "tokyo_night".to_string();
+            cfg.theme_follow_system = false;
+            cx.set_global(cfg);
+            crate::presets::load_registry(cx);
+
+            apply_theme(None, cx);
+            let tokyo_kw = Theme::global(cx)
+                .highlight_theme
+                .style
+                .syntax
+                .keyword
+                .expect("keyword syntax style should be populated");
+            let tokyo_bg = Theme::global(cx).background;
+
+            apply_preset_preview(None, "gruvbox_light", cx);
+            let preview_kw = Theme::global(cx)
+                .highlight_theme
+                .style
+                .syntax
+                .keyword
+                .expect("preview keyword syntax style should be populated");
+            assert_ne!(preview_kw, tokyo_kw);
+            assert_ne!(Theme::global(cx).background, tokyo_bg);
+            assert_eq!(
+                cx.global::<Config>().theme_preset,
+                "tokyo_night",
+                "preview must not mutate persisted config"
+            );
+
+            apply_theme(None, cx);
+            assert_eq!(Theme::global(cx).background, tokyo_bg);
         });
     }
 

@@ -1,7 +1,9 @@
+mod color;
 mod themes;
 #[cfg(test)]
 mod tests;
 
+pub use color::oklab_mix;
 #[cfg(any(test, feature = "test-support"))]
 pub use themes::builtins;
 pub use themes::{
@@ -48,6 +50,10 @@ pub struct Theme {
     pub accent: u32,
     pub caret: Option<u32>,
     pub selection: Option<u32>,
+    /// Optional hand-tuned left tab rail fill (Zed-style recessed surface).
+    pub rail: Option<u32>,
+    /// Optional hand-tuned floating popover/menu surface (Zed-style elevated surface).
+    pub popover: Option<u32>,
     pub opacity: Option<f32>,
     pub blur: bool,
     pub image: Option<Image>,
@@ -196,13 +202,23 @@ impl Theme {
         // told apart from the pane area by a hairline alone. A tinted rail
         // made the workspace read as three boxes set side by side.
         let sidebar = bg;
-        // The left rail is the one tinted surface: 3% toward the ink, which
-        // lands on #f5f5f3 / #1e1e20 for the default pair. Everything painted
-        // on it is floored against it below, the same as the other fills.
-        let rail = mix(bg, fg, RAIL_TINT);
-        // Light overlays sit above the grey rail; dark overlays lift toward
-        // the foreground. A light menu must not be darker than its backdrop.
-        let popover = if self.dark { mix(bg, fg, 0.06) } else { bg };
+        // The left rail is the one tinted surface: either hand-tuned per theme
+        // (Zed-style recessed dock) or stepped perceptually off the window fill.
+        // Everything painted on it is floored against it below.
+        let rail = self
+            .rail
+            .unwrap_or_else(|| color::oklab_mix(bg, fg, RAIL_TINT));
+        // Floating surfaces (menus, popovers, dialogs): hand-tuned when the
+        // theme defines an elevated surface, otherwise gently lifted in Oklab
+        // on dark themes and kept clean on light themes.
+        let popover = self.popover.unwrap_or_else(|| {
+            if self.dark {
+                color::oklab_mix(bg, fg, 0.055)
+            } else {
+                bg
+            }
+        });
+        let accent = legible_accent(bg, self.accent);
         // Two weights, one derivation. Which one a line gets is decided by
         // whether it is the *only* thing separating what it sits between:
         //
@@ -216,18 +232,18 @@ impl Theme {
         //   and painting it at full weight is what makes a workspace read as
         //   boxes bolted together rather than one surface.
         //
-        // Both are floored on all three neutral fills, not only on the window:
+        // Both are floored on all four neutral fills, not only on the window:
         // the same value has to be worth something wherever it is painted.
         let hairline = |seed: f32, floor: f32| {
             [bg, sidebar, rail, popover]
                 .into_iter()
-                .fold(mix(bg, fg, seed), |ink, surface| {
+                .fold(color::oklab_mix(bg, fg, seed), |ink, surface| {
                     at_least(ink, fg, surface, floor)
                 })
         };
-        let border = hairline(0.16, BORDER_FLOOR);
-        let divider = hairline(0.16, DIVIDER_FLOOR);
-        // This shared caption role is painted on all three opaque surfaces.
+        let border = hairline(0.06, BORDER_FLOOR);
+        let divider = hairline(0.06, DIVIDER_FLOOR);
+        // This shared caption role is painted on all four opaque surfaces.
         // Calibrating only against the window loses contrast on raised fills.
         let muted_foreground = [bg, sidebar, rail, popover]
             .into_iter()
@@ -245,7 +261,7 @@ impl Theme {
         // is the same grey twice, and the column reads as one flat wash with
         // nothing to look at first.
         let title_ink = |surface: u32, floor: f32| {
-            let title = legible_ink(surface, mix(fg, bg, 0.10), floor);
+            let title = legible_ink(surface, color::oklab_mix(fg, bg, 0.10), floor);
             // …and capped so the selected label keeps its `TEXT_STEP` above
             // it: on a white-on-black palette a 10% blend lands so close to
             // `fg` that there is nothing brighter left to step to. The floor
@@ -257,17 +273,21 @@ impl Theme {
                 false => title,
             }
         };
+        let selection = self.selection.unwrap_or_else(|| {
+            let tint = color::oklab_mix(fg, accent, 0.55);
+            color::oklab_mix(bg, tint, if self.dark { 0.28 } else { 0.20 })
+        });
         Neutrals {
             background: bg,
             foreground: fg,
             border,
             divider,
-            secondary: mix(bg, fg, 0.09),
-            muted: mix(bg, fg, 0.06),
+            secondary: color::oklab_mix(bg, fg, 0.085),
+            muted: color::oklab_mix(bg, fg, 0.055),
             muted_foreground,
             popover,
             caret: legible_ink(bg, self.caret.unwrap_or(self.accent), ACCENT_FLOOR),
-            selection: self.selection.unwrap_or_else(|| mix(bg, fg, 0.20)),
+            selection,
             sidebar,
             // Blended, not bisected, so a palette's own softness carries into
             // the sidebar — but floored on the fill it is actually painted on
@@ -281,7 +301,7 @@ impl Theme {
             sidebar_fg: title_ink(sidebar, title_floor),
             rail,
             rail_fg: title_ink(rail, rail_title_floor),
-            accent: legible_accent(bg, self.accent),
+            accent,
         }
     }
 
@@ -321,9 +341,18 @@ impl Theme {
 
     pub fn interactions(&self) -> Interactions {
         let m = self.neutrals();
-        // Menus use a blue wash; the switcher uses the solid companion fill.
-        // Keep labels and shortcut hints readable on the shared menu surface.
-        let choice = mix(m.popover, 0x2878df, if self.dark { 0.34 } else { 0.20 });
+        // Zed-style restrained menu/list selection: a quiet surface wash lightly
+        // tinted by the theme's own accent, keeping labels readable without
+        // forcing an unrelated blue into warm or purple palettes.
+        let choice_tint = color::oklab_mix(m.foreground, m.accent, 0.55);
+        let mut choice = color::oklab_mix(
+            m.popover,
+            choice_tint,
+            if self.dark { 0.20 } else { 0.14 },
+        );
+        if choice == m.border {
+            choice = color::oklab_mix(m.popover, m.accent, if self.dark { 0.24 } else { 0.16 });
+        }
         let preferred_label = if self.dark { 0x121418 } else { 0xffffff };
         let fill = self.clear_ink(
             legible_ink(preferred_label, m.accent, TEXT_FLOOR),
@@ -339,10 +368,10 @@ impl Theme {
                 fill,
                 on_fill,
             },
-            primary_hover: mix(fill, away, 0.08),
-            primary_pressed: mix(fill, away, 0.16),
+            primary_hover: color::oklab_mix(fill, away, 0.08),
+            primary_pressed: color::oklab_mix(fill, away, 0.16),
             choice,
-            choice_ink: legible_foreground(choice, m.foreground),
+            choice_ink: ink_on(choice, m.foreground, TEXT_FLOOR),
             input_border: m.border,
         }
     }
@@ -375,6 +404,13 @@ impl Theme {
         self.clear_ink(self.ansi_seed(index), TEXT_FLOOR)
     }
 
+    /// Warm constant/number syntax ink derived between the theme's ANSI yellow
+    /// and red, cleared to `TEXT_FLOOR` on every surface.
+    pub fn syntax_constant_ink(&self) -> u32 {
+        let seed = color::oklab_mix(self.ansi_seed(3), self.ansi_seed(1), 0.42);
+        self.clear_ink(seed, TEXT_FLOOR)
+    }
+
     pub fn semantics(&self) -> Semantics {
         let bg = self.background_color();
         let fg = legible_foreground(bg, self.foreground);
@@ -386,17 +422,18 @@ impl Theme {
                 on_fill: ink_on(fill, fg, TEXT_FLOOR),
             }
         };
-        // Green and amber are the v4 Git inks (added / modified); the floors
-        // in `build` still walk them to legibility on every surface.
+        // Restrained Zed-style semantic bases gently tempered toward the
+        // theme's own canvas/ink temperature (never toward terminal ANSI, so
+        // ANSI customizations cannot invert UI status meanings).
         let (red, green, amber) = if self.dark {
-            (0xf07878, 0x4cc27a, 0xe0a345)
+            (0xe86c75, 0x56b97d, 0xdca554)
         } else {
-            (0xc43c43, 0x2f8a52, 0xb7791f)
+            (0xc43c43, 0x2d8650, 0xb2741c)
         };
         Semantics {
-            danger: build(red),
-            success: build(green),
-            warning: build(amber),
+            danger: build(color::temper_semantic(red, bg, fg)),
+            success: build(color::temper_semantic(green, bg, fg)),
+            warning: build(color::temper_semantic(amber, bg, fg)),
             info: build(self.accent),
             link: build(self.accent),
         }
@@ -478,20 +515,25 @@ impl Theme {
             // `legible` flag mirrors Settings → Appearance: off renders the
             // palette exactly as authored.
             ansi16[i] = rgb_bytes(if legible && i >= 8 {
-                at_least(ink, fg, bg, TEXT_FLOOR)
+                let (_, a, b) = color::rgb_to_oklab(ink);
+                if (a * a + b * b).sqrt() < 0.025 {
+                    at_least(ink, fg, bg, TEXT_FLOOR)
+                } else {
+                    legible_ink(bg, ink, TEXT_FLOOR)
+                }
             } else {
                 ink
             });
         }
         ActivePalette {
             ansi16,
-            sel_bg: rgb_bytes(mix(bg, fg, 0.24)),
+            sel_bg: rgb_bytes(self.neutrals().selection),
         }
     }
 }
 
 fn bisect_contrast(from: u32, toward: u32, against: u32, target: f32) -> u32 {
-    const STEPS: u32 = 12;
+    const STEPS: u32 = 14;
     let rising = contrast(toward, against) > contrast(from, against);
     if rising && contrast(toward, against) <= target {
         return toward;
@@ -503,13 +545,13 @@ fn bisect_contrast(from: u32, toward: u32, against: u32, target: f32) -> u32 {
     for _ in 0..STEPS {
         let m = 0.5 * (lo + hi);
         let reached = if rising {
-            contrast(mix(from, toward, m), against) >= target
+            contrast(color::oklab_mix(from, toward, m), against) >= target
         } else {
-            contrast(mix(from, toward, m), against) <= target
+            contrast(color::oklab_mix(from, toward, m), against) <= target
         };
         if reached { hi = m } else { lo = m }
     }
-    mix(from, toward, hi)
+    color::oklab_mix(from, toward, hi)
 }
 
 fn raise(base: u32, toward: u32, target: f32) -> u32 {
@@ -719,7 +761,7 @@ pub fn match_wash_targets(bg: u32, fg: u32) -> (f32, f32) {
 /// a dark one. Solving for the ratio instead keeps the same wash weight
 /// whatever the two colours happen to be.
 pub fn wash(surface: u32, tint: u32, target: f32) -> u32 {
-    if contrast(mix(surface, tint, 1.0), surface) < target {
+    if contrast(color::oklab_mix(surface, tint, 1.0), surface) < target {
         // The tint cannot get there on its own — a theme whose selection colour
         // is nearly its background. Fall back to the ink that reads on it.
         return legible_ink(surface, tint, target);
@@ -727,13 +769,13 @@ pub fn wash(surface: u32, tint: u32, target: f32) -> u32 {
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     for _ in 0..16 {
         let mid = (lo + hi) / 2.0;
-        if contrast(mix(surface, tint, mid), surface) >= target {
+        if contrast(color::oklab_mix(surface, tint, mid), surface) >= target {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    mix(surface, tint, hi)
+    color::oklab_mix(surface, tint, hi)
 }
 
 const TEXT_FLOOR: f32 = 4.5;
@@ -758,7 +800,7 @@ const TITLE_FLOOR: f32 = 7.0;
 /// only when the surface it lands on cannot carry it at `TEXT_FLOOR`.
 pub fn resting_ink(ink: Hsla, beside: Hsla, surface: Hsla) -> Hsla {
     let (ink, beside, surface) = (pack(ink), pack(beside), pack(surface));
-    let blend = mix(ink, beside, 0.45);
+    let blend = color::oklab_mix(ink, beside, 0.45);
     gpui::rgb(at_least(blend, ink, surface, TEXT_FLOOR)).into()
 }
 
@@ -815,15 +857,7 @@ fn at_least(ink: u32, toward: u32, surface: u32, target: f32) -> u32 {
 }
 
 fn legible_ink(bg: u32, seed: u32, floor: f32) -> u32 {
-    if contrast(seed, bg) >= floor {
-        return seed;
-    }
-    let away = if contrast(0xffffff, bg) >= contrast(0x000000, bg) {
-        0xffffff
-    } else {
-        0x000000
-    };
-    bisect_contrast(seed, away, bg, floor)
+    color::oklch_legible_ink(bg, seed, floor)
 }
 
 fn legible_accent(bg: u32, accent: u32) -> u32 {

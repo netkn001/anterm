@@ -1117,4 +1117,43 @@ mod window_tests {
         }
     }
 
+    #[gpui::test]
+    fn theme_popover_live_preview_restores_on_cancel_and_commits_on_pick(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, mut vcx) = mount_settings(cx);
+        view.update_in(&mut vcx, |s, window, cx| {
+            s.update_config(cx, |cfg| {
+                cfg.theme_follow_system = false;
+                cfg.theme_preset = "light".into();
+            });
+            anterm_ui_kit::theme::apply_theme(Some(window), cx);
+            let committed_bg = Theme::global(cx).background;
+
+            // Open the light slot menu and preview another preset.
+            s.toggle_settings_menu("theme-slot-light".into(), 0, true, window, cx);
+            s.preview_theme_preset("gruvbox_light", window, cx);
+            assert_eq!(s.state.theme_preview_id.as_deref(), Some("gruvbox_light"));
+            assert_ne!(Theme::global(cx).background, committed_bg);
+            assert_eq!(
+                cx.global::<Config>().theme_preset,
+                "light",
+                "live preview must not write config"
+            );
+
+            // Closing the menu cancels preview and restores the committed theme.
+            s.close_settings_menu(window, cx);
+            assert!(s.state.theme_preview_id.is_none());
+            assert_eq!(Theme::global(cx).background, committed_bg);
+
+            // Picking commits the selected preset cleanly.
+            s.toggle_settings_menu("theme-slot-light".into(), 0, true, window, cx);
+            s.preview_theme_preset("flexoki_light", window, cx);
+            s.clear_theme_preview_without_restore();
+            s.close_settings_menu(window, cx);
+            s.pick_slot_theme(false, "flexoki_light", window, cx);
+            assert_eq!(cx.global::<Config>().theme_preset, "flexoki_light");
+            assert_ne!(Theme::global(cx).background, committed_bg);
+        });
+    }
 }

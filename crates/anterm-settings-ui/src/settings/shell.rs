@@ -73,23 +73,26 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_same = self
+            .active_settings()
+            .is_some_and(|s| s.menu.as_ref() == Some(&id));
+        if was_same {
+            self.close_settings_menu(window, cx);
+            return;
+        }
+        self.cancel_theme_preview(window, cx);
         let Some(s) = self.active_settings_mut() else {
             return;
         };
-        if s.menu.as_ref() == Some(&id) {
-            s.menu = None;
-            let handle = s.focus_handle.clone();
-            window.focus(&handle, cx);
-            cx.notify();
-            return;
-        }
-        s.menu = Some(id);
-        s.menu_hi = highlight;
+        // Detach `menu` while resetting the shared query box so clearing a
+        // previous dropdown's query does not trigger a spurious theme preview
+        // on the new menu before the user hovers or presses an arrow key.
+        s.menu = None;
         let query = s.menu_query.clone();
         let scroll = s.menu_scroll.clone();
         query.update(cx, |q, cx| q.set_value("", window, cx));
         if let Some(s) = self.active_settings_mut() {
-            // Clearing the query resets the highlight; put it back.
+            s.menu = Some(id);
             s.menu_hi = highlight;
         }
         scroll.scroll_to_item(highlight);
@@ -101,6 +104,7 @@ impl SettingsWindow {
     }
 
     pub fn close_settings_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_theme_preview(window, cx);
         let Some(s) = self.active_settings_mut() else {
             return;
         };

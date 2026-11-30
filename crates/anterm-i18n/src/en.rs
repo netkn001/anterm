@@ -748,7 +748,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "prompt cursor shape caret block bar underline beam shell integration"
         }
         L10nKey::SettingsSearchCustomThemesKeywords => {
-            "theme duplicate edit colors folder yaml import background image wallpaper"
+            "theme duplicate edit colors folder yaml ghostty itermcolors import background image wallpaper"
         }
         L10nKey::SettingsSearchDetectUrlsKeywords => "links hyperlink clickable open",
         L10nKey::SettingsSearchDimInactivePanesKeywords => {

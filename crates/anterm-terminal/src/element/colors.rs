@@ -395,7 +395,12 @@ impl PaintColors {
         let default_fg = theme.foreground;
         let default_bg = theme.background;
         let caret = theme.caret;
-        let selection_bg = {
+        let selection_bg = if theme.selection.a > 0.0 {
+            Hsla {
+                a: 0.72,
+                ..theme.selection
+            }
+        } else {
             let mut c = default_fg;
             c.a = 0.24;
             c
