@@ -258,3 +258,66 @@ fn shell_history_name_for_shell_targets_single_file() {
     assert_eq!(shell_history_name_for_shell("/bin/sh"), None);
     assert!(Path::new(FISH_HISTORY_UNDER_HOME).ends_with(FISH_HISTORY_FILE));
 }
+
+#[test]
+fn is_failure_exit_code_allows_success_and_signal_interrupts() {
+    for ok in [0, 129, 130, 131, 137, 141, 143, -1_073_741_510] {
+        assert!(
+            !is_failure_exit_code(ok),
+            "exit code {ok} should not suppress ghost suggestions"
+        );
+    }
+    for bad in [-1, 1, 2, 101, 126, 127] {
+        assert!(
+            is_failure_exit_code(bad),
+            "exit code {bad} should be treated as a failure"
+        );
+    }
+}
+
+#[test]
+fn snapshot_preserves_prior_success_and_allows_interrupted_commands() {
+    let mut db = HistoryDb::open_in_memory().unwrap();
+
+    // `cargo test` succeeds once, then later fails a test run (exit 101).
+    let id1 = db
+        .record_command(&rec(Scope::Local, "s1", "cargo test", Some("/repo"), 100))
+        .unwrap()
+        .unwrap();
+    db.finish_command(id1, Some(0), Some(200)).unwrap();
+    let id2 = db
+        .record_command(&rec(Scope::Local, "s1", "cargo test", Some("/repo"), 200))
+        .unwrap()
+        .unwrap();
+    db.finish_command(id2, Some(101), Some(300)).unwrap();
+
+    // `cargo run` is stopped with Ctrl+C (exit 130) on its very first run.
+    let id3 = db
+        .record_command(&rec(Scope::Local, "s1", "cargo run", Some("/repo"), 300))
+        .unwrap()
+        .unwrap();
+    db.finish_command(id3, Some(130), Some(5_000)).unwrap();
+
+    // A typo command that has only ever failed.
+    let id4 = db
+        .record_command(&rec(Scope::Local, "s1", "cargo rnu", Some("/repo"), 400))
+        .unwrap()
+        .unwrap();
+    db.finish_command(id4, Some(101), Some(50)).unwrap();
+
+    let mut snap = db.load_scope_snapshot(&Scope::Local, 100).unwrap();
+    assert_eq!(snap.meta.get("cargo test").and_then(|m| m.exit), Some(101));
+    assert!(!snap.is_failed_for_suggestion("cargo test"));
+    assert!(!snap.is_failed_for_suggestion("cargo run"));
+    assert!(snap.is_failed_for_suggestion("cargo rnu"));
+
+    // Live optimistic recording + finish follows the same rule.
+    snap.apply_record("s1", "make check".into(), Some("/repo".into()), 500, None, None);
+    snap.update_finish("make check", Some(0), Some(100));
+    snap.apply_record("s1", "make check".into(), Some("/repo".into()), 600, None, None);
+    snap.update_finish("make check", Some(2), Some(100));
+    assert!(!snap.is_failed_for_suggestion("make check"));
+
+    assert!(snap.remove_command("make check"));
+    assert!(!snap.succeeded.contains("make check"));
+}

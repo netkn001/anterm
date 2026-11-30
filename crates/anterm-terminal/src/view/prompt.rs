@@ -1054,8 +1054,9 @@ impl TerminalView {
     /// The inline suggestion: the most recent entry that extends the line,
     /// preferring this pane (when `per_pane_history` is enabled), then the
     /// current directory, then the most recent anywhere on this host. Commands
-    /// that last exited non-zero are never offered. Results are cached across
-    /// cursor-blink repaints.
+    /// that only ever exited with a failure status (excluding signal/Ctrl+C
+    /// interrupts) are never offered. Results are cached across cursor-blink
+    /// repaints.
     pub(super) fn ghost_suggestion(&self, cx: &App) -> Option<String> {
         if self.prompt.cmd.is_empty() || self.prompt.cmd.cursor() != self.prompt.cmd.len() {
             return None;
@@ -1079,18 +1080,15 @@ impl TerminalView {
             return cache.result.clone();
         }
 
-        let is_failed = |h: &str| {
-            snap.meta
-                .get(h)
-                .and_then(|m| m.exit)
-                .is_some_and(|code| code != 0)
-        };
-
         let result = if per_pane {
             snap.session_entries(&self.prompt.history_session_id)
                 .iter()
                 .rev()
-                .find(|h| h.len() > line.len() && h.starts_with(&line) && !is_failed(h))
+                .find(|h| {
+                    h.len() > line.len()
+                        && h.starts_with(&line)
+                        && !snap.is_failed_for_suggestion(h)
+                })
                 .cloned()
         } else {
             None
@@ -1102,7 +1100,7 @@ impl TerminalView {
                 if h.len() <= line.len() || !h.starts_with(&line) {
                     continue;
                 }
-                if is_failed(h) {
+                if snap.is_failed_for_suggestion(h) {
                     continue;
                 }
                 let here = cwd.is_some_and(|dir| {

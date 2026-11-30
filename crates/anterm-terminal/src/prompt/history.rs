@@ -11,8 +11,8 @@ pub use anterm_core::history::{
     HistoryDb, HistoryFilter, MAX_DB_ROWS, MAX_HOT_ENTRIES, PSREADLINE_HISTORY_FILE,
     PSREADLINE_HISTORY_UNDER_APPDATA, PSREADLINE_HISTORY_UNDER_DATA_DIR,
     PSREADLINE_HISTORY_UNDER_HOME, REPORTED_HISTORY_FILES, RecordInput, Scope, ScopeSnapshot,
-    format_ago, format_duration, frecency_scores, legacy_file_stem, shell_history_name_for_shell,
-    shell_history_names, should_ignore_command,
+    format_ago, format_duration, frecency_scores, is_failure_exit_code, legacy_file_stem,
+    shell_history_name_for_shell, shell_history_names, should_ignore_command,
 };
 
 #[cfg(test)]

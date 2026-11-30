@@ -168,6 +168,29 @@ pub fn should_ignore_command(cmd: &str) -> bool {
     cmd.starts_with([' ', '\t']) || cmd.trim().is_empty()
 }
 
+/// Whether an exit code represents a real command failure for history
+/// suggestions, as opposed to normal exit (`0`) or user/signal interruption.
+///
+/// Foreground commands (`cargo run`, `npm run dev`, `tail -f`, …) routinely
+/// stop on `Ctrl+C` (`130` on POSIX, `STATUS_CONTROL_C_EXIT` / `-1073741510` on
+/// Windows) or `SIGTERM` (`143`), and pipelines routinely stop upstream writers
+/// with `SIGPIPE` (`141`); none of those mean the command itself was wrong.
+pub fn is_failure_exit_code(code: i32) -> bool {
+    if code == 0 {
+        return false;
+    }
+    !matches!(
+        code,
+        129 // SIGHUP
+        | 130 // SIGINT (Ctrl+C)
+        | 131 // SIGQUIT (Ctrl+\)
+        | 137 // SIGKILL
+        | 141 // SIGPIPE (e.g. `cmd | head`)
+        | 143 // SIGTERM
+        | -1_073_741_510 // Windows STATUS_CONTROL_C_EXIT (0xC000013A)
+    )
+}
+
 /// Shared, read-mostly hot history snapshot for one [`Scope`] (or all scopes),
 /// wrapped in `Arc` by the GUI so N open panes share 1 copy in memory.
 #[derive(Clone, Default, Debug)]
@@ -180,6 +203,8 @@ pub struct ScopeSnapshot {
     pub cwds: HashMap<String, HashSet<String>>,
     /// Most recent execution metadata (timestamp, exit code, duration).
     pub meta: HashMap<String, EntryMeta>,
+    /// Commands that have completed with exit code `0` at least once in this snapshot.
+    pub succeeded: HashSet<String>,
     /// Distinct commands per logical pane `session_id`, ordered oldest → newest.
     /// Empty panes have no map entry at all (zero overhead).
     pub sessions: HashMap<String, Vec<String>>,
@@ -205,6 +230,7 @@ impl ScopeSnapshot {
         let mut counts: HashMap<String, u32> = HashMap::new();
         let mut cwds: HashMap<String, HashSet<String>> = HashMap::new();
         let mut meta: HashMap<String, EntryMeta> = HashMap::new();
+        let mut succeeded: HashSet<String> = HashSet::new();
         let mut sessions: HashMap<String, Vec<String>> = HashMap::new();
         let mut session_seen: HashMap<String, HashSet<String>> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -217,6 +243,9 @@ impl ScopeSnapshot {
             }
             let owned = line.to_string();
             *counts.entry(owned.clone()).or_insert(0) += 1;
+            if r.exit == Some(0) {
+                succeeded.insert(owned.clone());
+            }
             if let Some(cwd) = r.cwd {
                 cwds.entry(owned.clone()).or_default().insert(cwd);
             }
@@ -279,6 +308,7 @@ impl ScopeSnapshot {
                 counts.remove(&r);
                 cwds.remove(&r);
                 meta.remove(&r);
+                succeeded.remove(&r);
                 dropped.insert(r);
             }
             for list in sessions.values_mut() {
@@ -292,6 +322,7 @@ impl ScopeSnapshot {
             counts,
             cwds,
             meta,
+            succeeded,
             sessions,
             generation: 1,
         }
@@ -312,6 +343,9 @@ impl ScopeSnapshot {
             return;
         }
         *self.counts.entry(cmd.clone()).or_insert(0) += 1;
+        if exit == Some(0) {
+            self.succeeded.insert(cmd.clone());
+        }
         if let Some(dir) = cwd {
             self.cwds.entry(cmd.clone()).or_default().insert(dir);
         }
@@ -336,6 +370,7 @@ impl ScopeSnapshot {
                 self.counts.remove(&dropped);
                 self.cwds.remove(&dropped);
                 self.meta.remove(&dropped);
+                self.succeeded.remove(&dropped);
                 for list in self.sessions.values_mut() {
                     list.retain(|c| *c != dropped);
                 }
@@ -356,6 +391,9 @@ impl ScopeSnapshot {
             let mut changed = false;
             if exit.is_some() && m.exit != exit {
                 m.exit = exit;
+                changed = true;
+            }
+            if exit == Some(0) && self.succeeded.insert(cmd.to_string()) {
                 changed = true;
             }
             if duration_ms.is_some() && m.duration_ms != duration_ms {
@@ -380,12 +418,26 @@ impl ScopeSnapshot {
         self.counts.remove(cmd);
         self.cwds.remove(cmd);
         self.meta.remove(cmd);
+        self.succeeded.remove(cmd);
         for list in self.sessions.values_mut() {
             list.retain(|e| e != cmd);
         }
         self.sessions.retain(|_, list| !list.is_empty());
         self.generation = self.generation.wrapping_add(1);
         true
+    }
+
+    /// Whether `cmd` should be excluded from inline ghost suggestions because
+    /// its most recent exit code indicates a real failure (not a signal/Ctrl+C
+    /// interrupt) and it has never completed with exit code `0` in this
+    /// snapshot.
+    pub fn is_failed_for_suggestion(&self, cmd: &str) -> bool {
+        !self.succeeded.contains(cmd)
+            && self
+                .meta
+                .get(cmd)
+                .and_then(|m| m.exit)
+                .is_some_and(is_failure_exit_code)
     }
 
     /// Commands run in `session_id`, oldest → newest.

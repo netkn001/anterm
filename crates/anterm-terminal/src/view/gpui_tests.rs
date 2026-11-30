@@ -6194,6 +6194,9 @@ fn seed_ghost_history(
                 duration_ms: None,
             },
         );
+        if *exit == Some(0) {
+            snap.succeeded.insert(cmd.to_string());
+        }
     }
     cx.default_global::<HistoryStore>()
         .replace_scope_for_test(&view.prompt.history_scope, snap);
@@ -6289,6 +6292,97 @@ fn ghost_skips_commands_that_failed(cx: &mut TestAppContext) {
                 view.ghost_suggestion(cx),
                 None,
                 "a command whose only run failed is never offered"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn ghost_offers_interrupted_and_previously_succeeded_commands(cx: &mut TestAppContext) {
+    let (window, _daemon) = harness(cx);
+    window
+        .update(cx, |view, _, cx| {
+            // Foreground command stopped with Ctrl+C (130) beats older commands,
+            // even when it has never exited 0.
+            seed_ghost_history(
+                view,
+                &[
+                    ("cargo test -p proto", &["/work/proj"], Some(0)),
+                    ("cargo run -p antest-app", &["/work/proj"], Some(101)),
+                    ("cargo run -p antesk-app", &["/work/proj"], Some(130)),
+                ],
+                Some("/work/proj"),
+                cx,
+            );
+            view.prompt.cmd.set("car");
+            assert_eq!(
+                view.ghost_suggestion(cx).as_deref(),
+                Some("cargo run -p antesk-app"),
+                "Ctrl+C (130) must not hide the most recent foreground command"
+            );
+
+            // SIGTERM (143) and Windows STATUS_CONTROL_C_EXIT are also allowed.
+            seed_ghost_history(
+                view,
+                &[
+                    ("cargo test -p proto", &["/work/proj"], Some(0)),
+                    ("cargo run --watch", &["/work/proj"], Some(143)),
+                ],
+                Some("/work/proj"),
+                cx,
+            );
+            view.prompt.cmd.set("car");
+            assert_eq!(
+                view.ghost_suggestion(cx).as_deref(),
+                Some("cargo run --watch"),
+            );
+
+            // A command that succeeded earlier still surfaces after a later
+            // non-zero run (e.g. a failing test), while a never-succeeded typo
+            // remains skipped.
+            let mut snap = crate::prompt::history::ScopeSnapshot::new();
+            snap.apply_record(
+                "local:1",
+                "cargo build".into(),
+                Some("/work/proj".into()),
+                100,
+                Some(0),
+                None,
+            );
+            snap.apply_record(
+                "local:1",
+                "cargo test -p proto".into(),
+                Some("/work/proj".into()),
+                200,
+                Some(0),
+                None,
+            );
+            snap.apply_record(
+                "local:1",
+                "cargo test -p proto".into(),
+                Some("/work/proj".into()),
+                300,
+                Some(101),
+                None,
+            );
+            snap.apply_record(
+                "local:1",
+                "cargo tset".into(),
+                Some("/work/proj".into()),
+                400,
+                Some(101),
+                None,
+            );
+            cx.default_global::<HistoryStore>()
+                .replace_scope_for_test(&view.prompt.history_scope, snap);
+            view.prompt.ranked_cwd = Some(std::path::PathBuf::from("/work/proj"));
+            view.invalidate_ghost_cache();
+
+            view.prompt.cmd.set("car");
+            assert_eq!(
+                view.ghost_suggestion(cx).as_deref(),
+                Some("cargo test -p proto"),
+                "a previously-succeeded command should beat older entries while skipping a typo"
             );
         })
         .unwrap();

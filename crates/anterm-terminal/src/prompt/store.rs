@@ -428,6 +428,9 @@ impl HistoryStore {
         if !previous.entries.is_empty() {
             let known: HashSet<String> = state.snapshot.entries.iter().cloned().collect();
             for line in previous.entries {
+                if previous.succeeded.contains(&line) {
+                    state.snapshot.succeeded.insert(line.clone());
+                }
                 if known.contains(&line) {
                     // Keep any exit/duration already learned in-flight if the
                     // loaded row didn't have it yet.
@@ -436,6 +439,9 @@ impl HistoryStore {
                     {
                         if cur_m.exit.is_none() && prev_m.exit.is_some() {
                             cur_m.exit = prev_m.exit;
+                            if cur_m.exit == Some(0) {
+                                state.snapshot.succeeded.insert(line.clone());
+                            }
                         }
                         if cur_m.duration_ms.is_none() && prev_m.duration_ms.is_some() {
                             cur_m.duration_ms = prev_m.duration_ms;
