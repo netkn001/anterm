@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- **iOS companion app, E2EE iroh gateway & shared headless core**: added `anterm-client-core`, `anterm-gateway`, `anterm-mobile-ffi`, and the native SwiftUI/Metal iOS companion app (`mobile/ios`) with QR pairing, end-to-end encrypted iroh transport, styled terminal reflow spans, and foreground/background auto-reconnect.
+- **Multi-line Diff wrapping & terminal font sync**: long lines in both side-by-side and unified diff views now soft-wrap cleanly across multiple visual rows with top-aligned gutters/markers and adaptive panel-width reflow, while diff code rows reactively follow terminal `font_family`, `font_size`, `line_height`, and `font_features` settings.
+- **Python `ty` language server support**: added built-in LSP detection and configuration for Astral's `ty` Python type checker/language server.
+
+### Fixed
+
+- **LSP initialization handshake**: send the `initialized` notification before flushing queued `textDocument/didOpen` requests.
+- **System tray quit cleanup**: prevent daemon respawn and properly tear down tray state when quitting the application.
+- **Gateway cross-platform build**: gate macOS-only process imports in `anterm-gateway` so non-macOS targets compile cleanly.
+
 ## [0.1.0] - 2026-11-25
 
 ### Added
@@ -24,5 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/netkn001/anterm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/netkn001/anterm/releases/tag/v0.1.0

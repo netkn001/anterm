@@ -43,7 +43,7 @@ default-members = [
 edition = "2024"
 # Single version shared across all thirteen crates via `version.workspace = true`.
 # This is the line a release bump edits (and the one nightly's `awk '/^version = /'` stamps).
-version = "0.1.0"
+version = "0.2.0"
 repository = "https://github.com/netkn001/anterm"
 license = "MIT"
 
