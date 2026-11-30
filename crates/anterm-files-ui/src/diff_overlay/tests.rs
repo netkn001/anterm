@@ -872,4 +872,440 @@ mod view_tests {
         });
         assert_eq!(branch, "new-branch");
     }
+
+    #[gpui::test]
+    fn long_lines_wrap_across_multiple_rows_in_unified_and_split_views(cx: &mut TestAppContext) {
+        let short_line = "let x = 1;";
+        let long_spaced = (0..40)
+            .map(|i| format!("token_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_unbroken = "a".repeat(260);
+
+        let file = FileDiff {
+            path: "src/long.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            added: 4,
+            removed: 1,
+            binary: false,
+            truncated: None,
+            hunks: vec![git_diff::Hunk {
+                header: "@@ -1,3 +1,5 @@".into(),
+                lines: vec![
+                    line(LineKind::Context, Some(1), Some(1), short_line),
+                    line(LineKind::Removed, Some(2), None, short_line),
+                    line(LineKind::Added, None, Some(2), &long_spaced),
+                    line(LineKind::Added, None, Some(3), &long_unbroken),
+                    line(LineKind::Added, None, Some(4), ""),
+                ],
+            }],
+        };
+        let snap = Arc::new(DiffSnapshot {
+            root: PathBuf::from("/repo"),
+            branch: "main".into(),
+            files: vec![file],
+            ..Default::default()
+        });
+        let (overlay, _events, mut vcx) = mount_overlay(cx, DiffSource::Head, snap);
+
+        // Split view (default):
+        // row 0: FileHeader, row 1: HunkHeader
+        // row 2: short context (both sides short)
+        // row 3: removed short vs added long_spaced
+        // row 4: blank left vs added long_unbroken
+        // row 5: blank left vs empty line
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let line_h = vcx.update(|_, cx| CodeFont::from_app(cx).line_height);
+        assert_eq!(line_h, px(21.), "default config 15px * 1.4 rounds to 21px");
+
+        overlay.read_with(&vcx, |o, _| {
+            let viewport = o.list.viewport_bounds();
+            let short_bounds = o.list.bounds_for_item(2).expect("short split row");
+            let spaced_bounds = o.list.bounds_for_item(3).expect("wrapped spaced split row");
+            let unbroken_bounds = o
+                .list
+                .bounds_for_item(4)
+                .expect("wrapped unbroken split row");
+            let empty_bounds = o.list.bounds_for_item(5).expect("empty split row");
+
+            assert_eq!(
+                short_bounds.size.height, line_h,
+                "single-line split row matches configured code line height"
+            );
+            assert!(
+                spaced_bounds.size.height >= line_h * 2.0,
+                "long spaced split row must wrap (got {:?})",
+                spaced_bounds.size.height
+            );
+            assert!(
+                unbroken_bounds.size.height >= line_h * 2.0,
+                "long unbroken split row must wrap (got {:?})",
+                unbroken_bounds.size.height
+            );
+            assert_eq!(
+                empty_bounds.size.height, line_h,
+                "empty split row must not collapse below one line"
+            );
+            for b in [short_bounds, spaced_bounds, unbroken_bounds, empty_bounds] {
+                assert!(
+                    b.size.width <= viewport.size.width + px(1.),
+                    "wrapped row width {:?} must fit viewport width {:?}",
+                    b.size.width,
+                    viewport.size.width
+                );
+            }
+        });
+
+        // Switch to Unified view:
+        // row 0: FileHeader, row 1: HunkHeader
+        // row 2: context short
+        // row 3: removed short
+        // row 4: added long_spaced
+        // row 5: added long_unbroken
+        // row 6: added empty
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Unified;
+            window.refresh();
+        });
+        vcx.run_until_parked();
+
+        overlay.read_with(&vcx, |o, _| {
+            let viewport = o.list.viewport_bounds();
+            let short_bounds = o.list.bounds_for_item(2).expect("short unified row");
+            let spaced_bounds = o
+                .list
+                .bounds_for_item(4)
+                .expect("wrapped spaced unified row");
+            let unbroken_bounds = o
+                .list
+                .bounds_for_item(5)
+                .expect("wrapped unbroken unified row");
+            let empty_bounds = o.list.bounds_for_item(6).expect("empty unified row");
+
+            assert_eq!(short_bounds.size.height, line_h);
+            assert!(
+                spaced_bounds.size.height >= line_h * 2.0,
+                "long spaced unified row must wrap (got {:?})",
+                spaced_bounds.size.height
+            );
+            assert!(
+                unbroken_bounds.size.height >= line_h * 2.0,
+                "long unbroken unified row must wrap (got {:?})",
+                unbroken_bounds.size.height
+            );
+            assert_eq!(empty_bounds.size.height, line_h);
+            for b in [short_bounds, spaced_bounds, unbroken_bounds, empty_bounds] {
+                assert!(
+                    b.size.width <= viewport.size.width + px(1.),
+                    "wrapped row width {:?} must fit viewport width {:?}",
+                    b.size.width,
+                    viewport.size.width
+                );
+            }
+        });
+
+        // Copying a wrapped line preserves the original unwrapped text.
+        let at_long = RowAt {
+            path: SharedString::from("src/long.rs"),
+            id: anterm_editor::diff::RowId { hunk: 0, row: 2 },
+        };
+        overlay.update_in(&mut vcx, |o, window, cx| {
+            o.start_selection(&at_long, DiffViewMode::Unified, None, window, cx);
+            o.end_selection(cx);
+            o.copy_selection(cx);
+        });
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some(long_spaced.as_str()));
+    }
+
+    #[gpui::test]
+    fn terminal_font_config_updates_diff_code_rows_reactively(cx: &mut TestAppContext) {
+        let long_line = (0..30)
+            .map(|i| format!("identifier_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let file = FileDiff {
+            path: "src/zoom.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            added: 1,
+            removed: 0,
+            binary: false,
+            truncated: None,
+            hunks: vec![git_diff::Hunk {
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![
+                    line(LineKind::Context, Some(1), Some(1), "short"),
+                    line(LineKind::Added, None, Some(2), &long_line),
+                ],
+            }],
+        };
+        let snap = Arc::new(DiffSnapshot {
+            root: PathBuf::from("/repo"),
+            branch: "main".into(),
+            files: vec![file],
+            ..Default::default()
+        });
+        let (overlay, _events, mut vcx) = mount_overlay(cx, DiffSource::Head, snap);
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        // Default config: font_size = 15.0, line_height = 1.4 -> 21px single line.
+        let (short_before, long_before) = overlay.read_with(&vcx, |o, _| {
+            (
+                o.list.bounds_for_item(2).expect("short row").size.height,
+                o.list.bounds_for_item(3).expect("long row").size.height,
+            )
+        });
+        assert_eq!(short_before, px(21.));
+
+        // Mutating Config::font_size through GPUI global update reactively
+        // notifies DiffOverlayView and remeasures wrapped rows.
+        vcx.update(|_, cx| {
+            cx.update_global::<Config, _>(|cfg, _| {
+                cfg.font_size = 22.0;
+                cfg.font_features = Some(anterm_ui_kit::config::FontFeatures(Arc::new(vec![
+                    ("calt".to_string(), 1),
+                    ("liga".to_string(), 1),
+                ])));
+            });
+        });
+        vcx.run_until_parked();
+
+        let code_font = vcx.update(|_, cx| CodeFont::from_app(cx));
+        assert_eq!(code_font.size, px(22.));
+        assert_eq!(code_font.line_height, px(31.));
+        assert!(code_font.features.is_some());
+
+        let (short_sized, long_sized) = overlay.read_with(&vcx, |o, _| {
+            (
+                o.list.bounds_for_item(2).expect("short row at 22px").size.height,
+                o.list.bounds_for_item(3).expect("long row at 22px").size.height,
+            )
+        });
+        assert_eq!(short_sized, px(31.));
+        assert!(
+            long_sized > long_before,
+            "increasing font_size must remeasure wrapped code row ({long_before:?} -> {long_sized:?})"
+        );
+
+        // Mutating Config::line_height updates row line pitch directly.
+        vcx.update(|_, cx| {
+            cx.update_global::<Config, _>(|cfg, _| {
+                cfg.line_height = 2.0;
+            });
+        });
+        vcx.run_until_parked();
+
+        let (hunk_before_ui, short_tall) = overlay.read_with(&vcx, |o, _| {
+            (
+                o.list.bounds_for_item(1).expect("hunk header").size.height,
+                o.list.bounds_for_item(2).expect("short row at 2.0x").size.height,
+            )
+        });
+        assert_eq!(short_tall, px(44.));
+
+        // Changing ui_font_size scales chrome rows (hunk header) while keeping
+        // code rows pinned to terminal font_size * line_height.
+        vcx.update(|window, cx| {
+            anterm_ui_kit::theme::apply_ui_font_size(24.0, cx);
+            window.refresh();
+        });
+        vcx.run_until_parked();
+
+        let (hunk_after_ui, short_after_ui) = overlay.read_with(&vcx, |o, _| {
+            (
+                o.list.bounds_for_item(1).expect("hunk header after ui zoom").size.height,
+                o.list.bounds_for_item(2).expect("short row after ui zoom").size.height,
+            )
+        });
+        assert!(
+            hunk_after_ui > hunk_before_ui,
+            "chrome rows must scale with ui_font_size ({hunk_before_ui:?} -> {hunk_after_ui:?})"
+        );
+        assert_eq!(
+            short_after_ui,
+            px(44.),
+            "code rows must follow terminal font settings rather than ui_font_size"
+        );
+    }
+
+    #[gpui::test]
+    fn panel_resize_reflows_wrapped_diff_rows(cx: &mut TestAppContext) {
+        struct ResizableDockHost {
+            width: gpui::Pixels,
+            overlay: Entity<DiffOverlayView>,
+        }
+
+        impl gpui::Render for ResizableDockHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(self.width)
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.overlay.clone())
+            }
+        }
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Config(anterm_ui_kit::config::CoreConfig {
+                diff_view: DiffViewMode::Unified,
+                ..Default::default()
+            }));
+            anterm_ui_kit::presets::load_registry(cx);
+            anterm_ui_kit::theme::apply_theme(None, cx);
+            let key = probe_key(HostId::LOCAL, Path::new("/repo"), &DiffSource::Head);
+            cx.default_global::<DiffProbeTracker>().inflight.insert(key);
+        });
+
+        let medium_line = (0..12)
+            .map(|i| format!("segment_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let file = FileDiff {
+            path: "src/resize.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            added: 1,
+            removed: 0,
+            binary: false,
+            truncated: None,
+            hunks: vec![git_diff::Hunk {
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![
+                    line(LineKind::Context, Some(1), Some(1), "short"),
+                    line(LineKind::Added, None, Some(2), &medium_line),
+                ],
+            }],
+        };
+        let snap = Arc::new(DiffSnapshot {
+            root: PathBuf::from("/repo"),
+            branch: "main".into(),
+            files: vec![file],
+            ..Default::default()
+        });
+
+        let mut overlay_slot = None;
+        let mut host_slot = None;
+        let window = cx.add_window(|window, cx| {
+            let overlay = cx.new(|cx| {
+                let mut v = DiffOverlayView::new(
+                    HostId::LOCAL,
+                    PathBuf::from("/repo"),
+                    DiffSource::Head,
+                    None,
+                    cx,
+                );
+                v.loading = false;
+                v.load = DiffLoad::Ready(snap);
+                v.set_header_context(DiffHeaderContext {
+                    chrome: DocumentChrome::Dock,
+                    ..Default::default()
+                });
+                v
+            });
+            overlay_slot = Some(overlay.clone());
+            let host = cx.new(|_| ResizableDockHost {
+                width: px(360.),
+                overlay,
+            });
+            host_slot = Some(host.clone());
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+        let overlay = overlay_slot.unwrap();
+        let host = host_slot.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let line_h = vcx.update(|_, cx| CodeFont::from_app(cx).line_height);
+
+        // Narrow docked panel (360px): medium line wraps across multiple lines.
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let narrow = overlay.read_with(&vcx, |o, _| {
+            o.list.bounds_for_item(3).expect("row at 360px").size
+        });
+        assert!(
+            narrow.height >= line_h * 2.0,
+            "narrow panel should wrap medium line (got {:?})",
+            narrow.height
+        );
+        assert!(
+            narrow.width <= px(361.),
+            "narrow panel row should fit 360px (got {:?})",
+            narrow.width
+        );
+
+        // Widen docked panel (1400px): same line unwraps back to a single row.
+        host.update(&mut vcx, |h, cx| {
+            h.width = px(1400.);
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let wide = overlay.read_with(&vcx, |o, _| {
+            o.list.bounds_for_item(3).expect("row at 1400px").size
+        });
+        assert_eq!(
+            wide.height, line_h,
+            "widening panel should unwrap line back to one row (got {:?})",
+            wide.height
+        );
+
+        // Narrow again (360px): re-wraps cleanly.
+        host.update(&mut vcx, |h, cx| {
+            h.width = px(360.);
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let renarrowed = overlay.read_with(&vcx, |o, _| {
+            o.list
+                .bounds_for_item(3)
+                .expect("row after narrowing again")
+                .size
+        });
+        assert_eq!(
+            renarrowed.height, narrow.height,
+            "re-narrowing panel should restore wrapped height"
+        );
+
+        // Split view also adapts when panel width changes (360px -> 1400px).
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Split;
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        let split_narrow = overlay.read_with(&vcx, |o, _| {
+            o.list.bounds_for_item(3).expect("split row at 360px").size
+        });
+        assert!(
+            split_narrow.height > narrow.height,
+            "split half-width column at 360px should wrap more lines than unified ({:?} vs {:?})",
+            split_narrow.height,
+            narrow.height
+        );
+
+        host.update(&mut vcx, |h, cx| {
+            h.width = px(1400.);
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let split_wide = overlay.read_with(&vcx, |o, _| {
+            o.list.bounds_for_item(3).expect("split row at 1400px").size
+        });
+        assert!(
+            split_wide.height < split_narrow.height,
+            "widening split panel must unwrap rows ({:?} -> {:?})",
+            split_narrow.height,
+            split_wide.height
+        );
+    }
 }

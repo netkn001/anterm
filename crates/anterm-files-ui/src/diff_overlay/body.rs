@@ -11,7 +11,10 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 
 use super::{DiffLoad, DiffOverlayView};
-use anterm_ui_kit::config::{Config, DiffViewMode};
+use anterm_ui_kit::config::{
+    Config, CoreConfig, DiffViewMode, FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX,
+    LINE_HEIGHT_MIN, gpui_font_features,
+};
 use anterm_core::git::status::DecoStatus;
 use anterm_ui_kit::git::diff::{
     self as git_diff, CommitLabel, DiffSnapshot, DiffSource, DiffStats, FileDiff, FileStatus,
@@ -147,14 +150,19 @@ impl RowsKey {
 /// would throw the reader back to the top of the tree. The rows either side of
 /// an edit are untouched, so the shared prefix and suffix are kept and only
 /// what is between them is spliced.
-pub(super) fn resync_list(list: &gpui::ListState, old: &[DiffRow], new: &[DiffRow]) {
+pub(super) fn resync_list(
+    list: &gpui::ListState,
+    old: &[DiffRow],
+    new: &[DiffRow],
+    line_height: Pixels,
+) {
     let (replaced, with) = spliced_range(old, new);
     if replaced.is_empty() && with == 0 {
         return;
     }
     list.splice(replaced, with);
     if with > 0 {
-        let _ = list.clone().with_uniform_item_height(DIFF_LINE_H);
+        let _ = list.clone().with_uniform_item_height(line_height);
     }
 }
 
@@ -230,15 +238,62 @@ pub fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
 }
 
-/// The height of one line of a patch, in either view.
+/// Typography for diff code rows, derived from the user's terminal font
+/// settings (`font_family`, `font_size`, `line_height`, `font_features`).
 ///
-/// Also what the list counts a row it has not laid out yet at. A list knows
-/// only the rows it has measured, so without an estimate for the rest a patch
-/// of any length reports itself as one screen long — and the scrollbar, which
-/// reads that height, drags the reader one screen and stops. The file and hunk
-/// rows are a few pixels taller, so the estimate runs a little short until
-/// they have been measured; a diff is overwhelmingly its lines.
-pub(super) const DIFF_LINE_H: Pixels = px(19.);
+/// Chrome rows (header bar, file rows, hunk headers, notices) stay on the UI
+/// type scale (`ui_font_size`) so the overlay matches the Changes panel, while
+/// code rows track the monospace reading configuration used in the terminal.
+#[derive(Clone, PartialEq)]
+pub(super) struct CodeFont {
+    pub(super) family: SharedString,
+    pub(super) size: Pixels,
+    pub(super) line_height: Pixels,
+    pub(super) features: Option<gpui::FontFeatures>,
+}
+
+impl CodeFont {
+    pub(super) fn from_app(cx: &gpui::App) -> Self {
+        let defaults = CoreConfig::default();
+        let cfg = cx.try_global::<Config>();
+        let family = cfg
+            .map(|c| SharedString::from(c.font_family.clone()))
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        let size_f = cfg
+            .map(|c| c.font_size)
+            .unwrap_or(defaults.font_size)
+            .clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        let mul = cfg
+            .map(|c| c.line_height)
+            .unwrap_or(defaults.line_height)
+            .clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
+        let features = cfg
+            .and_then(|c| c.font_features.as_ref())
+            .map(gpui_font_features);
+        Self {
+            family,
+            size: px(size_f),
+            line_height: px((size_f * mul).round().max(1.0)),
+            features,
+        }
+    }
+
+    fn split_gutter_w(&self) -> Pixels {
+        px((f32::from(self.size) * 3.5).round())
+    }
+
+    fn split_marker_w(&self) -> Pixels {
+        px((f32::from(self.size) * 1.2).round())
+    }
+
+    fn unified_gutter_w(&self) -> Pixels {
+        px((f32::from(self.size) * 2.9).round())
+    }
+
+    fn unified_marker_w(&self) -> Pixels {
+        px((f32::from(self.size) * 1.1).round())
+    }
+}
 
 /// The rule between one hunk and the last line of the one before it.
 ///
@@ -254,11 +309,12 @@ pub(super) fn diff_row_element(
     row: &DiffRow,
     ix: usize,
     drag: &Drag,
-    font: &SharedString,
+    code_font: &CodeFont,
     snap: &Arc<DiffSnapshot>,
     overlay: &gpui::WeakEntity<DiffOverlayView>,
     cx: &mut gpui::App,
 ) -> AnyElement {
+    let font = &code_font.family;
     match row {
         // Stands in for the gap between the groups this list used to be a
         // flex column of.
@@ -284,14 +340,14 @@ pub(super) fn diff_row_element(
         // column of code, and code that is inset from both sides reads as a
         // quotation of itself.
         DiffRow::Split { row, at } => copy_menu(
-            diff_split_row(row, at, drag, font, overlay, cx),
+            diff_split_row(row, at, drag, code_font, overlay, cx),
             ix,
             at,
             drag,
             overlay,
         ),
         DiffRow::Unified { row, at } => copy_menu(
-            diff_unified_row(row, at, drag, font, overlay, cx),
+            diff_unified_row(row, at, drag, code_font, overlay, cx),
             ix,
             at,
             drag,
@@ -597,21 +653,23 @@ fn diff_split_row(
     row: &SplitRow,
     at: &RowAt,
     drag: &Drag,
-    font: &SharedString,
+    code_font: &CodeFont,
     overlay: &gpui::WeakEntity<DiffOverlayView>,
     cx: &gpui::App,
 ) -> gpui::Div {
     h_flex()
         .w_full()
-        .h(DIFF_LINE_H)
+        .min_h(code_font.line_height)
         .items_stretch()
-        .text_xs()
-        .font_family(font.clone())
+        .text_size(code_font.size)
+        .line_height(code_font.line_height)
+        .font_family(code_font.family.clone())
         .child(diff_split_cell(
             row.left.as_ref(),
             Side::Old,
             at,
             drag,
+            code_font,
             overlay,
             cx,
         ))
@@ -621,6 +679,7 @@ fn diff_split_row(
             Side::New,
             at,
             drag,
+            code_font,
             overlay,
             cx,
         ))
@@ -631,10 +690,11 @@ fn diff_split_cell(
     side: Side,
     at: &RowAt,
     drag: &Drag,
+    code_font: &CodeFont,
     overlay: &gpui::WeakEntity<DiffOverlayView>,
     cx: &gpui::App,
 ) -> AnyElement {
-    let base = h_flex().flex_1().min_w_0().h_full().items_center();
+    let base = h_flex().flex_1().min_w_0().items_start();
     let Some(cell) = cell else {
         // Blank, but still this row's half of this column. Left inert it is a
         // dead band under the pointer — no I-beam, a press that starts
@@ -649,10 +709,18 @@ fn diff_split_cell(
             .bg(fill)
             .into_any_element();
     };
-    let (marker, tint) = match (cell.changed, side) {
-        (true, Side::Old) => ("−", Some(cx.theme().danger.opacity(0.12))),
-        (true, Side::New) => ("+", Some(cx.theme().success.opacity(0.12))),
-        (false, _) => (" ", None),
+    let (marker, marker_color, tint) = match (cell.changed, side) {
+        (true, Side::Old) => (
+            "−",
+            cx.theme().danger,
+            Some(cx.theme().danger.opacity(0.12)),
+        ),
+        (true, Side::New) => (
+            "+",
+            cx.theme().success,
+            Some(cx.theme().success.opacity(0.12)),
+        ),
+        (false, _) => ("", cx.theme().muted_foreground, None),
     };
     // A selected cell wears the theme's selection colour in place of its own
     // wash, the way selected text does anywhere else. The `+`/`−` in front of
@@ -666,18 +734,32 @@ fn diff_split_cell(
         .child(
             h_flex()
                 .flex_shrink_0()
-                .w(px(42.))
+                .w(code_font.split_gutter_w())
                 .justify_end()
+                .items_start()
                 .pr_1p5()
+                .whitespace_nowrap()
                 .text_color(cx.theme().muted_foreground)
                 .child(cell.no.map(|n| n.to_string()).unwrap_or_default()),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .w(code_font.split_marker_w())
+                .justify_center()
+                .items_start()
+                .whitespace_nowrap()
+                .text_color(marker_color)
+                .child(marker),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .child(format!("{marker} {}", cell.text)),
+                .pr_2()
+                .whitespace_normal()
+                .when_some(code_font.features.clone(), |d, f| d.font_features(f))
+                .child(cell.text.clone()),
         )
         .into_any_element()
 }
@@ -685,21 +767,19 @@ fn diff_split_cell(
 /// One line of the unified view.
 ///
 /// Every measurement it shares with [`diff_split_cell`] is shared on purpose —
-/// the same 19px row, the same `text_xs` in the same family, and above all the
-/// same `0.12` wash behind an addition and a removal. The two views are one
-/// diff seen twice; a different green would read as a different thing.
+/// the same configured code font size, line pitch, and ligatures, soft wrapping
+/// with top-aligned gutter/marker columns, and above all the same `0.12` wash
+/// behind an addition and a removal. The two views are one diff seen twice; a
+/// different green would read as a different thing.
 ///
-/// What differs is forced by the shape. The line numbers get 34px a side
-/// rather than 42 (there are two gutters here in front of one column of text,
-/// not one in front of each), and the `+`/`−` gets a column of its own rather
-/// than riding in the text: with three kinds of line stacked in one column, an
-/// inlined marker would leave the context lines' code starting two characters
-/// left of everything else.
+/// What differs is forced by the shape. The two line-number gutters each take
+/// slightly less horizontal room than split's single gutter, separated from the
+/// change column by a hairline.
 fn diff_unified_row(
     row: &UnifiedRow,
     at: &RowAt,
     drag: &Drag,
-    font: &SharedString,
+    code_font: &CodeFont,
     overlay: &gpui::WeakEntity<DiffOverlayView>,
     cx: &gpui::App,
 ) -> gpui::Div {
@@ -708,12 +788,15 @@ fn diff_unified_row(
         LineKind::Removed => (cx.theme().danger, Some(cx.theme().danger.opacity(0.12))),
         LineKind::Context => (cx.theme().muted_foreground, None),
     };
+    let gutter_w = code_font.unified_gutter_w();
     let gutter = |no: Option<u32>| {
         h_flex()
             .flex_shrink_0()
-            .w(px(34.))
+            .w(gutter_w)
             .justify_end()
+            .items_start()
             .pr_1p5()
+            .whitespace_nowrap()
             .text_color(cx.theme().muted_foreground)
             .child(no.map(|n| n.to_string()).unwrap_or_default())
     };
@@ -723,10 +806,11 @@ fn diff_unified_row(
     };
     diff_row_drag(h_flex(), at, None, drag, overlay)
         .w_full()
-        .h(DIFF_LINE_H)
-        .items_center()
-        .text_xs()
-        .font_family(font.clone())
+        .min_h(code_font.line_height)
+        .items_stretch()
+        .text_size(code_font.size)
+        .line_height(code_font.line_height)
+        .font_family(code_font.family.clone())
         .when_some(fill, |line, bg| line.bg(bg))
         .child(gutter(row.old))
         .child(gutter(row.new))
@@ -737,18 +821,27 @@ fn diff_unified_row(
             div()
                 .flex_shrink_0()
                 .w(HAIRLINE_W)
-                .h_full()
                 .bg(hunk_rule(cx)),
         )
         .child(
-            div()
+            h_flex()
                 .flex_shrink_0()
-                .w(px(12.))
-                .text_center()
+                .w(code_font.unified_marker_w())
+                .justify_center()
+                .items_start()
+                .whitespace_nowrap()
                 .text_color(marker_color)
                 .child(unified_marker(row.kind)),
         )
-        .child(div().flex_1().min_w_0().truncate().child(row.text.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_2()
+                .whitespace_normal()
+                .when_some(code_font.features.clone(), |d, f| d.font_features(f))
+                .child(row.text.clone()),
+        )
 }
 
 /// Which layout the overlay draws. One setting for the window, not one per

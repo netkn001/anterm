@@ -29,10 +29,9 @@ mod tests;
 
 pub use body::{HAIRLINE_W, deco_status, hairline, tabular};
 use body::{
-    CHIP_FILL, CLOSE_TILE, CONTROL_H, DIFF_LINE_H, DiffBody, Drag, LIST_INSET, ROW_INSET,
-    ROW_RADIUS, RowsFrom, RowsKey, diff_row_element, empty_snapshot, focused_file, focused_name,
-    label_byline, now_unix, probe_key, resync_list, scm_epoch, source_subject, untracked_focus,
-    view_mode,
+    CHIP_FILL, CLOSE_TILE, CONTROL_H, CodeFont, DiffBody, Drag, LIST_INSET, ROW_INSET, ROW_RADIUS,
+    RowsFrom, RowsKey, diff_row_element, empty_snapshot, focused_file, focused_name, label_byline,
+    now_unix, probe_key, resync_list, scm_epoch, source_subject, untracked_focus, view_mode,
 };
 
 /// How much of an untracked file the preview will read. Past this the card
@@ -198,6 +197,10 @@ pub struct DiffOverlayView {
     pub epoch: Option<u64>,
     pub helix_pending: Option<char>,
     header_ctx: DiffHeaderContext,
+    /// Last `(rem_size, code_font)` measured by `list`, so changes to either UI
+    /// zoom or terminal font settings invalidate cached wrapped row heights
+    /// even when viewport width stays fixed.
+    last_typography: Option<(gpui::Pixels, CodeFont)>,
 }
 
 impl EventEmitter<DiffOverlayEvent> for DiffOverlayView {}
@@ -229,6 +232,7 @@ impl DiffOverlayView {
         focus: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let line_height = CodeFont::from_app(cx).line_height;
         let mut view = Self {
             host_id,
             cwd,
@@ -243,13 +247,15 @@ impl DiffOverlayView {
             selection: None,
             selecting: false,
             list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(256.))
-                .with_uniform_item_height(DIFF_LINE_H),
+                .with_uniform_item_height(line_height),
             rows: Rc::new(Vec::new()),
             rows_key: None,
             epoch: None,
             helix_pending: None,
             header_ctx: DiffHeaderContext::default(),
+            last_typography: None,
         };
+        cx.observe_global::<Config>(|_, cx| cx.notify()).detach();
         DiffProbeTracker::register(cx.weak_entity(), cx);
         view.spawn_probe(cx);
         view
@@ -425,15 +431,16 @@ impl DiffOverlayView {
             }
         }
 
+        let line_h = f32::from(CodeFont::from_app(cx).line_height);
         if mods.control {
             match key {
                 "d" => {
-                    scroll_by_px(&self.list, f32::from(DIFF_LINE_H) * 14.0);
+                    scroll_by_px(&self.list, line_h * 14.0);
                     cx.notify();
                     return true;
                 }
                 "u" => {
-                    scroll_by_px(&self.list, -f32::from(DIFF_LINE_H) * 14.0);
+                    scroll_by_px(&self.list, -line_h * 14.0);
                     cx.notify();
                     return true;
                 }
@@ -447,22 +454,22 @@ impl DiffOverlayView {
                 true
             }
             "j" | "down" => {
-                scroll_by_px(&self.list, f32::from(DIFF_LINE_H) * 3.0);
+                scroll_by_px(&self.list, line_h * 3.0);
                 cx.notify();
                 true
             }
             "k" | "up" => {
-                scroll_by_px(&self.list, -f32::from(DIFF_LINE_H) * 3.0);
+                scroll_by_px(&self.list, -line_h * 3.0);
                 cx.notify();
                 true
             }
             "pagedown" => {
-                scroll_by_px(&self.list, f32::from(DIFF_LINE_H) * 14.0);
+                scroll_by_px(&self.list, line_h * 14.0);
                 cx.notify();
                 true
             }
             "pageup" => {
-                scroll_by_px(&self.list, -f32::from(DIFF_LINE_H) * 14.0);
+                scroll_by_px(&self.list, -line_h * 14.0);
                 cx.notify();
                 true
             }
@@ -987,7 +994,7 @@ impl DiffOverlayView {
             .into_any_element()
     }
 
-    fn sync_rows(&mut self, cx: &App) -> DiffBody {
+    fn sync_rows(&mut self, line_height: gpui::Pixels, cx: &App) -> DiffBody {
         let mode = view_mode(cx);
         let snap = match &self.load {
             DiffLoad::Loading => return DiffBody::Message(t(L10nKey::DiffReading)),
@@ -1053,7 +1060,7 @@ impl DiffOverlayView {
                 ),
             };
             let key = from.to_key();
-            resync_list(&self.list, &self.rows, &rows);
+            resync_list(&self.list, &self.rows, &rows, line_height);
             self.rows = Rc::new(rows);
             self.rows_key = Some(key);
         } else if let Some(held) = self.rows_key.as_mut() {
@@ -1062,9 +1069,13 @@ impl DiffOverlayView {
         DiffBody::Rows(snap)
     }
 
-    fn diff_rows_list(&self, snap: Arc<DiffSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_rows_list(
+        &self,
+        snap: Arc<DiffSnapshot>,
+        code_font: CodeFont,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let rows = Rc::clone(&self.rows);
-        let font = Self::font_family(cx);
         let overlay = cx.entity().downgrade();
         let list = self.list.clone();
         let drag = Drag {
@@ -1075,7 +1086,7 @@ impl DiffOverlayView {
             #[cfg(test)]
             row_probe::record();
             match rows.get(ix) {
-                Some(row) => diff_row_element(row, ix, &drag, &font, &snap, &overlay, cx),
+                Some(row) => diff_row_element(row, ix, &drag, &code_font, &snap, &overlay, cx),
                 None => div().into_any_element(),
             }
         })
@@ -1088,11 +1099,20 @@ impl DiffOverlayView {
 impl Render for DiffOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.spawn_untracked_preview_if_needed(cx);
-        let body = self.sync_rows(cx);
+        let code_font = CodeFont::from_app(cx);
+        let body = self.sync_rows(code_font.line_height, cx);
+
+        let typography = (window.rem_size(), code_font.clone());
+        if self.last_typography.as_ref() != Some(&typography) {
+            if self.last_typography.is_some() {
+                self.list.remeasure();
+            }
+            self.last_typography = Some(typography);
+        }
 
         let content = match body {
             DiffBody::Message(text) => self.diff_message(text, cx),
-            DiffBody::Rows(snap) => self.diff_rows_list(snap, cx),
+            DiffBody::Rows(snap) => self.diff_rows_list(snap, code_font, cx),
         };
 
         let chrome = self.header_ctx.chrome;
