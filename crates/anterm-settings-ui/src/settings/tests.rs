@@ -1,9 +1,19 @@
 use super::*;
 use anterm_core::ssh_profile::HostPort;
 
-fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
+struct LocaleGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for LocaleGuard {
+    fn drop(&mut self) {
+        anterm_i18n::set_locale("en");
+    }
+}
+
+fn locale_lock() -> LocaleGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    anterm_i18n::set_locale("en");
+    LocaleGuard(guard)
 }
 
 #[test]
@@ -406,6 +416,7 @@ fn the_stacking_width_follows_the_interface_font() {
 
 #[test]
 fn a_row_is_marked_by_its_label_or_by_the_keywords_behind_it() {
+    let _locale = locale_lock();
     // Straight label hit.
     assert!(row_matches_query(
         SettingsSection::Appearance,
@@ -433,6 +444,7 @@ fn a_row_is_marked_by_its_label_or_by_the_keywords_behind_it() {
 
 #[test]
 fn a_query_that_matches_nothing_is_distinguishable_from_one_that_does() {
+    let _locale = locale_lock();
     assert_eq!(total_match_count("zzqqxx"), 0);
     assert!(total_match_count("blur") > 0);
     assert!(total_match_count("palette") > 0);
@@ -489,6 +501,7 @@ fn every_section_has_search_entries() {
 
 #[test]
 fn best_matching_section_can_reach_every_section() {
+    let _locale = locale_lock();
     for section in SettingsSection::ALL {
         let entry = settings_search_entries()
             .iter()
@@ -506,6 +519,7 @@ fn best_matching_section_can_reach_every_section() {
 
 #[test]
 fn previously_unsearchable_settings_are_findable() {
+    let _locale = locale_lock();
     use SettingsSection::*;
     let cases: Vec<(&str, SettingsSection)> = vec![
         ("opacity", Appearance),
@@ -554,6 +568,7 @@ fn previously_unsearchable_settings_are_findable() {
 
 #[test]
 fn index_titles_match_rendered_row_labels() {
+    let _locale = locale_lock();
     for title in [
         "Starting directory",
         "Restore last layout",
@@ -580,6 +595,7 @@ fn index_titles_match_rendered_row_labels() {
 
 #[test]
 fn agent_rows_are_in_the_search_index() {
+    let _locale = locale_lock();
     for agent in anterm_core::agent_hooks::HookAgent::ALL {
         assert!(
             settings_search_entries()
@@ -637,6 +653,7 @@ fn group_buckets_sort_imported_first_and_ungrouped_last() {
 
 #[test]
 fn group_labels_name_the_file_and_the_app() {
+    let _locale = locale_lock();
     assert_eq!(
         ssh_group_label(anterm_core::ssh_config::IMPORTED_GROUP),
         "~/.ssh/config"
@@ -1047,6 +1064,7 @@ mod window_tests {
     fn clearing_ui_font_restores_stock_font_and_ssh_password_marks_form_dirty(
         cx: &mut TestAppContext,
     ) {
+        let _locale = super::locale_lock();
         let (view, mut vcx) = mount_settings(cx);
         let stock = vcx.update(|_, cx| Theme::global(cx).font_family.clone());
 

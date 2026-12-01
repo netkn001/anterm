@@ -2689,6 +2689,7 @@ mod unix_tests {
 
     #[test]
     fn sync_update_without_esu_flushes_after_the_deadline() {
+        anterm_ui_kit::config::pin_test_config_dir();
         let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
 
@@ -2721,62 +2722,129 @@ mod unix_tests {
 
     #[test]
     fn sync_update_suppresses_intermediate_wakeups() {
+        anterm_ui_kit::config::pin_test_config_dir();
         let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
 
-        // Send an opening DEC ?2026h chunk and a second buffered chunk without ESU.
-        DaemonMsg::Output(b"\x1b[?2026hhello ".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        daemon_side.flush().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        DaemonMsg::Output(b"world".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        daemon_side.flush().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-
-        let mut early_wakeups = 0usize;
-        while let Ok(ev) = term.events.try_recv() {
-            if matches!(ev, AlacEvent::Wakeup) {
-                early_wakeups += 1;
+        let wait_cwd = |expected: &str| {
+            let expected = PathBuf::from(expected);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut spins = 0u32;
+            while term.foreground_cwd().as_ref() != Some(&expected) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "reader did not reach cwd fence {expected:?} (got {:?})",
+                    term.foreground_cwd()
+                );
+                if spins < 32 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                spins += 1;
             }
-        }
-        assert_eq!(
-            early_wakeups, 0,
-            "buffered chunks inside an open ?2026h must not emit Wakeup"
-        );
+        };
 
-        // Closing ESU flushes the frame and emits a single Wakeup.
-        DaemonMsg::Output(b"!\x1b[?2026l".to_vec())
+        // Ensure the reader thread is scheduled and parked before starting
+        // vte's 150 ms ?2026 sync-update timeout. `DaemonMsg::Cwd` flushes any
+        // preceding Output batch without emitting `AlacEvent::Wakeup`, giving a
+        // deterministic fence instead of blind sleeps.
+        DaemonMsg::Cwd(PathBuf::from("/sync-ready"))
             .encode(&mut daemon_side)
             .unwrap();
         daemon_side.flush().unwrap();
+        wait_cwd("/sync-ready");
 
-        let mut wakeups = 0usize;
-        for _ in 0..200 {
+        for attempt in 0..3 {
+            while term.events.try_recv().is_ok() {}
+            let started = std::time::Instant::now();
+
+            // Send an opening DEC ?2026h chunk and force the reader to flush it.
+            let fence1 = format!("/sync-{attempt}-1");
+            DaemonMsg::Output(b"\x1b[?2026hhello ".to_vec())
+                .encode(&mut daemon_side)
+                .unwrap();
+            DaemonMsg::Cwd(PathBuf::from(&fence1))
+                .encode(&mut daemon_side)
+                .unwrap();
+            daemon_side.flush().unwrap();
+            wait_cwd(&fence1);
+
+            // Send a second buffered chunk without ESU and flush it too.
+            let fence2 = format!("/sync-{attempt}-2");
+            DaemonMsg::Output(b"world".to_vec())
+                .encode(&mut daemon_side)
+                .unwrap();
+            DaemonMsg::Cwd(PathBuf::from(&fence2))
+                .encode(&mut daemon_side)
+                .unwrap();
+            daemon_side.flush().unwrap();
+            wait_cwd(&fence2);
+
+            let mut early_wakeups = 0usize;
             while let Ok(ev) = term.events.try_recv() {
                 if matches!(ev, AlacEvent::Wakeup) {
-                    wakeups += 1;
+                    early_wakeups += 1;
                 }
             }
-            if wakeups > 0 {
-                break;
+            if early_wakeups > 0
+                && attempt < 2
+                && started.elapsed() >= std::time::Duration::from_millis(140)
+            {
+                // On heavily loaded CI runners a scheduling stall longer than
+                // vte's 150 ms SYNC_UPDATE_TIMEOUT legitimately flushes the
+                // open ?2026h block; reset the screen and retry cleanly.
+                let reset = format!("/sync-{attempt}-reset");
+                DaemonMsg::Output(b"\x1b[?2026l\x1b[2J\x1b[H".to_vec())
+                    .encode(&mut daemon_side)
+                    .unwrap();
+                DaemonMsg::Cwd(PathBuf::from(&reset))
+                    .encode(&mut daemon_side)
+                    .unwrap();
+                daemon_side.flush().unwrap();
+                wait_cwd(&reset);
+                continue;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(
+                early_wakeups,
+                0,
+                "buffered chunks inside an open ?2026h must not emit Wakeup (elapsed {:?})",
+                started.elapsed()
+            );
+
+            // Closing ESU flushes the frame and emits a single Wakeup.
+            DaemonMsg::Output(b"!\x1b[?2026l".to_vec())
+                .encode(&mut daemon_side)
+                .unwrap();
+            daemon_side.flush().unwrap();
+
+            let mut wakeups = 0usize;
+            for _ in 0..200 {
+                while let Ok(ev) = term.events.try_recv() {
+                    if matches!(ev, AlacEvent::Wakeup) {
+                        wakeups += 1;
+                    }
+                }
+                if wakeups > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(wakeups, 1, "closing ?2026l must emit Wakeup");
+            let row0: String = {
+                let t = term.term.lock();
+                (0..12)
+                    .map(|c| {
+                        t.grid()[alacritty_terminal::index::Line(0)]
+                            [alacritty_terminal::index::Column(c)]
+                        .c
+                    })
+                    .collect()
+            };
+            assert_eq!(row0, "hello world!");
+            return;
         }
-        assert_eq!(wakeups, 1, "closing ?2026l must emit Wakeup");
-        let row0: String = {
-            let t = term.term.lock();
-            (0..12)
-                .map(|c| {
-                    t.grid()[alacritty_terminal::index::Line(0)]
-                        [alacritty_terminal::index::Column(c)]
-                    .c
-                })
-                .collect()
-        };
-        assert_eq!(row0, "hello world!");
+        unreachable!("final attempt asserts directly");
     }
 
     #[test]
@@ -4182,6 +4250,34 @@ mod dec_mode_2027_tests {
             b"\x1b[2;1H\x1b[1J\x1b[1;1Hhello world",
         );
         assert_eq!(term.selection_to_string().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn sync_update_buffered_chunks_do_not_report_mutation() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::Config as TermConfig;
+
+        let mut term = Term::new(TermConfig::default(), &TermSize::new(40, 10), VoidListener);
+        let mut proc: ansi::Processor = ansi::Processor::new();
+        let mut guard = term_adapter::KeyboardStackGuard::default();
+
+        assert!(
+            !term_adapter::advance(&mut proc, &mut term, &mut guard, b"\x1b[?2026hhello "),
+            "opening ?2026h chunk must buffer without reporting a visible mutation"
+        );
+        assert!(
+            !term_adapter::advance(&mut proc, &mut term, &mut guard, b"world"),
+            "intermediate chunk inside open ?2026h must not report mutation"
+        );
+        assert!(
+            term_adapter::advance(&mut proc, &mut term, &mut guard, b"!\x1b[?2026l"),
+            "closing ?2026l must flush buffered bytes and report mutation"
+        );
+        let row0: String = (0..12)
+            .map(|c| term.grid()[Line(0)][Column(c)].c)
+            .collect();
+        assert_eq!(row0, "hello world!");
     }
 
     #[test]
