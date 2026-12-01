@@ -291,7 +291,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "anterm-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-editor-ui",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-client-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anterm-core",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-protocol",
  "anyhow",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-editor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-protocol",
  "encoding_rs",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-editor-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-editor",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-files-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-editor",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-protocol",
@@ -457,11 +457,11 @@ dependencies = [
 
 [[package]]
 name = "anterm-i18n"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "anterm-mobile-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-client-core",
  "anterm-core",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-remote-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-i18n",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-gateway",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-settings-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-gateway",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-terminal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anterm-client-core",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-ui-kit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anterm-core",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "anterm-updater"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anterm-core",
  "anterm-protocol",

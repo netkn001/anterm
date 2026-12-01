@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- **Oklab/OKLCH theme engine, 33 Zed-style themes, Ghostty import & live preview**: upgraded theme color derivation and WCAG contrast lifting to perceptually uniform Oklab/OKLCH color math, expanded the built-in catalog with 33 Zed-style light/dark presets, added Ghostty theme file import, and enabled instant live preview in the theme picker.
+
+### Fixed
+
+- **Inline ghost suggestion history filtering**: treat user/signal-interrupted commands (`Ctrl+C` / `130`, `SIGTERM` / `143`, `SIGPIPE` / `141`, Windows `STATUS_CONTROL_C_EXIT`, etc.) and commands that have previously exited `0` as valid candidates instead of hiding the most recent command behind older history entries, while continuing to suppress commands that have only ever failed.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
@@ -38,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/netkn001/anterm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/netkn001/anterm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/netkn001/anterm/releases/tag/v0.1.0
