@@ -623,11 +623,11 @@ struct BuiltinSpec {
     ansi16: [(u8, u8, u8); 16],
 }
 
-/// Curated Zed-aligned built-in themes: 13 light + 20 dark, mostly paired for
+/// Curated Zed-aligned built-in themes: 14 light + 21 dark, mostly paired for
 /// seamless Light / Dark / System switching. Every theme preserves crisp
 /// surface hierarchy, restrained chroma, and full WCAG readability.
-static BUILTINS: [BuiltinSpec; 33] = [
-    // ── Light themes (13) ────────────────────────────────────────────────
+static BUILTINS: [BuiltinSpec; 35] = [
+    // ── Light themes (14) ────────────────────────────────────────────────
     BuiltinSpec {
         id: "light",
         name: "Light",
@@ -1005,7 +1005,36 @@ static BUILTINS: [BuiltinSpec; 33] = [
             (0x43, 0x43, 0x6c),
         ],
     },
-    // ── Dark themes (20) ─────────────────────────────────────────────────
+    BuiltinSpec {
+        id: "montserrat_light",
+        name: "Montserrat Light",
+        background: 0xf4f2ec,
+        foreground: 0x333a35,
+        accent: 0x267645,
+        caret: Some(0x267645),
+        selection: Some(0xd3e0d5),
+        rail: Some(0xeae8e0),
+        popover: Some(0xfbfaf6),
+        ansi16: [
+            (0x33, 0x3a, 0x35),
+            (0xb8, 0x46, 0x4c),
+            (0x26, 0x76, 0x45),
+            (0x90, 0x67, 0x16),
+            (0x2e, 0x6c, 0xa8),
+            (0x85, 0x4c, 0x96),
+            (0x1f, 0x78, 0x7d),
+            (0x74, 0x7a, 0x75),
+            (0x5f, 0x66, 0x61),
+            (0xa2, 0x37, 0x3d),
+            (0x1e, 0x63, 0x39),
+            (0x7c, 0x56, 0x0d),
+            (0x22, 0x5a, 0x92),
+            (0x70, 0x3b, 0x82),
+            (0x16, 0x64, 0x69),
+            (0x45, 0x4d, 0x47),
+        ],
+    },
+    // ── Dark themes (21) ─────────────────────────────────────────────────
     BuiltinSpec {
         id: "dark",
         name: "Dark",
@@ -1586,6 +1615,35 @@ static BUILTINS: [BuiltinSpec; 33] = [
             (0xd9, 0x74, 0xbf),
             (0x74, 0xd8, 0xd4),
             (0xff, 0xff, 0xff),
+        ],
+    },
+    BuiltinSpec {
+        id: "montserrat_dark",
+        name: "Montserrat Dark",
+        background: 0x262b28,
+        foreground: 0xe2ddd5,
+        accent: 0x62b878,
+        caret: Some(0x7ac98d),
+        selection: Some(0x36463c),
+        rail: Some(0x1f2421),
+        popover: Some(0x2f3531),
+        ansi16: [
+            (0x37, 0x3d, 0x39),
+            (0xdf, 0x77, 0x7a),
+            (0x62, 0xb8, 0x78),
+            (0xe0, 0xc5, 0x7c),
+            (0x6e, 0xae, 0xe2),
+            (0xc1, 0x88, 0xcf),
+            (0x64, 0xc0, 0xc4),
+            (0xcc, 0xc7, 0xbe),
+            (0x6d, 0x75, 0x70),
+            (0xec, 0x91, 0x93),
+            (0x80, 0xcd, 0x93),
+            (0xec, 0xd6, 0x99),
+            (0x8d, 0xc2, 0xed),
+            (0xd3, 0xa3, 0xdf),
+            (0x83, 0xd4, 0xd7),
+            (0xf2, 0xee, 0xe7),
         ],
     },
 ];
