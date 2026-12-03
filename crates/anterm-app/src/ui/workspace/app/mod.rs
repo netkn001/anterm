@@ -1935,8 +1935,14 @@ impl Render for AntermApp {
                         .into_any_element(),
                     None => {
                         let several = active_tab.pane.leaves().len() > 1;
+                        let cfg = cx.global::<Config>();
                         let chrome = crate::ui::workspace::pane::PaneChrome {
-                            dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
+                            inactive_opacity: (several && cfg.dim_inactive_panes).then_some(
+                                cfg.inactive_pane_opacity.clamp(
+                                    crate::core::config::INACTIVE_PANE_OPACITY_MIN,
+                                    crate::core::config::INACTIVE_PANE_OPACITY_MAX,
+                                ),
+                            ),
                             rearrangeable: several,
                             hovered: self.pane_hover.clone(),
                             lifted: crate::ui::workspace::pane_drag::lifted(&self.pane_drag),

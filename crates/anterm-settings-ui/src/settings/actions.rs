@@ -22,7 +22,10 @@ use anterm_ui_kit::config::{
 use anterm_ui_kit::config_store::ConfigStore;
 use anterm_ui_kit::presets::Fill;
 use anterm_ui_kit::theme::{apply_theme, set_menus};
-use anterm_ui_kit::config::{FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN};
+use anterm_ui_kit::config::{
+    FONT_SIZE_MAX, FONT_SIZE_MIN, INACTIVE_PANE_OPACITY_MAX, INACTIVE_PANE_OPACITY_MIN,
+    LINE_HEIGHT_MAX, LINE_HEIGHT_MIN,
+};
 use anterm_ui_kit::intent::{
     RECORD_COMMIT_DELAY_MS, ThemeEdit, clear_window_override_values, hsla_to_u32, join_shell_args,
     split_shell_args, wd_path_saveable,
@@ -137,6 +140,12 @@ impl SettingsWindow {
 
     pub fn set_dim_inactive_panes(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.dim_inactive_panes = on);
+    }
+
+    pub fn set_inactive_pane_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(INACTIVE_PANE_OPACITY_MIN, INACTIVE_PANE_OPACITY_MAX);
+        self.update_config(cx, |cfg| cfg.inactive_pane_opacity = clamped);
+        cx.refresh_windows();
     }
 
     pub fn set_auto_hide_titlebar_buttons(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1033,6 +1042,9 @@ impl SettingsWindow {
         match title {
             L10nKey::SettingsDimInactivePanes => {
                 self.set_dim_inactive_panes(defaults.dim_inactive_panes, cx)
+            }
+            L10nKey::SettingsInactivePaneOpacity => {
+                self.set_inactive_pane_opacity(defaults.inactive_pane_opacity, cx)
             }
             L10nKey::SettingsAutoHideTitlebarButtons => {
                 self.set_auto_hide_titlebar_buttons(defaults.auto_hide_titlebar_buttons, cx)

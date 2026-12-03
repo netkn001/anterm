@@ -556,6 +556,10 @@ impl SettingsWindow {
         let config = cx.global::<Config>();
         let overridden = window_overrides_active(config, cfg!(target_os = "windows"));
         let dim_inactive_panes = config.dim_inactive_panes;
+        let inactive_pane_opacity = config.inactive_pane_opacity.clamp(
+            anterm_ui_kit::config::INACTIVE_PANE_OPACITY_MIN,
+            anterm_ui_kit::config::INACTIVE_PANE_OPACITY_MAX,
+        );
         let auto_hide_titlebar_buttons = config.auto_hide_titlebar_buttons;
         let opacity = Self::effective_window_opacity(cx);
 
@@ -639,6 +643,36 @@ impl SettingsWindow {
             cx,
             |this, on, _, cx| this.set_dim_inactive_panes(on, cx),
         );
+        let inactive_opacity_row = dim_inactive_panes.then(|| {
+            let min = anterm_ui_kit::config::INACTIVE_PANE_OPACITY_MIN;
+            let max = anterm_ui_kit::config::INACTIVE_PANE_OPACITY_MAX;
+            let app = cx.entity().downgrade();
+            let release_app = app.clone();
+            let control = kit::slider(
+                "inactive-pane-opacity",
+                (inactive_pane_opacity - min) / (max - min),
+                format!("{:.0}%", inactive_pane_opacity * 100.),
+                &tk,
+                Rc::new(move |f, _window, cx| {
+                    let v = ((min + f * (max - min)) * 100.).round() / 100.;
+                    anterm_ui_kit::config_store::ConfigStore::update_in_memory(cx, |cfg| {
+                        cfg.inactive_pane_opacity = v.clamp(min, max);
+                    });
+                    cx.refresh_windows();
+                    let _ = app.update(cx, |_, cx| cx.notify());
+                }),
+                Rc::new(move |_window, cx| {
+                    let _ = release_app.update(cx, |this, cx| this.persist_settings_config(cx));
+                }),
+            );
+            self.settings_row(
+                t(L10nKey::SettingsInactivePaneOpacity),
+                t(L10nKey::SettingsInactivePaneOpacityDesc),
+                control,
+                cx,
+            )
+            .into_any_element()
+        });
         let auto_hide_chrome = self.settings_switch(
             "auto-hide-titlebar-buttons",
             auto_hide_titlebar_buttons,
@@ -697,6 +731,7 @@ impl SettingsWindow {
             )
             .into_any_element(),
         );
+        rows.extend(inactive_opacity_row);
         rows.push(
             self.settings_row(
                 t(L10nKey::SettingsAutoHideTitlebarButtons),

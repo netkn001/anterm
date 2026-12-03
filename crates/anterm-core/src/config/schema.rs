@@ -177,6 +177,8 @@ pub struct Config {
     pub window_backdrop: WindowBackdrop,
     #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
+    #[serde(default = "default_inactive_pane_opacity")]
+    pub inactive_pane_opacity: f32,
     /// Paint the title bar's buttons — new tab and the two panel toggles —
     /// only while the pointer is over the bar they sit in. Off by default: a
     /// button that is not on screen is a button nobody finds, and the switch
@@ -745,6 +747,7 @@ impl Default for Config {
             window_blur: None,
             window_backdrop: WindowBackdrop::default(),
             dim_inactive_panes: true,
+            inactive_pane_opacity: default_inactive_pane_opacity(),
             auto_hide_titlebar_buttons: false,
             keybindings: HashMap::new(),
             keybinding_preset: default_preset(),
@@ -947,6 +950,16 @@ pub const FONT_SIZE_MIN: f32 = 4.0;
 pub const FONT_SIZE_MAX: f32 = 256.0;
 pub const LINE_HEIGHT_MIN: f32 = 0.5;
 pub const LINE_HEIGHT_MAX: f32 = 4.0;
+
+/// Bounds and default for `inactive_pane_opacity`, shared by `sanitize`,
+/// split-pane rendering, and the Settings slider so none of them can drift.
+pub const INACTIVE_PANE_OPACITY_DEFAULT: f32 = 0.55;
+pub const INACTIVE_PANE_OPACITY_MIN: f32 = 0.2;
+pub const INACTIVE_PANE_OPACITY_MAX: f32 = 1.0;
+
+pub(super) fn default_inactive_pane_opacity() -> f32 {
+    INACTIVE_PANE_OPACITY_DEFAULT
+}
 
 pub(super) fn default_ui_font_size() -> f32 {
     UI_FONT_SIZE_DEFAULT

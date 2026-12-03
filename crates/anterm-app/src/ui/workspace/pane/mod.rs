@@ -25,14 +25,11 @@ const DIVIDER_THICKNESS: f32 = 5.;
 /// here so that field's docs can point at the real numbers instead of
 /// duplicating them.
 pub(crate) const LIFTED_DIM: f32 = 0.45;
-/// How opaque an unfocused pane in a split paints while `dim_inactive_panes`
-/// is on.
-pub(crate) const INACTIVE_DIM: f32 = 0.55;
 
 /// What a tab wants drawn around its panes this frame.
 pub(crate) struct PaneChrome {
-    /// Fade every pane but the focused one.
-    pub dim_inactive: bool,
+    /// Opacity for unfocused panes in a split while `dim_inactive_panes` is on.
+    pub inactive_opacity: Option<f32>,
     /// Whether a pane can be picked up and put somewhere else. False for a tab
     /// holding one pane: there is nowhere to move it to.
     pub rearrangeable: bool,
@@ -149,8 +146,8 @@ impl Pane<PaneSlot> {
                 // keeps the plain opacity style.
                 let dim = if lifted {
                     LIFTED_DIM
-                } else if chrome.dim_inactive && !focused {
-                    INACTIVE_DIM
+                } else if !focused {
+                    chrome.inactive_opacity.unwrap_or(1.0)
                 } else {
                     1.0
                 };

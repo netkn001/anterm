@@ -98,6 +98,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Appearance,
+            title: SettingsInactivePaneOpacity,
+            keywords: SettingsSearchInactivePaneOpacityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
             title: SettingsAutoHideTitlebarButtons,
             keywords: SettingsSearchAutoHideTitlebarButtonsKeywords,
         },
@@ -567,6 +572,7 @@ impl SearchEntry {
     pub(super) fn config_key(&self) -> &'static str {
         match self.title {
             L10nKey::SettingsDimInactivePanes => "dim_inactive_panes",
+            L10nKey::SettingsInactivePaneOpacity => "inactive_pane_opacity",
             L10nKey::SettingsAutoHideTitlebarButtons => "auto_hide_titlebar_buttons",
             L10nKey::SettingsCursorBlink => "cursor_blink",
             L10nKey::SettingsCursorShape => "cursor_style",
@@ -651,6 +657,7 @@ impl SearchEntry {
             L10nKey::SettingsBlur => t(L10nKey::SettingsBlurDesc),
             L10nKey::SettingsBackdrop => t(L10nKey::SettingsBackdropDesc),
             L10nKey::SettingsDimInactivePanes => t(L10nKey::SettingsDimInactivePanesDesc),
+            L10nKey::SettingsInactivePaneOpacity => t(L10nKey::SettingsInactivePaneOpacityDesc),
             L10nKey::SettingsAutoHideTitlebarButtons => {
                 t(L10nKey::SettingsAutoHideTitlebarButtonsDesc)
             }
@@ -737,6 +744,9 @@ impl SearchEntry {
         match self.title {
             L10nKey::SettingsDimInactivePanes => {
                 cfg.dim_inactive_panes != defaults.dim_inactive_panes
+            }
+            L10nKey::SettingsInactivePaneOpacity => {
+                cfg.inactive_pane_opacity != defaults.inactive_pane_opacity
             }
             L10nKey::SettingsAutoHideTitlebarButtons => {
                 cfg.auto_hide_titlebar_buttons != defaults.auto_hide_titlebar_buttons

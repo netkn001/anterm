@@ -149,6 +149,38 @@ fn the_titlebar_buttons_switch_is_found_by_key_and_name_and_marks_only_itself() 
     assert_eq!(changed, vec![L10nKey::SettingsAutoHideTitlebarButtons]);
 }
 
+#[test]
+fn inactive_pane_opacity_is_searchable_and_tracks_modification() {
+    let _locale = locale_lock();
+    let entry = settings_search_entries()
+        .iter()
+        .find(|e| e.title == L10nKey::SettingsInactivePaneOpacity)
+        .unwrap();
+    assert!(entry.section == SettingsSection::Appearance);
+    for locale in ["en", "zh-CN"] {
+        anterm_i18n::set_locale(locale);
+        let name = t(L10nKey::SettingsInactivePaneOpacity);
+        for query in ["inactive_pane_opacity", name] {
+            assert!(entry_matches(entry, query), "{locale}: {query}");
+            assert_eq!(
+                best_matching_section(query).unwrap().profile_label(),
+                SettingsSection::Appearance.profile_label(),
+                "{locale}: {query}"
+            );
+        }
+    }
+    anterm_i18n::set_locale("en");
+
+    let mut cfg = Config::default();
+    cfg.inactive_pane_opacity = 0.8;
+    let changed = settings_search_entries()
+        .iter()
+        .filter(|e| e.modified(&cfg))
+        .map(|e| e.title)
+        .collect::<Vec<_>>();
+    assert_eq!(changed, vec![L10nKey::SettingsInactivePaneOpacity]);
+}
+
 /// A shortcut is the first thing someone searching a settings window for a
 /// feature by name is after, and the Keybindings page was the one page the
 /// search could not see into: searching "split" found the settings that

@@ -20,7 +20,8 @@ pub use schema::{
     BellMode, Config, ConfirmClose, CursorStyle, CustomShell, DOCUMENT_RATIO_HALF,
     DOCUMENT_RATIO_MAX, DOCUMENT_RATIO_MIN, DOCUMENT_RATIO_STOPS, DOCUMENT_RATIO_THIRD,
     DOCUMENT_RATIO_TWO_THIRDS, DiffViewMode, DocumentLayout, FONT_SIZE_MAX, FONT_SIZE_MIN,
-    FontFeatures, KeybindingOverride, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, LinkFileOpen,
+    FontFeatures, INACTIVE_PANE_OPACITY_DEFAULT, INACTIVE_PANE_OPACITY_MAX,
+    INACTIVE_PANE_OPACITY_MIN, KeybindingOverride, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, LinkFileOpen,
     MAX_SCROLLBACK, MouseZoomModifier, NewTabPosition, NotifyMode, ProfileUsage,
     PromptCursorStyle, RightPanelTab, SUPPORTED_GUI_LANGUAGES, ShellConfig, StartupMode,
     TabBarPosition, UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UpdateChannel,
@@ -29,8 +30,8 @@ pub use schema::{
 };
 
 use schema::{
-    default_document_ratio, default_gui_language, default_right_panel_width, default_sidebar_width,
-    default_ui_font_size,
+    default_document_ratio, default_gui_language, default_inactive_pane_opacity,
+    default_right_panel_width, default_sidebar_width, default_ui_font_size,
 };
 
 /// Where the saved SSH hosts live, beside `config.json` (#911).
@@ -288,6 +289,12 @@ impl Config {
             .window_opacity
             .filter(|o| o.is_finite())
             .map(|o| o.clamp(0.2, 1.0));
+        if !self.inactive_pane_opacity.is_finite() {
+            self.inactive_pane_opacity = default_inactive_pane_opacity();
+        }
+        self.inactive_pane_opacity = self
+            .inactive_pane_opacity
+            .clamp(INACTIVE_PANE_OPACITY_MIN, INACTIVE_PANE_OPACITY_MAX);
         if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
             self.sidebar_width = default_sidebar_width();
         }

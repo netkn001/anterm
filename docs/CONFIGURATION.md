@@ -86,6 +86,7 @@ Every key is optional and falls back to its built-in default if omitted. Invalid
 | `theme_legible_palette` | `bool` | Automatically improves contrast of low-contrast ANSI colors against the active background. |
 | `window_opacity` / `window_blur` / `window_backdrop` | `number \| bool \| string` | Optional window transparency, blur, and native backdrop effect. |
 | `dim_inactive_panes` | `bool` | Slightly dims unfocused split panes (`true` by default). |
+| `inactive_pane_opacity` | `number` | Opacity (`0.2`–`1.0`) for unfocused split panes while `dim_inactive_panes` is enabled (`0.55` by default). |
 | `auto_hide_titlebar_buttons` | `bool` | Show title-bar action tiles only while hovering over the title bar. |
 | `tab_bar_position` | `"top" \| "left"` | Place tabs in the top strip or the virtualized left sidebar (with tag filters and sections). |
 | `sidebar_width` / `sidebar_collapsed` | `number \| bool` | Left sidebar width in pixels and collapsed state. |

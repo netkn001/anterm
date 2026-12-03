@@ -190,6 +190,38 @@ fn dim_inactive_panes_defaults_on_and_round_trips() {
 }
 
 #[test]
+fn inactive_pane_opacity_defaults_round_trips_and_sanitizes() {
+    assert_eq!(
+        Config::default().inactive_pane_opacity,
+        INACTIVE_PANE_OPACITY_DEFAULT
+    );
+
+    let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+    assert_eq!(old.inactive_pane_opacity, INACTIVE_PANE_OPACITY_DEFAULT);
+
+    let custom: Config = serde_json::from_str(r#"{"inactive_pane_opacity": 0.8}"#).unwrap();
+    assert_eq!(custom.inactive_pane_opacity, 0.8);
+    let json = serde_json::to_string(&custom).unwrap();
+    let back: Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.inactive_pane_opacity, 0.8);
+
+    let clamp = |value: f32| {
+        let mut cfg = Config {
+            inactive_pane_opacity: value,
+            ..Config::default()
+        };
+        cfg.sanitize();
+        cfg.inactive_pane_opacity
+    };
+    assert_eq!(clamp(0.75), 0.75);
+    assert_eq!(clamp(0.0), INACTIVE_PANE_OPACITY_MIN);
+    assert_eq!(clamp(-0.5), INACTIVE_PANE_OPACITY_MIN);
+    assert_eq!(clamp(2.0), INACTIVE_PANE_OPACITY_MAX);
+    assert_eq!(clamp(f32::NAN), INACTIVE_PANE_OPACITY_DEFAULT);
+    assert_eq!(clamp(f32::INFINITY), INACTIVE_PANE_OPACITY_DEFAULT);
+}
+
+#[test]
 fn auto_hide_titlebar_buttons_defaults_off_and_round_trips() {
     assert!(!Config::default().auto_hide_titlebar_buttons);
 
