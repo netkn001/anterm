@@ -51,7 +51,7 @@ fn dark_is_inferred_from_background() {
             "rose_pine_dawn",
             "tokyo_night_day",
             "kanagawa_lotus",
-            "montserrat_light",
+            "verdant",
         ]
     );
     let dark: Vec<_> = builtins()
