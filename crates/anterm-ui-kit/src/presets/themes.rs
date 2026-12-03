@@ -7,12 +7,12 @@ use super::{DEFAULT_ID, Fill, Image, RejectedThemes, Theme, Themes, color, contr
 
 impl Theme {
     fn from_builtin(b: &BuiltinSpec) -> Theme {
-        let bg = b.background;
+        let bg = b.background.color();
         Theme {
             id: b.id.to_string(),
             name: b.name.to_string(),
             dark: is_dark(bg),
-            background: Fill::Solid(bg),
+            background: b.background,
             foreground: b.foreground,
             accent: b.accent,
             caret: b.caret,
@@ -613,7 +613,7 @@ pub fn builtins() -> Vec<Theme> {
 struct BuiltinSpec {
     id: &'static str,
     name: &'static str,
-    background: u32,
+    background: Fill,
     foreground: u32,
     accent: u32,
     caret: Option<u32>,
@@ -631,7 +631,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "light",
         name: "Light",
-        background: 0xfafaf9,
+        background: Fill::Solid(0xfafaf9),
         foreground: 0x1f2328,
         accent: 0x2f68c5,
         caret: None,
@@ -660,7 +660,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "one_light",
         name: "One Light",
-        background: 0xfafafa,
+        background: Fill::Solid(0xfafafa),
         foreground: 0x383a42,
         accent: 0x4078f2,
         caret: None,
@@ -689,7 +689,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "github_light",
         name: "GitHub Light",
-        background: 0xffffff,
+        background: Fill::Solid(0xffffff),
         foreground: 0x1f2328,
         accent: 0x0969da,
         caret: None,
@@ -718,7 +718,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "ayu_light",
         name: "Ayu Light",
-        background: 0xf8f9fa,
+        background: Fill::Solid(0xf8f9fa),
         foreground: 0x5c6166,
         accent: 0xd97d1e,
         caret: Some(0xe68a2e),
@@ -747,7 +747,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "alabaster",
         name: "Alabaster",
-        background: 0xf7f7f7,
+        background: Fill::Solid(0xf7f7f7),
         foreground: 0x1c1c1c,
         accent: 0x325cc0,
         caret: Some(0x325cc0),
@@ -776,7 +776,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "flexoki_light",
         name: "Flexoki Light",
-        background: 0xfffcf0,
+        background: Fill::Solid(0xfffcf0),
         foreground: 0x100f0f,
         accent: 0x205ea6,
         caret: Some(0x205ea6),
@@ -805,7 +805,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "everforest_light",
         name: "Everforest Light",
-        background: 0xfdf6e3,
+        background: Fill::Solid(0xfdf6e3),
         foreground: 0x4b565c,
         accent: 0x3a94c5,
         caret: Some(0x4b565c),
@@ -834,7 +834,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "gruvbox_light",
         name: "Gruvbox Light",
-        background: 0xfbf1c7,
+        background: Fill::Solid(0xfbf1c7),
         foreground: 0x3c3836,
         accent: 0xaf3a03,
         caret: Some(0x3c3836),
@@ -863,7 +863,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "solarized_light",
         name: "Solarized Light",
-        background: 0xfdf6e3,
+        background: Fill::Solid(0xfdf6e3),
         foreground: 0x3b535b,
         accent: 0x268bd2,
         caret: Some(0x3b535b),
@@ -892,7 +892,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "catppuccin_latte",
         name: "Catppuccin Latte",
-        background: 0xeff1f5,
+        background: Fill::Solid(0xeff1f5),
         foreground: 0x4c4f69,
         accent: 0x1e66f5,
         caret: Some(0xdc8a78),
@@ -921,7 +921,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "rose_pine_dawn",
         name: "Rosé Pine Dawn",
-        background: 0xfaf4ed,
+        background: Fill::Solid(0xfaf4ed),
         foreground: 0x575279,
         accent: 0x907aa9,
         caret: Some(0x907aa9),
@@ -950,7 +950,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "tokyo_night_day",
         name: "Tokyo Night Day",
-        background: 0xe6e7ed,
+        background: Fill::Solid(0xe6e7ed),
         foreground: 0x343b58,
         accent: 0x2e7de9,
         caret: Some(0x2e7de9),
@@ -979,7 +979,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "kanagawa_lotus",
         name: "Kanagawa Lotus",
-        background: 0xf2ecbc,
+        background: Fill::Solid(0xf2ecbc),
         foreground: 0x545464,
         accent: 0x4d699b,
         caret: Some(0x545464),
@@ -1008,37 +1008,40 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "verdant",
         name: "Verdant",
-        background: 0xf5faf7,
-        foreground: 0x2a3932,
-        accent: 0x259458,
-        caret: Some(0x259458),
-        selection: Some(0xd4ece0),
-        rail: Some(0xebf3ee),
-        popover: Some(0xfbfefd),
+        background: Fill::Vertical {
+            top: 0xfffef7,
+            bottom: 0xeefbf2,
+        },
+        foreground: 0x24362a,
+        accent: 0x269e4a,
+        caret: Some(0x269e4a),
+        selection: Some(0xd5f2de),
+        rail: Some(0xf1f9f3),
+        popover: Some(0xffffff),
         ansi16: [
-            (0x2a, 0x39, 0x32),
-            (0xdc, 0x4c, 0x64),
-            (0x25, 0x94, 0x58),
-            (0xbf, 0x82, 0x10),
-            (0x26, 0x7e, 0xe0),
-            (0xa2, 0x50, 0xbf),
-            (0x0e, 0x91, 0x91),
-            (0x6f, 0x80, 0x77),
-            (0x58, 0x6b, 0x61),
-            (0xc2, 0x38, 0x50),
-            (0x1b, 0x7c, 0x47),
-            (0x9b, 0x66, 0x07),
-            (0x1b, 0x68, 0xc2),
-            (0x89, 0x3d, 0xa6),
-            (0x09, 0x78, 0x78),
-            (0x3c, 0x4f, 0x45),
+            (0x24, 0x36, 0x2a),
+            (0xe5, 0x4d, 0x5e),
+            (0x26, 0x9e, 0x4a),
+            (0xcc, 0x81, 0x06),
+            (0x1e, 0x80, 0xe6),
+            (0xa8, 0x52, 0xc2),
+            (0x0b, 0x96, 0x8e),
+            (0x6b, 0x7f, 0x72),
+            (0x55, 0x6b, 0x5d),
+            (0xc7, 0x34, 0x46),
+            (0x1a, 0x7f, 0x39),
+            (0xa1, 0x64, 0x03),
+            (0x15, 0x68, 0xc4),
+            (0x8a, 0x39, 0xa6),
+            (0x06, 0x78, 0x72),
+            (0x38, 0x4d, 0x3f),
         ],
     },
     // ── Dark themes (21) ─────────────────────────────────────────────────
     BuiltinSpec {
         id: "dark",
         name: "Dark",
-        background: 0x18191c,
+        background: Fill::Solid(0x18191c),
         foreground: 0xe3e5ea,
         accent: 0x6c9ee8,
         caret: None,
@@ -1067,7 +1070,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "one_dark_pro",
         name: "One Dark Pro",
-        background: 0x282c34,
+        background: Fill::Solid(0x282c34),
         foreground: 0xabb2bf,
         accent: 0x528bff,
         caret: Some(0x528bff),
@@ -1096,7 +1099,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "github_dark",
         name: "GitHub Dark",
-        background: 0x0d1117,
+        background: Fill::Solid(0x0d1117),
         foreground: 0xe6edf3,
         accent: 0x58a6ff,
         caret: Some(0x58a6ff),
@@ -1125,7 +1128,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "ayu_dark",
         name: "Ayu Dark",
-        background: 0x0b0e14,
+        background: Fill::Solid(0x0b0e14),
         foreground: 0xbfbdb6,
         accent: 0xd48b28,
         caret: Some(0xe6b450),
@@ -1154,7 +1157,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "ayu_mirage",
         name: "Ayu Mirage",
-        background: 0x1f2430,
+        background: Fill::Solid(0x1f2430),
         foreground: 0xcccac2,
         accent: 0xe09b3d,
         caret: Some(0xffcc66),
@@ -1183,7 +1186,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "vesper",
         name: "Vesper",
-        background: 0x101010,
+        background: Fill::Solid(0x101010),
         foreground: 0xe6e6e6,
         accent: 0xebaa73,
         caret: Some(0xffc799),
@@ -1212,7 +1215,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "flexoki_dark",
         name: "Flexoki Dark",
-        background: 0x100f0f,
+        background: Fill::Solid(0x100f0f),
         foreground: 0xcecdc3,
         accent: 0x4385be,
         caret: Some(0xcecdc3),
@@ -1241,7 +1244,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "everforest_dark",
         name: "Everforest Dark",
-        background: 0x2d353b,
+        background: Fill::Solid(0x2d353b),
         foreground: 0xd3c6aa,
         accent: 0x83b074,
         caret: Some(0xd3c6aa),
@@ -1270,7 +1273,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "gruvbox_dark",
         name: "Gruvbox Dark",
-        background: 0x282828,
+        background: Fill::Solid(0x282828),
         foreground: 0xebdbb2,
         accent: 0xfe8019,
         caret: Some(0xebdbb2),
@@ -1299,7 +1302,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "solarized_dark",
         name: "Solarized Dark",
-        background: 0x002b36,
+        background: Fill::Solid(0x002b36),
         foreground: 0x9dabab,
         accent: 0x268bd2,
         caret: Some(0x9dabab),
@@ -1328,7 +1331,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "catppuccin_mocha",
         name: "Catppuccin Mocha",
-        background: 0x1e1e2e,
+        background: Fill::Solid(0x1e1e2e),
         foreground: 0xcdd6f4,
         accent: 0x89b4fa,
         // Rosewater, the cursor colour Catppuccin's own terminal spec names —
@@ -1359,7 +1362,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "catppuccin_macchiato",
         name: "Catppuccin Macchiato",
-        background: 0x24273a,
+        background: Fill::Solid(0x24273a),
         foreground: 0xcad3f5,
         accent: 0x8aadf4,
         caret: Some(0xf4dbd6),
@@ -1388,7 +1391,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "rose_pine",
         name: "Rosé Pine",
-        background: 0x191724,
+        background: Fill::Solid(0x191724),
         foreground: 0xe0def4,
         accent: 0xc4a7e7,
         caret: Some(0xc4a7e7),
@@ -1417,7 +1420,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "rose_pine_moon",
         name: "Rosé Pine Moon",
-        background: 0x232136,
+        background: Fill::Solid(0x232136),
         foreground: 0xe0def4,
         accent: 0xc4a7e7,
         caret: Some(0xc4a7e7),
@@ -1446,7 +1449,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "tokyo_night",
         name: "Tokyo Night",
-        background: 0x1a1b26,
+        background: Fill::Solid(0x1a1b26),
         foreground: 0xc0caf5,
         accent: 0x7aa2f7,
         caret: Some(0xc0caf5),
@@ -1475,7 +1478,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "tokyo_night_storm",
         name: "Tokyo Night Storm",
-        background: 0x24283b,
+        background: Fill::Solid(0x24283b),
         foreground: 0xc0caf5,
         accent: 0x7aa2f7,
         caret: Some(0xc0caf5),
@@ -1504,7 +1507,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "kanagawa_wave",
         name: "Kanagawa Wave",
-        background: 0x1f1f28,
+        background: Fill::Solid(0x1f1f28),
         foreground: 0xdcd7ba,
         accent: 0x7e9cd8,
         caret: Some(0xdcd7ba),
@@ -1533,7 +1536,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "nord",
         name: "Nord",
-        background: 0x2e3440,
+        background: Fill::Solid(0x2e3440),
         foreground: 0xd8dee9,
         accent: 0x88c0d0,
         caret: Some(0xd8dee9),
@@ -1562,7 +1565,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "dracula",
         name: "Dracula",
-        background: 0x282a36,
+        background: Fill::Solid(0x282a36),
         foreground: 0xf8f8f2,
         accent: 0xbd93f9,
         caret: Some(0xf8f8f2),
@@ -1591,7 +1594,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "harbor",
         name: "Harbor",
-        background: 0x1d2022,
+        background: Fill::Solid(0x1d2022),
         foreground: 0xe4eef5,
         accent: 0x6c96b4,
         caret: None,
@@ -1620,7 +1623,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     BuiltinSpec {
         id: "montserrat_dark",
         name: "Montserrat Dark",
-        background: 0x262b28,
+        background: Fill::Solid(0x262b28),
         foreground: 0xe2ddd5,
         accent: 0x62b878,
         caret: Some(0x7ac98d),

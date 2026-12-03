@@ -17,7 +17,7 @@ use gpui::{App, Global, Hsla};
 
 use crate::palette_colors::ActivePalette;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fill {
     Solid(u32),
     Vertical { top: u32, bottom: u32 },

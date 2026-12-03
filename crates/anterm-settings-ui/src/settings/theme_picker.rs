@@ -13,7 +13,7 @@ fn rgb_of((r, g, b): (u8, u8, u8)) -> gpui::Rgba {
 
 /// The colors a theme is recognised by at a glance.
 struct Swatch {
-    bg: gpui::Rgba,
+    bg: gpui::Background,
     rail: gpui::Rgba,
     divider: gpui::Rgba,
     selection: gpui::Rgba,
@@ -26,8 +26,13 @@ impl Swatch {
     fn of(p: &presets::Theme) -> Self {
         let n = p.neutrals();
         let ansi = std::array::from_fn(|i| rgb_of(p.ansi16[i]));
+        let bg = anterm_ui_kit::theme::window_background_opaque(&presets::ActiveBackground {
+            fill: p.background,
+            opacity: None,
+            image: None,
+        });
         Self {
-            bg: rgb(n.background),
+            bg,
             rail: rgb(n.rail),
             divider: rgb(n.divider),
             selection: rgb(n.selection),
