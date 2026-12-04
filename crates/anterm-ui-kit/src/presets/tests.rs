@@ -83,6 +83,7 @@ fn dark_is_inferred_from_background() {
             "dracula",
             "harbor",
             "montserrat_dark",
+            "verdant_dark",
         ]
     );
 }
@@ -1069,7 +1070,7 @@ fn mix_blends_channels() {
 #[test]
 fn all_builtins_have_unique_ids_and_names() {
     let list = builtins();
-    assert_eq!(list.len(), 35);
+    assert_eq!(list.len(), 36);
     let ids: std::collections::HashSet<_> = list.iter().map(|t| &t.id).collect();
     let names: std::collections::HashSet<_> = list.iter().map(|t| &t.name).collect();
     assert_eq!(ids.len(), list.len());

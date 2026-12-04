@@ -623,10 +623,10 @@ struct BuiltinSpec {
     ansi16: [(u8, u8, u8); 16],
 }
 
-/// Curated Zed-aligned built-in themes: 14 light + 21 dark, mostly paired for
+/// Curated Zed-aligned built-in themes: 14 light + 22 dark, mostly paired for
 /// seamless Light / Dark / System switching. Every theme preserves crisp
 /// surface hierarchy, restrained chroma, and full WCAG readability.
-static BUILTINS: [BuiltinSpec; 35] = [
+static BUILTINS: [BuiltinSpec; 36] = [
     // ── Light themes (14) ────────────────────────────────────────────────
     BuiltinSpec {
         id: "light",
@@ -1007,7 +1007,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
     },
     BuiltinSpec {
         id: "verdant",
-        name: "Verdant",
+        name: "Verdant Light",
         background: Fill::Vertical {
             top: 0xfffef7,
             bottom: 0xeefbf2,
@@ -1037,7 +1037,7 @@ static BUILTINS: [BuiltinSpec; 35] = [
             (0x38, 0x4d, 0x3f),
         ],
     },
-    // ── Dark themes (21) ─────────────────────────────────────────────────
+    // ── Dark themes (22) ─────────────────────────────────────────────────
     BuiltinSpec {
         id: "dark",
         name: "Dark",
@@ -1647,6 +1647,38 @@ static BUILTINS: [BuiltinSpec; 35] = [
             (0xd3, 0xa3, 0xdf),
             (0x83, 0xd4, 0xd7),
             (0xf2, 0xee, 0xe7),
+        ],
+    },
+    BuiltinSpec {
+        id: "verdant_dark",
+        name: "Verdant Dark",
+        background: Fill::Vertical {
+            top: 0x252d31,
+            bottom: 0x1f2e28,
+        },
+        foreground: 0xe6efe9,
+        accent: 0x52cf7c,
+        caret: Some(0x76e39b),
+        selection: Some(0x2f4b40),
+        rail: Some(0x1d2527),
+        popover: Some(0x2d373a),
+        ansi16: [
+            (0x34, 0x3f, 0x41),
+            (0xf4, 0x78, 0x88),
+            (0x52, 0xcf, 0x7c),
+            (0xf0, 0xca, 0x6e),
+            (0x6a, 0xb6, 0xf7),
+            (0xcf, 0x8c, 0xe6),
+            (0x4d, 0xd4, 0xc8),
+            (0xcd, 0xdb, 0xd2),
+            (0x6b, 0x7c, 0x79),
+            (0xff, 0x96, 0xa3),
+            (0x7a, 0xe2, 0x9c),
+            (0xf8, 0xdc, 0x92),
+            (0x8e, 0xcb, 0xfc),
+            (0xe0, 0xab, 0xf2),
+            (0x78, 0xe5, 0xdb),
+            (0xf2, 0xf8, 0xf4),
         ],
     },
 ];
