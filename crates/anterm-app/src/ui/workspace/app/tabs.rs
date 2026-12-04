@@ -213,6 +213,14 @@ impl AntermApp {
         }
         let slot = PaneSlot::Ready(view.clone());
         replace_leaf_in(&mut self.tabs, slot_id, slot.clone());
+        if let Some(index) = self.tabs.iter().position(|t| {
+            t.pane
+                .leaves()
+                .iter()
+                .any(|l| l.entity_id() == slot.entity_id())
+        }) {
+            self.sync_tab_broadcast(index, cx);
+        }
         if was_focused {
             self.focus_leaf(&slot, window, cx);
         }
@@ -469,6 +477,14 @@ impl AntermApp {
             dead.entity_id(),
             PaneSlot::Ready(fresh.clone()),
         );
+        if let Some(index) = self.tabs.iter().position(|t| {
+            t.pane
+                .leaves()
+                .iter()
+                .any(|l| l.entity_id() == fresh.entity_id())
+        }) {
+            self.sync_tab_broadcast(index, cx);
+        }
         self.maximized = None;
         self.focus_leaf(&PaneSlot::Ready(fresh), window, cx);
         self.save_session(cx);
@@ -626,6 +642,7 @@ impl AntermApp {
             return None;
         }
         self.maximized = None;
+        self.sync_tab_broadcast(self.active, cx);
         self.focus_leaf(&new, window, cx);
         self.save_session(cx);
         cx.notify();
@@ -694,6 +711,7 @@ impl AntermApp {
                 if let Some(leaf) = &focused {
                     kill_pane_off_thread(leaf.read(cx).pane_route(), leaf.read(cx).pane_id, cx);
                 }
+                self.sync_tab_broadcast(self.active, cx);
                 self.focus_active(window, cx);
                 self.save_session(cx);
                 cx.notify();
@@ -737,6 +755,7 @@ impl AntermApp {
                     self.maximized = None;
                     self.focus_active(window, cx);
                 }
+                self.sync_tab_broadcast(index, cx);
                 self.save_session(cx);
                 cx.notify();
             }
@@ -995,6 +1014,7 @@ impl AntermApp {
             self.renaming = None;
         }
         self.maximized = None;
+        self.sync_tab_broadcast(self.active, cx);
         if let Some(leaf) = first {
             self.focus_leaf(&leaf, window, cx);
         }
@@ -1150,11 +1170,19 @@ impl AntermApp {
         let Some(slot) = tab.pane.take_leaf(&slot) else {
             return;
         };
+        let old_active = self.active;
         let fresh = Tab::new(crate::ui::workspace::pane::Pane::leaf(slot));
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, fresh);
+        let source_index = if at <= old_active {
+            old_active + 1
+        } else {
+            old_active
+        };
         self.maximized = None;
         self.active = at;
+        self.sync_tab_broadcast(at, cx);
+        self.sync_tab_broadcast(source_index, cx);
         self.focus_active(window, cx);
         self.save_session(cx);
         cx.notify();
@@ -1424,6 +1452,7 @@ impl AntermApp {
         let tab = &mut self.tabs[index];
         let panes = std::mem::replace(&mut tab.pane, Pane::Empty);
         tab.zoomed = None;
+        tab.broadcast.turn_off();
         tab.last_focused = None;
         tab.focus_origin.clear();
         tab.asleep = Some(Asleep { layout, view, home });
@@ -1525,8 +1554,191 @@ impl AntermApp {
         if let Some(leaf) = leaf {
             let handle = leaf.read(cx).focus_handle.clone();
             self.maximized = Some(leaf);
+            // Zooming hides sibling panes; turn broadcast off so keystrokes
+            // are never sent blindly to panes the user cannot see.
+            self.sync_tab_broadcast(self.active, cx);
             window.focus(&handle, cx);
             cx.notify();
+        }
+    }
+
+    /// Whether tab `index` currently has multi-pane broadcast active.
+    pub(crate) fn tab_is_broadcasting(&self, index: usize) -> bool {
+        self.tab_broadcast_counts(index).is_some()
+    }
+
+    /// `(participating, total)` pane counts while broadcast is active in tab
+    /// `index`, or `None` when broadcast is off (or the tab is zoomed/single-pane).
+    pub(crate) fn tab_broadcast_counts(&self, index: usize) -> Option<(usize, usize)> {
+        if self.tab_is_zoomed(index) {
+            return None;
+        }
+        let tab = self.tabs.get(index)?;
+        let ids: Vec<gpui::EntityId> = tab.pane.leaves().iter().map(|l| l.entity_id()).collect();
+        tab.broadcast.counts(&ids)
+    }
+
+    /// Reconciles tab `index`'s broadcast state against its current pane layout
+    /// and pushes each live terminal's [`PaneBroadcastStatus`].
+    pub(crate) fn sync_tab_broadcast(&mut self, index: usize, cx: &mut Context<Self>) {
+        let zoomed = self.tab_is_zoomed(index);
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let leaves = tab.pane.leaves();
+        let ids: Vec<gpui::EntityId> = leaves.iter().map(|l| l.entity_id()).collect();
+        if zoomed || tab.is_asleep() {
+            tab.broadcast.turn_off();
+        } else {
+            tab.broadcast.reconcile(&ids);
+        }
+        let updates: Vec<(Entity<TerminalView>, crate::terminal::view::PaneBroadcastStatus)> =
+            tab.pane
+                .terminals()
+                .into_iter()
+                .map(|t| {
+                    let status = tab.broadcast.status_for(t.entity_id());
+                    (t, status)
+                })
+                .collect();
+        for (term, status) in updates {
+            term.update(cx, |view, cx| view.set_broadcast_status(status, cx));
+        }
+    }
+
+    pub(crate) fn toggle_broadcast_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_broadcast_input_in(self.active, window, cx);
+    }
+
+    pub(crate) fn toggle_broadcast_input_in(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane_count) = self.tabs.get(index).map(|t| t.pane.leaves().len()) else {
+            return;
+        };
+        let was_active = self.tabs[index].broadcast.is_active();
+        if !was_active && pane_count < 2 {
+            struct BroadcastHint;
+            window.push_notification(
+                gpui_kit::component::notification::Notification::new()
+                    .id::<BroadcastHint>()
+                    .message(t(L10nKey::BroadcastNeedsMultiplePanes)),
+                cx,
+            );
+            return;
+        }
+        // Entering broadcast while zoomed unzooms first so every target pane
+        // is visible on screen before keystrokes fan out.
+        if !was_active && self.tab_is_zoomed(index) {
+            if index == self.active {
+                if let Some(leaf) = self.maximized.take() {
+                    remember_leaf_in(&mut self.tabs, leaf.entity_id());
+                }
+            } else {
+                self.tabs[index].zoomed = None;
+            }
+        }
+        self.tabs[index].broadcast.toggle_all(pane_count);
+        self.sync_tab_broadcast(index, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_broadcast_input(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.broadcast.turn_off() {
+            self.sync_tab_broadcast(self.active, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_pane_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.tabs.get(self.active).and_then(|tab| {
+            tab.pane
+                .focused_leaf(window, cx)
+                .or_else(|| tab.focus_target())
+                .map(|slot| slot.entity_id())
+        }) else {
+            return;
+        };
+        self.toggle_pane_broadcast_by_id(pane_id, window, cx);
+    }
+
+    pub(crate) fn toggle_pane_broadcast_by_id(
+        &mut self,
+        pane_id: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == pane_id))
+        else {
+            return;
+        };
+        let ids: Vec<gpui::EntityId> = self.tabs[index]
+            .pane
+            .leaves()
+            .iter()
+            .map(|l| l.entity_id())
+            .collect();
+        if ids.len() < 2 {
+            struct BroadcastHint;
+            window.push_notification(
+                gpui_kit::component::notification::Notification::new()
+                    .id::<BroadcastHint>()
+                    .message(t(L10nKey::BroadcastNeedsMultiplePanes)),
+                cx,
+            );
+            return;
+        }
+        if !self.tabs[index].broadcast.is_active() && self.tab_is_zoomed(index) {
+            if index == self.active {
+                if let Some(leaf) = self.maximized.take() {
+                    remember_leaf_in(&mut self.tabs, leaf.entity_id());
+                }
+            } else {
+                self.tabs[index].zoomed = None;
+            }
+        }
+        self.tabs[index].broadcast.toggle_pane(pane_id, &ids);
+        self.sync_tab_broadcast(index, cx);
+        cx.notify();
+    }
+
+    pub(super) fn broadcast_input_from(
+        &mut self,
+        source: gpui::EntityId,
+        input: &crate::terminal::view::BroadcastInput,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == source))
+        else {
+            return;
+        };
+        if self.tab_is_zoomed(index) {
+            return;
+        }
+        let tab = &self.tabs[index];
+        if !tab.broadcast.is_participating(source) {
+            return;
+        }
+        let targets: Vec<Entity<TerminalView>> = tab
+            .pane
+            .terminals()
+            .into_iter()
+            .filter(|t| t.entity_id() != source && tab.broadcast.is_participating(t.entity_id()))
+            .collect();
+        for target in targets {
+            target.update(cx, |view, cx| view.receive_broadcast_input(input, cx));
         }
     }
 

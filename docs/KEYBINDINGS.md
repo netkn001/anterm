@@ -35,6 +35,8 @@ Default keyboard shortcuts shipped with **anterm**. You can view or record short
 | `FocusNextPane` / `FocusPrevPane` | <kbd>⌘ ]</kbd> / <kbd>⌘ [</kbd> | <kbd>Ctrl+Shift+]</kbd> / <kbd>Ctrl+Shift+[</kbd> |
 | `FocusPaneLeft` / `Right` / `Up` / `Down` | <kbd>⌘ ⌥ ←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> | <kbd>Alt+←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> |
 | `ToggleMaximizePane` | <kbd>⌘ ⇧ ↵</kbd> | <kbd>Ctrl+Shift+Enter</kbd> |
+| `ToggleBroadcastInput` (Broadcast to all panes in tab) | <kbd>⌘ ⌥ I</kbd> | <kbd>Ctrl+Alt+Shift+I</kbd> |
+| `TogglePaneBroadcast` (Include / exclude pane in broadcast) | <kbd>⌘ ⌥ ⇧ I</kbd> | *(via pane badge, context menu, or bindable)* |
 
 ## Command Palette, Panels & Window Chrome
 

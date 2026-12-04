@@ -1516,4 +1516,31 @@ mod gpui_tests {
             }
         });
     }
+
+    #[gpui::test]
+    fn broadcast_input_ships_industry_standard_chords(cx: &mut TestAppContext) {
+        use gpui::Action as _;
+        cx.update(|cx| {
+            running_on_json(cx, "{}");
+            let all_chord = per_platform("secondary-alt-i", "secondary-alt-shift-i");
+            assert_eq!(
+                fired(cx, all_chord).first().copied(),
+                Some(ToggleBroadcastInput::name_for_type()),
+                "{all_chord} should dispatch ToggleBroadcastInput first"
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                fired(cx, "secondary-alt-shift-i").first().copied(),
+                Some(TogglePaneBroadcast::name_for_type()),
+                "⌥⇧⌘I should dispatch TogglePaneBroadcast first on macOS"
+            );
+
+            running_on_json(cx, r#"{"keybinding_preset": "tmux"}"#);
+            assert_eq!(
+                effective_key("ToggleBroadcastInput", cx).as_deref(),
+                Some("ctrl-b y"),
+                "tmux preset binds ToggleBroadcastInput to prefix y"
+            );
+        });
+    }
 }

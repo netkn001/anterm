@@ -2588,3 +2588,195 @@ fn workspace_updates_do_not_redraw_settings_window(cx: &mut gpui::TestAppContext
         "workspace notifications must not redraw the autonomous SettingsWindow"
     );
 }
+
+mod broadcast_gpui_tests {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    use gpui::{Axis, Entity, TestAppContext, VisualTestContext};
+
+    use crate::daemon::protocol::ClientMsg;
+    use crate::terminal::view::{PaneBroadcastStatus, TerminalView, quiet_test_pane};
+    use crate::ui::workspace::app::session_spawn::{watch_broadcast_events, watch_pane_focus};
+    use crate::ui::workspace::app::test_window::harness_with_tabs;
+    use crate::ui::workspace::app::{AntermApp, Tab};
+    use crate::ui::workspace::pane::{Pane, PaneSlot};
+
+    fn next_input(daemon: &mut impl Read) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match ClientMsg::read(daemon) {
+                Ok(ClientMsg::Input(bytes)) => return bytes,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("daemon decode failed: {e}"),
+            }
+        }
+    }
+
+    fn no_input_within(daemon: &mut impl Read, wait: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match ClientMsg::read(daemon) {
+                Ok(ClientMsg::Input(bytes)) => return Some(bytes),
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn three_pane_app(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AntermApp>,
+        VisualTestContext,
+        [Entity<TerminalView>; 3],
+        [crate::daemon::transport::Stream; 3],
+    ) {
+        let (app, mut vcx, _held) = harness_with_tabs(cx, 0);
+        let (views, streams) = app.update_in(&mut vcx, |app, window, cx| {
+            let (p0, s0) = quiet_test_pane(10, window, cx);
+            let (p1, s1) = quiet_test_pane(11, window, cx);
+            let (p2, s2) = quiet_test_pane(12, window, cx);
+            for stream in [&s0, &s1, &s2] {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+            }
+            let right_pair = Pane::split_node(
+                Axis::Vertical,
+                0.5,
+                Pane::leaf(PaneSlot::Ready(p1.clone())),
+                Pane::leaf(PaneSlot::Ready(p2.clone())),
+            );
+            let layout = Pane::split_node(
+                Axis::Horizontal,
+                0.5,
+                Pane::leaf(PaneSlot::Ready(p0.clone())),
+                right_pair,
+            );
+            app.tabs.push(Tab::new(layout));
+            app.active = 0;
+            for view in [&p0, &p1, &p2] {
+                watch_broadcast_events(view, window, cx);
+                let handle = view.read(cx).focus_handle.clone();
+                watch_pane_focus(&handle, view.entity_id(), window, cx);
+            }
+            cx.notify();
+            ([p0, p1, p2], [s0, s1, s2])
+        });
+        vcx.background_executor.run_until_parked();
+        (app, vcx, views, streams)
+    }
+
+    #[gpui::test]
+    fn broadcast_routes_input_and_respects_excluded_panes(cx: &mut TestAppContext) {
+        let (app, mut vcx, [p0, p1, p2], [mut s0, mut s1, mut s2]) = three_pane_app(cx);
+
+        // Turn on broadcast for all 3 panes.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_broadcast_input(window, cx);
+            assert_eq!(app.tab_broadcast_counts(0), Some((3, 3)));
+            assert!(app.tab_is_broadcasting(0));
+            for p in [&p0, &p1, &p2] {
+                assert_eq!(p.read(cx).broadcast_status(), PaneBroadcastStatus::Participating);
+            }
+        });
+
+        // Typing in p0 fans out to p1 and p2.
+        vcx.update(|_, cx| {
+            p0.update(cx, |v, cx| v.commit_text("uptime", cx));
+        });
+        assert_eq!(next_input(&mut s0), b"uptime".to_vec());
+        assert_eq!(next_input(&mut s1), b"uptime".to_vec());
+        assert_eq!(next_input(&mut s2), b"uptime".to_vec());
+
+        // Exclude p2 from broadcast: p0 -> p1 only, p2 stays silent.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_pane_broadcast_by_id(p2.entity_id(), window, cx);
+            assert_eq!(app.tab_broadcast_counts(0), Some((2, 3)));
+            assert_eq!(p2.read(cx).broadcast_status(), PaneBroadcastStatus::Excluded);
+        });
+
+        vcx.update(|_, cx| {
+            p0.update(cx, |v, cx| v.paste("df -h".to_string(), cx));
+        });
+        assert_eq!(next_input(&mut s0), b"df -h".to_vec());
+        assert_eq!(next_input(&mut s1), b"df -h".to_vec());
+        assert_eq!(
+            no_input_within(&mut s2, Duration::from_millis(60)),
+            None,
+            "excluded pane must not receive broadcast paste"
+        );
+
+        // Typing in excluded p2 stays local to p2 and must not leak to p0 or p1.
+        vcx.update(|_, cx| {
+            p2.update(cx, |v, cx| v.commit_text("q", cx));
+        });
+        assert_eq!(next_input(&mut s2), b"q".to_vec());
+        assert_eq!(no_input_within(&mut s0, Duration::from_millis(60)), None);
+        assert_eq!(no_input_within(&mut s1, Duration::from_millis(60)), None);
+
+        // Stopping broadcast returns every pane to Inactive.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_broadcast_input(window, cx);
+            assert!(!app.tab_is_broadcasting(0));
+            for p in [&p0, &p1, &p2] {
+                assert_eq!(p.read(cx).broadcast_status(), PaneBroadcastStatus::Inactive);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn broadcast_zoom_and_close_safety_invariants(cx: &mut TestAppContext) {
+        let (app, mut vcx, [p0, p1, p2], _streams) = three_pane_app(cx);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            p0.read(cx).focus_handle.clone().focus(window, cx);
+            app.toggle_broadcast_input(window, cx);
+            assert!(app.tab_is_broadcasting(0));
+
+            // Zooming a pane hides siblings and must disable broadcast.
+            app.toggle_maximize(window, cx);
+            assert!(app.tab_is_zoomed(0));
+            assert!(!app.tab_is_broadcasting(0));
+            assert_eq!(p0.read(cx).broadcast_status(), PaneBroadcastStatus::Inactive);
+
+            // Toggling broadcast while zoomed unzooms first so all targets are visible.
+            app.toggle_broadcast_input(window, cx);
+            assert!(!app.tab_is_zoomed(0));
+            assert_eq!(app.tab_broadcast_counts(0), Some((3, 3)));
+
+            // Detaching a pane drops it into its own non-broadcasting tab while
+            // keeping the original tab broadcasting across its remaining 2 panes.
+            app.detach_pane(p2.entity_id(), 1, window, cx);
+            assert_eq!(app.tabs.len(), 2);
+            assert!(!app.tab_is_broadcasting(1));
+            assert_eq!(p2.read(cx).broadcast_status(), PaneBroadcastStatus::Inactive);
+            assert_eq!(app.tab_broadcast_counts(0), Some((2, 2)));
+
+            // Closing one of the last two panes in tab 0 leaves 1 pane and auto-disables broadcast.
+            app.activate(0, window, cx);
+            p1.read(cx).focus_handle.clone().focus(window, cx);
+            app.close_pane(window, cx);
+            assert!(!app.tab_is_broadcasting(0));
+            assert_eq!(p0.read(cx).broadcast_status(), PaneBroadcastStatus::Inactive);
+        });
+    }
+}

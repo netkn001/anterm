@@ -150,6 +150,12 @@ impl AntermApp {
                 .on_action(cx.listener(|this, _: &ToggleMaximizePane, window, cx| {
                     this.toggle_maximize(window, cx)
                 }))
+                .on_action(cx.listener(|this, _: &ToggleBroadcastInput, window, cx| {
+                    this.toggle_broadcast_input(window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &TogglePaneBroadcast, window, cx| {
+                    this.toggle_pane_broadcast(window, cx)
+                }))
                 .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
                     this.toggle_fullscreen(window, cx)
                 }))

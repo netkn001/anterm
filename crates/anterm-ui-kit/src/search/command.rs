@@ -51,6 +51,8 @@ pub enum PaletteAction {
     MoveTabLeft,
     MoveTabRight,
     ToggleMaximizePane,
+    ToggleBroadcastInput,
+    TogglePaneBroadcast,
     ToggleFullscreen,
     ToggleTabSidebar,
     ToggleLeftPanel,
@@ -166,6 +168,8 @@ impl PaletteAction {
             MoveTabLeft => "move-tab-left",
             MoveTabRight => "move-tab-right",
             ToggleMaximizePane => "zoom-pane",
+            ToggleBroadcastInput => "broadcast-input",
+            TogglePaneBroadcast => "toggle-pane-broadcast",
             ToggleFullscreen => "full-screen",
             ToggleTabSidebar => "tab-bar-position",
             ToggleLeftPanel => "left-sidebar",
@@ -294,6 +298,8 @@ impl PaletteAction {
             MoveTabLeft => "MoveTabLeft",
             MoveTabRight => "MoveTabRight",
             ToggleMaximizePane => "ToggleMaximizePane",
+            ToggleBroadcastInput => "ToggleBroadcastInput",
+            TogglePaneBroadcast => "TogglePaneBroadcast",
             ToggleFullscreen => "ToggleFullscreen",
             ToggleTabSidebar => "ToggleTabSidebar",
             ToggleLeftPanel => "ToggleLeftPanel",
@@ -646,6 +652,18 @@ impl Item {
             Item::localized(L10nKey::CmdSplitDown, SplitDown),
             Item::localized(L10nKey::CmdSplitUp, SplitUp),
             Item::localized(L10nKey::CmdZoomPane, ToggleMaximizePane),
+            Item::localized(L10nKey::CmdBroadcastInput, ToggleBroadcastInput)
+                .with_alias("synchronize panes")
+                .with_alias("sync panes")
+                .with_alias("broadcast all panes")
+                .with_alias("同步输入")
+                .with_alias("多窗格广播")
+                .with_alias("同步窗格"),
+            Item::localized(L10nKey::CmdTogglePaneBroadcast, TogglePaneBroadcast)
+                .with_alias("exclude pane from broadcast")
+                .with_alias("include pane in broadcast")
+                .with_alias("排除广播")
+                .with_alias("加入广播"),
             Item::localized(L10nKey::CmdNextPane, NextPane),
             Item::localized(L10nKey::CmdPreviousPane, PrevPane),
             Item::localized(L10nKey::CmdFocusPaneLeft, FocusPaneLeft),

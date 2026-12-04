@@ -429,6 +429,9 @@ impl TerminalView {
         if !self.prompt.prompt_editor {
             return Some("the inline prompt editor is turned off");
         }
+        if self.is_broadcasting() {
+            return Some("broadcast input is active");
+        }
         if self.terminal.exited {
             return Some("the shell has exited");
         }
@@ -469,7 +472,7 @@ impl TerminalView {
         // is what keeps the gap hold and the typeahead record — both of which
         // exist to feed anterm's editor, and one of which erases the line with
         // ^U before doing it — away from a line only ZLE is editing.
-        !self.prompt.prompt_editor || self.handoff_active()
+        !self.prompt.prompt_editor || self.is_broadcasting() || self.handoff_active()
     }
 
     pub fn on_alt_screen(&self) -> bool {
@@ -670,6 +673,9 @@ impl TerminalView {
             cx.propagate();
         } else {
             self.send_shortcut_bytes(self.key_flags().legacy_newline_bytes(), "enter", cx);
+            if self.is_broadcasting() {
+                cx.emit(BroadcastInput::NewlineFallback);
+            }
         }
     }
 
@@ -1474,6 +1480,9 @@ impl TerminalView {
             log::debug!(target: "anterm::completion", "Tab goes straight to the PTY: {reason}");
             let bytes = self.tab_bytes(!forward);
             self.send_to_pty(&bytes, cx);
+            if self.is_broadcasting() {
+                cx.emit(BroadcastInput::Tab { forward });
+            }
             return;
         }
         self.complete_tab(forward, cx);

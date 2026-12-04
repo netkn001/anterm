@@ -248,6 +248,7 @@ pub(super) fn tabs_from_session(
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
             asleep: None,
+            broadcast: crate::ui::workspace::broadcast::BroadcastState::Off,
         });
     }
     let active = session.active.min(tabs.len().saturating_sub(1));
@@ -602,6 +603,7 @@ pub(super) fn build_terminal_view(
     )
     .detach();
     watch_open_file_requests(&view, window, cx);
+    watch_broadcast_events(&view, window, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     view
@@ -635,6 +637,32 @@ fn watch_open_file_requests(
                 }
             };
             app.handle_intent(intent, window, cx);
+        },
+    )
+    .detach();
+}
+
+/// Forwards semantic input emitted by a participating broadcast pane to its
+/// participating siblings in the same tab, and routes pane-scoped broadcast
+/// toggles to the exact pane that triggered them.
+pub(super) fn watch_broadcast_events(
+    view: &Entity<TerminalView>,
+    window: &mut Window,
+    cx: &mut Context<AntermApp>,
+) {
+    cx.subscribe_in(
+        view,
+        window,
+        |app, view, ev: &crate::terminal::view::BroadcastInput, _window, cx| {
+            app.broadcast_input_from(view.entity_id(), ev, cx);
+        },
+    )
+    .detach();
+    cx.subscribe_in(
+        view,
+        window,
+        |app, view, _: &crate::terminal::view::TogglePaneBroadcastRequested, window, cx| {
+            app.toggle_pane_broadcast_by_id(view.entity_id(), window, cx);
         },
     )
     .detach();
@@ -675,6 +703,7 @@ pub(super) fn replace_leaf_in(tabs: &mut [Tab], old: gpui::EntityId, new: PaneSl
             if tab.last_focused == Some(old) {
                 tab.last_focused = Some(new.entity_id());
             }
+            tab.broadcast.replace_leaf(old, new.entity_id());
             break;
         }
     }
@@ -749,6 +778,7 @@ pub(super) fn new_terminal_native_in_bounds(
     )
     .detach();
     watch_open_file_requests(&view, window, cx);
+    watch_broadcast_events(&view, window, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     Ok(view)

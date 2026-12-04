@@ -665,6 +665,9 @@ impl TerminalView {
             return;
         }
         self.terminal.write(vec![0x16]);
+        if self.is_broadcasting() {
+            cx.emit(BroadcastInput::RawBytes(vec![0x16]));
+        }
         self.terminal.term.lock().selection = None;
         cx.notify();
     }

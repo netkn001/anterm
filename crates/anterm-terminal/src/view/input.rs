@@ -407,6 +407,9 @@ impl TerminalView {
                     self.observe_typeahead(boundary);
                 }
                 self.terminal.write(bytes);
+                if self.is_broadcasting() {
+                    cx.emit(BroadcastInput::Key(ks.clone()));
+                }
                 if !shell_owns_prompt && !interrupt {
                     self.observe_typeahead(RawInput::Key {
                         key: ks.key.as_str(),
@@ -1215,6 +1218,9 @@ impl TerminalView {
             .mode()
             .contains(TermMode::BRACKETED_PASTE);
         self.write_gap_text(&text, paste_bytes(&text, bracketed), true, cx);
+        if self.is_broadcasting() {
+            cx.emit(BroadcastInput::Paste(text));
+        }
         cx.notify();
     }
 
@@ -1637,6 +1643,9 @@ impl TerminalView {
             return;
         }
         self.write_gap_text(text, text.as_bytes().to_vec(), false, cx);
+        if self.is_broadcasting() {
+            cx.emit(BroadcastInput::Text(text.to_string()));
+        }
         self.render.cursor_visible = true;
         cx.notify();
     }

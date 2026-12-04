@@ -312,6 +312,9 @@ pub struct Tab {
     /// is `Pane::Empty`. What is kept instead is what it takes to bring them
     /// back — see [`Asleep`].
     pub(crate) asleep: Option<Asleep>,
+    /// Multi-pane input broadcast membership for this tab. Tab-scoped like
+    /// zoom and intentionally never persisted across restarts.
+    pub(crate) broadcast: crate::ui::workspace::broadcast::BroadcastState,
 }
 
 /// A sleeping tab: nothing of it runs, and everything a wake needs is here.
@@ -341,6 +344,7 @@ impl Tab {
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
             asleep: None,
+            broadcast: crate::ui::workspace::broadcast::BroadcastState::Off,
         }
     }
 
@@ -355,6 +359,7 @@ impl Tab {
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
             asleep: None,
+            broadcast: crate::ui::workspace::broadcast::BroadcastState::Off,
         }
     }
 
@@ -1935,6 +1940,17 @@ impl Render for AntermApp {
                         .into_any_element(),
                     None => {
                         let several = active_tab.pane.leaves().len() > 1;
+                        let broadcast = (several && active_tab.broadcast.is_active()).then(|| {
+                            let weak_app = cx.weak_entity();
+                            crate::ui::workspace::pane::PaneBroadcastChrome {
+                                state: active_tab.broadcast.clone(),
+                                on_toggle_pane: std::rc::Rc::new(move |pane_id, window, cx| {
+                                    let _ = weak_app.update(cx, |this, cx| {
+                                        this.toggle_pane_broadcast_by_id(pane_id, window, cx);
+                                    });
+                                }),
+                            }
+                        });
                         let cfg = cx.global::<Config>();
                         let chrome = crate::ui::workspace::pane::PaneChrome {
                             inactive_opacity: (several && cfg.dim_inactive_panes).then_some(
@@ -1947,6 +1963,7 @@ impl Render for AntermApp {
                             hovered: self.pane_hover.clone(),
                             lifted: crate::ui::workspace::pane_drag::lifted(&self.pane_drag),
                             drag: self.pane_drag.clone(),
+                            broadcast,
                         };
                         active_tab.pane.render(&chrome, window, cx)
                     }
@@ -2009,8 +2026,9 @@ impl Render for AntermApp {
             .when_some(tab_landing, |this, el| this.child(el))
             .when_some(
                 crate::ui::chrome::notice::anchor(
-                    ssh_status
+                    self.render_broadcast_notice(cx)
                         .into_iter()
+                        .chain(ssh_status)
                         .chain(self.render_lease_notices(cx))
                         .collect(),
                 ),

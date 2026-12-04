@@ -590,6 +590,8 @@ impl AntermApp {
             MoveTabLeft => self.move_tab(false, cx),
             MoveTabRight => self.move_tab(true, cx),
             ToggleMaximizePane => self.toggle_maximize(window, cx),
+            ToggleBroadcastInput => self.toggle_broadcast_input(window, cx),
+            TogglePaneBroadcast => self.toggle_pane_broadcast(window, cx),
             ToggleFullscreen => self.toggle_fullscreen(window, cx),
             ToggleTabSidebar => self.toggle_tab_sidebar(cx),
             ToggleLeftPanel => self.toggle_left_panel(cx),
@@ -917,6 +919,54 @@ impl AntermApp {
                 }
             },
         );
+    }
+
+    /// Floating warning pill shown while the active tab is broadcasting input
+    /// to multiple panes, pairing a clear count with an immediate Stop action.
+    pub(super) fn render_broadcast_notice(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::component::button::ButtonVariants as _;
+        let (active, total) = self.tab_broadcast_counts(self.active)?;
+        let theme = cx.theme();
+        let (warning, foreground, popover) = (theme.warning, theme.foreground, theme.popover);
+        let label = if active <= 1 {
+            anterm_i18n::t(anterm_i18n::L10nKey::BroadcastNoticeSingleSelected).to_string()
+        } else if active == total {
+            anterm_i18n::t_fmt(
+                anterm_i18n::L10nKey::BroadcastNoticeAll,
+                &[("count", &active.to_string())],
+            )
+        } else {
+            anterm_i18n::t_fmt(
+                anterm_i18n::L10nKey::BroadcastNoticePartial,
+                &[
+                    ("active", &active.to_string()),
+                    ("total", &total.to_string()),
+                ],
+            )
+        };
+        Some(
+            crate::ui::chrome::notice::pill(warning, cx)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(foreground)
+                        .child(label),
+                )
+                .child(
+                    gpui_kit::component::button::Button::new("broadcast-stop")
+                        .label(anterm_i18n::t(anterm_i18n::L10nKey::BroadcastActionStop))
+                        .custom(crate::ui::chrome::theme::inverted_button(popover, cx))
+                        .small()
+                        .tooltip_with_action(
+                            anterm_i18n::t(anterm_i18n::L10nKey::AppMenuBroadcastInput),
+                            &crate::core::actions::ToggleBroadcastInput,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_broadcast_input(cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// One pill per pane in the active tab that a phone is running at its own

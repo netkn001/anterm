@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Side, Sizable as _, 
 use crate::core::actions::{
     CloseActiveTab, CloseOtherTabs, CloseTabsToTheRight, CopyAgentSessionId, CopyWorkingDirectory,
     EditTabTags, ForkAgentSession, HibernateTab, MarkTabUnread, RenameTab,
-    SplitDown, SplitLeft, SplitRight, SplitUp,
+    SplitDown, SplitLeft, SplitRight, SplitUp, ToggleBroadcastInput,
 };
 use crate::core::config::Config;
 use crate::ui::workspace::app::{SpawnWhere, TILE_GLYPH, Tab, AntermApp, tile_trailing_inset};
@@ -323,6 +323,32 @@ impl AntermApp {
             .into_any_element()
     }
 
+    /// Leading mark a tab wears while input broadcasting is active across its
+    /// panes, matching [`Self::zoom_mark`] so broadcast state remains visible
+    /// even when another tab is focused.
+    pub(crate) fn broadcast_mark(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let tip = chord_tooltip(
+            t(L10nKey::TabTooltipBroadcasting),
+            "ToggleBroadcastInput",
+            cx,
+        );
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .text_color(cx.theme().warning)
+            .child(Icon::new(gpui_kit::assets::IconName::Radio).size(px(11.)))
+            .tooltip(move |window, cx| tip(window, cx).into())
+            .into_any_element()
+    }
+
     /// The full title behind a shortened one, for the row to name on hover.
     ///
     /// `tab_label` hands back a path elided to its last three segments and then
@@ -524,6 +550,8 @@ impl AntermApp {
                 .map(|tag| (tag.id, tag.name.clone(), tag.color, tab_tags.contains(&tag.id)))
                 .collect();
         let tab_count = this.tabs.len();
+        let pane_count = this.tabs.get(index).map_or(0, |t| t.pane.leaves().len());
+        let tab_broadcasting = this.tab_is_broadcasting(index);
         let cwd = this.tab_cwd_text(index, window, cx);
         let has_cwd = cwd.is_some();
         let mut menu = menu.min_w(px(200.));
@@ -748,6 +776,20 @@ impl AntermApp {
                             });
                         }
                     }),
+            )
+            .item(
+                PopupMenuItem::new(t(L10nKey::AppMenuBroadcastInput))
+                    .action(Box::new(ToggleBroadcastInput))
+                    .checked(tab_broadcasting)
+                    .disabled(pane_count < 2 && !tab_broadcasting)
+                    .on_click({
+                        let app = app.clone();
+                        move |_, window, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.toggle_broadcast_input_in(index, window, cx);
+                            });
+                        }
+                    }),
             );
 
         menu = menu.separator().item(
@@ -927,6 +969,7 @@ impl AntermApp {
             let agent_status = tab.agent_status(cx);
             let agent_unread = tab.agent_unread_count(cx);
             let zoomed = self.tab_is_zoomed(i);
+            let broadcasting = self.tab_is_broadcasting(i);
 
             let rename_input = self
                 .renaming
@@ -1066,6 +1109,9 @@ impl AntermApp {
                 // pointer that came to read it.
                 .when(zoomed, |chip| {
                     chip.child(self.zoom_mark(("tab-zoom", i), cx))
+                })
+                .when(broadcasting, |chip| {
+                    chip.child(self.broadcast_mark(("tab-broadcast", i), cx))
                 })
                 .when(asleep, |chip| {
                     chip.child(self.sleep_mark(("tab-asleep", i), cx))

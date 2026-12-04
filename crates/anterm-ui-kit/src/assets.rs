@@ -8,7 +8,7 @@ pub struct Assets;
 // Keeping this list explicit avoids embedding the full 1,600+ icon `AllAssets`
 // bundle while ensuring every icon referenced via `gpui_kit::assets::IconName`
 // actually resolves at runtime.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Pencil, Trash]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Pencil, Trash, Radio]);
 
 const STOCK_PREFIX: &str = "stock/";
 
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn every_extra_lucide_icon_resolves() {
         use gpui_kit::assets::IconName as LucideIcon;
-        for icon in [LucideIcon::Pencil, LucideIcon::Trash] {
+        for icon in [LucideIcon::Pencil, LucideIcon::Trash, LucideIcon::Radio] {
             let path = icon.path();
             let bytes = Assets
                 .load(&path)

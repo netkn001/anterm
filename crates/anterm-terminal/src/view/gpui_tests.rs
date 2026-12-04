@@ -6871,3 +6871,140 @@ fn estimate_initial_grid_matches_first_frame_prepaint(cx: &mut TestAppContext) {
         "estimated device-pixel cell metrics must match Frame 1 set_grid_size"
     );
 }
+
+#[gpui::test]
+fn broadcast_mode_bypasses_prompt_editor_and_emits_semantic_events(cx: &mut TestAppContext) {
+    let (window, mut daemon) = harness(cx);
+    let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<BroadcastInput>::new()));
+
+    // Enter a shell prompt so the inline prompt editor is active.
+    DaemonMsg::Prompt {
+        active: true,
+        at_prompt: true,
+        last_exit: None,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !window.read_with(cx, |v, _| v.terminal.at_prompt()).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "prompt never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |view, _window, cx| {
+            let log = emitted.clone();
+            cx.subscribe(&cx.entity(), move |_, _, ev: &BroadcastInput, _| {
+                log.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            assert!(view.input_active(), "prompt editor starts active");
+            view.prompt.cmd.set("echo ");
+            view.set_broadcast_status(PaneBroadcastStatus::Participating, cx);
+            assert!(
+                !view.input_active(),
+                "participating broadcast pane bypasses local prompt editor"
+            );
+            assert!(
+                view.prompt.cmd.is_empty(),
+                "existing draft is handed off to the shell"
+            );
+        })
+        .unwrap();
+    assert_eq!(next_input(&mut daemon), b"echo ".to_vec());
+
+    // Emit text, paste, and Tab while participating.
+    window
+        .update(cx, |view, _window, cx| {
+            view.commit_text("hi", cx);
+            view.paste(" world".to_string(), cx);
+            view.tab_pressed(true, cx);
+        })
+        .unwrap();
+    assert_eq!(next_input(&mut daemon), b"hi".to_vec());
+    assert_eq!(next_input(&mut daemon), b" world".to_vec());
+    assert_eq!(next_input(&mut daemon), b"\t".to_vec());
+
+    assert_eq!(
+        *emitted.borrow(),
+        vec![
+            BroadcastInput::Text("hi".to_string()),
+            BroadcastInput::Paste(" world".to_string()),
+            BroadcastInput::Tab { forward: true },
+        ]
+    );
+
+    // Excluded panes keep local input and never emit broadcast events.
+    emitted.borrow_mut().clear();
+    window
+        .update(cx, |view, _window, cx| {
+            view.set_broadcast_status(PaneBroadcastStatus::Excluded, cx);
+            view.commit_text("local", cx);
+        })
+        .unwrap();
+    assert!(
+        emitted.borrow().is_empty(),
+        "excluded pane must not emit BroadcastInput"
+    );
+}
+
+#[gpui::test]
+fn receive_broadcast_input_respects_target_modes_and_never_reemits(cx: &mut TestAppContext) {
+    let (window, mut daemon) = harness(cx);
+    let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<BroadcastInput>::new()));
+
+    // Put the target pane in application-cursor + bracketed-paste mode.
+    DaemonMsg::Output(b"\x1b[?1h\x1b[?2004h".to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !window
+        .read_with(cx, |v, _| {
+            let term = v.terminal.term.lock();
+            term.mode()
+                .contains(TermMode::APP_CURSOR | TermMode::BRACKETED_PASTE)
+        })
+        .unwrap()
+    {
+        assert!(std::time::Instant::now() < deadline, "modes never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |view, _window, cx| {
+            let log = emitted.clone();
+            cx.subscribe(&cx.entity(), move |_, _, ev: &BroadcastInput, _| {
+                log.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view.set_broadcast_status(PaneBroadcastStatus::Participating, cx);
+
+            let up = gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "up".to_string(),
+                key_char: None,
+            };
+            view.receive_broadcast_input(&BroadcastInput::Key(up), cx);
+            view.receive_broadcast_input(&BroadcastInput::Paste("ls -la".to_string()), cx);
+            view.receive_broadcast_input(&BroadcastInput::Text("ok".to_string()), cx);
+        })
+        .unwrap();
+
+    assert_eq!(
+        next_input(&mut daemon),
+        b"\x1bOA".to_vec(),
+        "target encodes Up using its own APP_CURSOR mode"
+    );
+    assert_eq!(
+        next_input(&mut daemon),
+        b"\x1b[200~ls -la\x1b[201~".to_vec(),
+        "target wraps Paste using its own BRACKETED_PASTE mode"
+    );
+    assert_eq!(next_input(&mut daemon), b"ok".to_vec());
+    assert!(
+        emitted.borrow().is_empty(),
+        "receiving broadcast input must never re-emit BroadcastInput"
+    );
+}

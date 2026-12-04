@@ -2,6 +2,7 @@
 
 pub(crate) mod agent_launch;
 pub(crate) mod app;
+pub(crate) mod broadcast;
 pub(crate) mod hints;
 pub(crate) mod home;
 pub(crate) mod intent;

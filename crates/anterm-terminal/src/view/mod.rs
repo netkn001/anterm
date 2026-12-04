@@ -26,7 +26,8 @@ use anterm_ui_kit::actions::{
     CloseActiveTab, CopyLinkPathUnderPointer, ForkAgentSessionDown, ForkAgentSessionLeft,
     ForkAgentSessionRight, ForkAgentSessionUp, NewTab, OpenLinkUnderPointer,
     OpenLinkWithDefaultApp, RevealLinkUnderPointer, SaveAgentLaunchArgs, SendBackTab, SendTab,
-    SplitDown, SplitLeft, SplitRight, SplitUp, ToggleMaximizePane,
+    SplitDown, SplitLeft, SplitRight, SplitUp, ToggleBroadcastInput, ToggleMaximizePane,
+    TogglePaneBroadcast,
 };
 use anterm_ui_kit::config::{BellMode, Config};
 use anterm_core::daemon::protocol::{RemoteContext, ShellSpec};
@@ -193,6 +194,42 @@ pub struct OpenFileRequested {
 }
 
 impl gpui::EventEmitter<OpenFileRequested> for TerminalView {}
+
+/// Whether this pane participates in its tab's multi-pane input broadcast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneBroadcastStatus {
+    /// Broadcast is off in this tab.
+    #[default]
+    Inactive,
+    /// Broadcast is active in this tab and this pane sends/receives input.
+    Participating,
+    /// Broadcast is active in this tab, but this pane is excluded.
+    Excluded,
+}
+
+/// User input originating in a pane participating in multi-pane broadcast.
+///
+/// Carried as semantic input rather than raw source bytes so each target pane
+/// encodes the event against its own terminal modes (Kitty keyboard flags,
+/// application cursor mode, bracketed paste, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BroadcastInput {
+    Key(gpui::Keystroke),
+    Text(String),
+    Paste(String),
+    Tab { forward: bool },
+    NewlineFallback,
+    RawBytes(Vec<u8>),
+}
+
+impl gpui::EventEmitter<BroadcastInput> for TerminalView {}
+
+/// Emitted when [`TogglePaneBroadcast`] is dispatched to a specific pane (e.g.
+/// from its right-click context menu or while focused) so the workspace toggles
+/// that exact pane rather than guessing from focus.
+pub struct TogglePaneBroadcastRequested;
+
+impl gpui::EventEmitter<TogglePaneBroadcastRequested> for TerminalView {}
 
 /// Global revision counter bumped whenever any pane's workspace-chrome metadata
 /// changes (title, cwd, foreground agent, agent status, unread badge, exit).
@@ -1264,6 +1301,7 @@ impl TerminalView {
             prompt: PromptSubsystem {
                 cmd: CmdEditor::new(),
                 prompt_editor,
+                broadcast_status: PaneBroadcastStatus::Inactive,
                 helix_mode,
                 typeahead: Typeahead::new(),
                 hold: GapHold::new(),
@@ -1663,6 +1701,101 @@ impl TerminalView {
 
     pub fn run_command_line(&self, cmd: &str) {
         self.terminal.write(format!("{cmd}\r").into_bytes());
+    }
+
+    pub fn broadcast_status(&self) -> PaneBroadcastStatus {
+        self.prompt.broadcast_status
+    }
+
+    pub fn is_broadcasting(&self) -> bool {
+        self.prompt.broadcast_status == PaneBroadcastStatus::Participating
+    }
+
+    /// Updates whether this pane is participating in multi-pane broadcast.
+    ///
+    /// Entering [`PaneBroadcastStatus::Participating`] hands any in-progress
+    /// inline prompt draft over to the shell (matching [`Self::set_prompt_editor`])
+    /// and closes local completion/reverse-search popups so every subsequent
+    /// keystroke streams live to all participating panes.
+    pub fn set_broadcast_status(&mut self, status: PaneBroadcastStatus, cx: &mut Context<Self>) {
+        if self.prompt.broadcast_status == status {
+            return;
+        }
+        if status == PaneBroadcastStatus::Participating {
+            if self.input_active() && !self.prompt.cmd.text().is_empty() {
+                self.handoff_line_to_shell(&[], cx);
+            }
+            self.close_completion();
+            self.prompt.reverse_search = None;
+        }
+        self.prompt.broadcast_status = status;
+        cx.notify();
+    }
+
+    /// Delivers input broadcast from a sibling pane in the same tab.
+    ///
+    /// Encodes each semantic event against this pane's own terminal mode and
+    /// never re-emits [`BroadcastInput`], preventing feedback loops.
+    pub fn receive_broadcast_input(&mut self, input: &BroadcastInput, cx: &mut Context<Self>) {
+        if self.terminal.exited || !self.accepts_input(cx) {
+            return;
+        }
+        match input {
+            BroadcastInput::Key(ks) => {
+                let kitty = self.key_flags();
+                if let Some(bytes) = crate::input::keystroke_to_bytes(ks, kitty) {
+                    self.release_hold();
+                    self.send_to_pty(&bytes, cx);
+                }
+            }
+            BroadcastInput::Text(text) => {
+                if !text.is_empty() {
+                    self.release_hold();
+                    self.send_to_pty(text.as_bytes(), cx);
+                }
+            }
+            BroadcastInput::Paste(text) => {
+                let bracketed = self
+                    .terminal
+                    .term
+                    .lock()
+                    .mode()
+                    .contains(TermMode::BRACKETED_PASTE);
+                self.release_hold();
+                let bytes = paste_bytes(text, bracketed);
+                self.send_to_pty(&bytes, cx);
+            }
+            BroadcastInput::Tab { forward } => {
+                let bytes = self.tab_bytes(!forward);
+                self.release_hold();
+                self.send_to_pty(&bytes, cx);
+            }
+            BroadcastInput::NewlineFallback => {
+                let kitty = self.key_flags();
+                let bytes = if kitty.kitty_active() {
+                    let ks = gpui::Keystroke {
+                        modifiers: gpui::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                        key: "enter".to_string(),
+                        key_char: None,
+                    };
+                    crate::input::keystroke_to_bytes(&ks, kitty)
+                        .unwrap_or_else(|| kitty.legacy_newline_bytes().to_vec())
+                } else {
+                    kitty.legacy_newline_bytes().to_vec()
+                };
+                self.release_hold();
+                self.send_to_pty(&bytes, cx);
+            }
+            BroadcastInput::RawBytes(bytes) => {
+                if !bytes.is_empty() {
+                    self.release_hold();
+                    self.send_to_pty(bytes, cx);
+                }
+            }
+        }
     }
 
     pub fn shell_spec(&self) -> Option<ShellSpec> {
@@ -2611,6 +2744,9 @@ impl TerminalView {
             .on_action(cx.listener(|this, _: &SendBackTab, _w, cx| {
                 this.tab_pressed(false, cx);
             }))
+            .on_action(cx.listener(|_this, _: &TogglePaneBroadcast, _w, cx| {
+                cx.emit(TogglePaneBroadcastRequested);
+            }))
     }
 
     /// Build the right-click context menu for this terminal pane.
@@ -2709,6 +2845,7 @@ impl TerminalView {
             view.agent_session()
                 .is_some_and(|s| s.launch_argv.is_some())
         });
+        let broadcast_status = view.broadcast_status();
 
         let menu = match (can_fork, fork_ready) {
             (true, true) => {
@@ -2757,13 +2894,30 @@ impl TerminalView {
             None => menu,
         };
 
-        menu.separator()
+        let menu = menu
+            .separator()
             .menu(t(L10nKey::AppMenuSplitRight), Box::new(SplitRight))
             .menu(t(L10nKey::AppMenuSplitLeft), Box::new(SplitLeft))
             .menu(t(L10nKey::AppMenuSplitDown), Box::new(SplitDown))
             .menu(t(L10nKey::AppMenuSplitUp), Box::new(SplitUp))
             .menu(t(L10nKey::AppMenuZoomPane), Box::new(ToggleMaximizePane))
-            .separator()
+            .menu_with_check(
+                t(L10nKey::AppMenuBroadcastInput),
+                broadcast_status != PaneBroadcastStatus::Inactive,
+                Box::new(ToggleBroadcastInput),
+            );
+        let menu = match broadcast_status {
+            PaneBroadcastStatus::Participating => menu.menu(
+                t(L10nKey::AppMenuExcludePaneFromBroadcast),
+                Box::new(TogglePaneBroadcast),
+            ),
+            PaneBroadcastStatus::Excluded => menu.menu(
+                t(L10nKey::AppMenuIncludePaneInBroadcast),
+                Box::new(TogglePaneBroadcast),
+            ),
+            PaneBroadcastStatus::Inactive => menu,
+        };
+        menu.separator()
             .menu(t(L10nKey::AppMenuNewTab), Box::new(NewTab))
             .menu(t(L10nKey::AppMenuClosePaneTab), Box::new(CloseActiveTab))
     }

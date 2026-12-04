@@ -712,10 +712,16 @@ impl AntermApp {
                     0.
                 };
                 let zoomed = self.tab_is_zoomed(i);
+                let broadcasting = self.tab_is_broadcasting(i);
                 let zoom_extra = if zoomed {
                     row_metrics::ZOOM + row_metrics::GAP
                 } else {
                     0.
+                };
+                let zoom_extra = if broadcasting {
+                    zoom_extra + row_metrics::ZOOM + row_metrics::GAP
+                } else {
+                    zoom_extra
                 };
                 let zoom_extra = if asleep {
                     zoom_extra + row_metrics::ZOOM + row_metrics::GAP
@@ -1093,6 +1099,9 @@ impl AntermApp {
                     ))
                     .when(zoomed, |row| {
                         row.child(self.zoom_mark(("sidebar-zoom", i), cx))
+                    })
+                    .when(broadcasting, |row| {
+                        row.child(self.broadcast_mark(("sidebar-broadcast", i), cx))
                     })
                     .when(asleep, |row| {
                         row.child(self.sleep_mark(("sidebar-asleep", i), cx))

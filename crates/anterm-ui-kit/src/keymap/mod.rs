@@ -536,6 +536,19 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             per_platform("secondary-shift-t", "alt-shift-t"),
         ),
         ("ToggleMaximizePane", "secondary-shift-enter"),
+        // ⌥⌘I on macOS matches iTerm2's "Broadcast Input to All Panes in Current
+        // Tab" and sits right beside ⌘I (`ToggleComposer`). Off macOS Ctrl+Alt+I
+        // can collide with AltGr on European layouts, so it takes Shift the same
+        // way `SplitDown` does (`Ctrl+Alt+Shift+D`).
+        (
+            "ToggleBroadcastInput",
+            per_platform("secondary-alt-i", "secondary-alt-shift-i"),
+        ),
+        // ⌥⇧⌘I on macOS matches iTerm2's "Toggle Broadcast Input to Current
+        // Session". Off macOS `secondary-alt-shift-i` is already held by
+        // `ToggleBroadcastInput`, so per-pane toggling ships unbound there and
+        // stays one click away on each pane's broadcast badge and context menu.
+        ("TogglePaneBroadcast", per_platform("secondary-alt-shift-i", "")),
         // The one default that sits on a bare function key, and it stays
         // there: F11 is the fullscreen chord Windows Terminal, GNOME Terminal
         // and konsole all train their users on, and no shell binds it — the
@@ -835,6 +848,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             t(L10nKey::CmdSplitUp).to_string(),
         ),
         "ToggleMaximizePane" => (CommandGroup::TabsPanes, t(L10nKey::CmdZoomPane).to_string()),
+        "ToggleBroadcastInput" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdBroadcastInput).to_string(),
+        ),
+        "TogglePaneBroadcast" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdTogglePaneBroadcast).to_string(),
+        ),
         "FocusNextPane" => (CommandGroup::TabsPanes, t(L10nKey::CmdNextPane).to_string()),
         "FocusPrevPane" => (
             CommandGroup::TabsPanes,
@@ -1366,6 +1387,7 @@ fn tmux_preset(prefix: &str) -> Vec<(String, String)> {
         ("SwapPanePrev", p("{")),
         ("SwapPaneNext", p("}")),
         ("ToggleMaximizePane", p("z")),
+        ("ToggleBroadcastInput", p("y")),
         ("FocusNextPane", p("o")),
         ("FocusPrevPane", p(";")),
         // tmux's `next-window` / `previous-window`: straight to the
@@ -1799,6 +1821,8 @@ fn make_binding(action: &str, keystroke: &str) -> Option<KeyBinding> {
         "QuickOpenFile" => KeyBinding::new(keystroke, QuickOpenFile, None),
         "ReopenClosedTab" => KeyBinding::new(keystroke, ReopenClosedTab, None),
         "ToggleMaximizePane" => KeyBinding::new(keystroke, ToggleMaximizePane, None),
+        "ToggleBroadcastInput" => KeyBinding::new(keystroke, ToggleBroadcastInput, None),
+        "TogglePaneBroadcast" => KeyBinding::new(keystroke, TogglePaneBroadcast, None),
         "ToggleFullscreen" => KeyBinding::new(keystroke, ToggleFullscreen, None),
         "ToggleTabSidebar" => KeyBinding::new(keystroke, ToggleTabSidebar, None),
         "ToggleLeftPanel" => KeyBinding::new(keystroke, ToggleLeftPanel, None),

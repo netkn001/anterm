@@ -687,6 +687,7 @@ impl AntermApp {
                 last_used: std::cell::Cell::new(0),
                 focus_origin: Default::default(),
                 asleep: None,
+                broadcast: crate::ui::workspace::broadcast::BroadcastState::Off,
             },
         );
         self.active = insert_at;

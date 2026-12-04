@@ -398,6 +398,9 @@ impl TerminalView {
         let empty = c.input.read(cx).value().is_empty() && c.attached.is_empty();
         if empty {
             self.send_to_pty(b"\x03", cx);
+            if self.is_broadcasting() {
+                cx.emit(crate::view::BroadcastInput::RawBytes(vec![0x03]));
+            }
             return;
         }
         c.attached.clear();

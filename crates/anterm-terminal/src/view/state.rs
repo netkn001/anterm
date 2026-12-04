@@ -148,6 +148,7 @@ pub(crate) struct AgentSessionTracker {
 pub(crate) struct PromptSubsystem {
     pub(super) cmd: CmdEditor,
     pub prompt_editor: bool,
+    pub(super) broadcast_status: super::PaneBroadcastStatus,
     pub helix_mode: bool,
     pub(super) typeahead: Typeahead,
     pub(super) hold: GapHold,

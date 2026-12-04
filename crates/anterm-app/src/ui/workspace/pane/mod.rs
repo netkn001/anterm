@@ -9,9 +9,11 @@ use gpui::{
     App, Axis, Bounds, Entity, InteractiveElement as _, MouseButton, MouseMoveEvent, MouseUpEvent,
     Pixels, Window, canvas, div, prelude::*, px,
 };
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 
-use crate::terminal::view::TerminalView;
+use crate::terminal::view::{PaneBroadcastStatus, TerminalView};
+use anterm_i18n::{L10nKey, t};
 
 #[cfg(test)]
 pub use tree::Rect;
@@ -25,6 +27,13 @@ const DIVIDER_THICKNESS: f32 = 5.;
 /// here so that field's docs can point at the real numbers instead of
 /// duplicating them.
 pub(crate) const LIFTED_DIM: f32 = 0.45;
+
+/// Broadcast presentation and per-pane toggle hook for a tab currently
+/// broadcasting input.
+pub(crate) struct PaneBroadcastChrome {
+    pub state: crate::ui::workspace::broadcast::BroadcastState,
+    pub on_toggle_pane: Rc<dyn Fn(gpui::EntityId, &mut Window, &mut App)>,
+}
 
 /// What a tab wants drawn around its panes this frame.
 pub(crate) struct PaneChrome {
@@ -40,6 +49,8 @@ pub(crate) struct PaneChrome {
     /// The pane being dragged, drawn faded where it came from.
     pub lifted: Option<gpui::EntityId>,
     pub drag: crate::ui::workspace::pane_drag::PaneDragState,
+    /// Present while input broadcast is active in this tab.
+    pub broadcast: Option<PaneBroadcastChrome>,
 }
 
 impl Pane<PaneSlot> {
@@ -139,22 +150,83 @@ impl Pane<PaneSlot> {
                 let focused = v.contains_focused(window, cx);
                 let lifted = chrome.lifted == Some(id);
                 let grip = chrome.rearrangeable && chrome.lifted.is_none();
+                let broadcast_status = chrome
+                    .broadcast
+                    .as_ref()
+                    .map(|b| b.state.status_for(id))
+                    .unwrap_or(PaneBroadcastStatus::Inactive);
+                let is_broadcast_target = broadcast_status == PaneBroadcastStatus::Participating;
                 // The terminal renders itself at this opacity by blending its
                 // colours toward the window background (`TerminalView::dim`,
                 // whose field docs explain why that beats an element-opacity
-                // style). The connecting screen has no stacked content, so it
-                // keeps the plain opacity style.
+                // style). Participating broadcast panes stay at full brightness
+                // so every pane receiving keystrokes reads as live, while
+                // excluded panes dim normally.
                 let dim = if lifted {
                     LIFTED_DIM
-                } else if !focused {
+                } else if !focused && !is_broadcast_target {
                     chrome.inactive_opacity.unwrap_or(1.0)
                 } else {
                     1.0
                 };
+                let warning = cx.theme().warning;
+                let border_color = if focused {
+                    warning
+                } else {
+                    warning.opacity(0.65)
+                };
+                let broadcast_toggle = chrome
+                    .broadcast
+                    .as_ref()
+                    .filter(|_| chrome.lifted.is_none())
+                    .map(|broadcast| {
+                        let on_toggle = broadcast.on_toggle_pane.clone();
+                        let tip = if is_broadcast_target {
+                            t(L10nKey::PaneBroadcastIncludedTooltip)
+                        } else {
+                            t(L10nKey::PaneBroadcastExcludedTooltip)
+                        };
+                        let theme = cx.theme();
+                        let (icon_color, pill_border) = if is_broadcast_target {
+                            (theme.warning, theme.warning.opacity(0.55))
+                        } else {
+                            (theme.muted_foreground, theme.border)
+                        };
+                        div()
+                            .occlude()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .rounded(theme.radius)
+                            .bg(theme.popover.opacity(0.92))
+                            .border_1()
+                            .border_color(pill_border)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(("pane-broadcast-toggle", id.as_u64()))
+                                    .ghost()
+                                    .small()
+                                    .icon(
+                                        Icon::new(gpui_kit::assets::IconName::Radio)
+                                            .text_color(icon_color),
+                                    )
+                                    .tooltip_with_action(
+                                        tip,
+                                        &crate::core::actions::TogglePaneBroadcast,
+                                        None,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        on_toggle(id, window, cx);
+                                    }),
+                            )
+                    });
                 div()
                     .size_full()
                     .relative()
                     .overflow_hidden()
+                    .when(is_broadcast_target, |d| {
+                        d.border_1().border_color(border_color)
+                    })
                     .when(chrome.rearrangeable, |d| {
                         d.pt(px(crate::ui::workspace::pane_drag::HANDLE_STRIP))
                     })
@@ -176,6 +248,7 @@ impl Pane<PaneSlot> {
                                 cx,
                             ))
                     })
+                    .when_some(broadcast_toggle, |d, el| d.child(el))
                     .into_any_element()
             }
             Pane::Split {

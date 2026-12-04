@@ -87,6 +87,8 @@ actions!(
         QuickOpenFile,
         ReopenClosedTab,
         ToggleMaximizePane,
+        ToggleBroadcastInput,
+        TogglePaneBroadcast,
         ToggleFullscreen,
         ToggleTabSidebar,
         ToggleLeftPanel,
