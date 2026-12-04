@@ -275,7 +275,28 @@ fn fig_query_param<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Where the completion menu stops growing.
-pub(super) const COMPLETION_MENU_MAX_W: f32 = 480.;
+pub(super) const COMPLETION_MENU_MAX_W: f32 = 640.;
+
+/// Horizontal chrome in a completion row: `px_2` (8+8) + 16px icon + `gap_1p5` (6)
+/// + 1px menu border on each side (2).
+const COMPLETION_LABEL_CHROME: f32 = 8. + 8. + 16. + 6. + 2.;
+/// Extra `ml_2` gap placed before a candidate's description.
+const COMPLETION_DESC_GAP: f32 = 8.;
+
+pub(super) fn str_display_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// How many terminal columns a candidate's own label can occupy inside a menu
+/// of width `menu_w`.
+pub(super) fn label_budget(cell_width: f32, menu_w: f32) -> usize {
+    if cell_width <= 0. {
+        return 0;
+    }
+    ((menu_w - COMPLETION_LABEL_CHROME) / cell_width)
+        .floor()
+        .max(0.) as usize
+}
 
 /// How many characters of a candidate's description fit beside its name.
 ///
@@ -298,19 +319,145 @@ pub(super) fn description_budget(cell_width: f32, label_cells: usize, menu_w: f3
     (free / cell_width).floor().max(0.) as usize
 }
 
-/// `text` cut to `budget` characters, with the last one spent on an ellipsis.
-/// A budget too small to say anything with returns nothing rather than a bare
-/// "…", which reads as a description that is there but unreadable.
+/// `text` cut to `budget` terminal columns, with the last one spent on an
+/// ellipsis. A budget too small to say anything with returns nothing rather
+/// than a bare "…", which reads as a description that is there but unreadable.
 pub(super) fn elide(text: &str, budget: usize) -> String {
-    if text.chars().count() <= budget {
+    if str_display_width(text) <= budget {
         return text.to_string();
     }
     if budget < 2 {
         return String::new();
     }
-    let mut out: String = text.chars().take(budget - 1).collect();
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > budget - 1 {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
     out.push('…');
     out
+}
+
+/// Shortens `text` to at most `max_cells` terminal columns by replacing the
+/// middle with `…`, keeping both the leading prefix and the trailing
+/// distinguishing suffix (filename, extension, or trailing `/`) visible.
+pub(super) fn elide_middle(text: &str, max_cells: usize) -> String {
+    if str_display_width(text) <= max_cells {
+        return text.to_string();
+    }
+    if max_cells == 0 {
+        return String::new();
+    }
+    if max_cells == 1 {
+        return "…".to_string();
+    }
+    let avail = max_cells - 1;
+    let head_target = avail / 2;
+
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    for ch in text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if head_w + cw > head_target {
+            break;
+        }
+        head.push(ch);
+        head_w += cw;
+    }
+
+    let tail_target = avail - head_w;
+    let mut tail_rev: Vec<char> = Vec::new();
+    let mut tail_w = 0usize;
+    for ch in text.chars().rev() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if tail_w + cw > tail_target {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_w += cw;
+    }
+    // Never leave a dangling combining mark attached to the ellipsis.
+    while tail_rev
+        .last()
+        .is_some_and(|&c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) == 0)
+    {
+        tail_rev.pop();
+    }
+    tail_rev.reverse();
+
+    let mut out = head;
+    out.push('…');
+    out.extend(tail_rev);
+    out
+}
+
+fn path_dir_prefix(text: &str) -> &str {
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return "";
+    }
+    match trimmed.rfind(['/', '\\']) {
+        Some(i) => &trimmed[..=i],
+        None => "",
+    }
+}
+
+/// When every completion candidate is a filesystem path sharing the exact same
+/// parent directory prefix (e.g. `~/Library/Application Support/Antesk/environments/`),
+/// return that prefix so the menu displays the distinguishing child entry names
+/// instead of repeating the already-typed directory path on every row.
+pub(super) fn shared_path_dir_prefix<'a>(items: &[&'a completion::Candidate]) -> &'a str {
+    let Some(first) = items.first() else {
+        return "";
+    };
+    if !items
+        .iter()
+        .all(|c| matches!(c.kind, CandidateKind::Dir | CandidateKind::File))
+    {
+        return "";
+    }
+    let dir = path_dir_prefix(&first.text);
+    if dir.is_empty() {
+        return "";
+    }
+    if items
+        .iter()
+        .all(|c| c.text.starts_with(dir) && !c.text[dir.len()..].is_empty())
+    {
+        dir
+    } else {
+        ""
+    }
+}
+
+/// Display label for one completion candidate row, stripping `shared_dir` when
+/// non-empty and appending `/` for directories.
+pub(super) fn completion_row_label(cand: &completion::Candidate, shared_dir: &str) -> String {
+    let base = if !shared_dir.is_empty() {
+        cand.text.strip_prefix(shared_dir).unwrap_or(&cand.text)
+    } else {
+        cand.text.as_str()
+    };
+    if cand.is_dir() && !base.ends_with('/') {
+        format!("{base}/")
+    } else {
+        base.to_string()
+    }
+}
+
+fn completion_row_width(cell_width: f32, label_cells: usize, desc_cells: Option<usize>) -> f32 {
+    let mut w = COMPLETION_LABEL_CHROME + label_cells as f32 * cell_width;
+    if let Some(dc) = desc_cells {
+        w += COMPLETION_DESC_GAP + dc as f32 * cell_width;
+    }
+    // Small cushion for sub-pixel glyph shaping so clamping `x` never clips the
+    // rightmost character.
+    w + 4.
 }
 
 pub(super) fn menu_layout(
@@ -787,7 +934,7 @@ impl TerminalView {
         // ellipsis exists to prevent. The history menu below already caps
         // itself to the grid this way.
         let grid_w = self.render.cell_width * (total_cols as f32);
-        let menu_w = px(COMPLETION_MENU_MAX_W).min(grid_w);
+        let menu_max_w = px(COMPLETION_MENU_MAX_W).min(grid_w);
         let (place_above, visible, first) = menu_layout(
             total_rows,
             srow,
@@ -798,50 +945,69 @@ impl TerminalView {
         let hidden_above = first;
         let hidden_below = items.len() - first - visible;
 
+        let shared_dir = shared_path_dir_prefix(&items);
         let theme = cx.theme();
         let lh = self.render.line_height;
         let cell = self.render.cell_width.as_f32();
-        let row = |i: usize| {
-            let cand = items[i];
-            let selected = s.index == Some(i);
-            let icon_color = if selected {
-                theme.foreground
-            } else {
-                theme.muted_foreground
-            };
-            let icon = completion_row_icon(cand.icon.as_deref(), cand.kind, icon_color);
-            let label = if cand.is_dir() && !cand.text.ends_with('/') {
-                format!("{}/", cand.text)
-            } else {
-                cand.text.clone()
-            };
-            let budget = description_budget(cell, label.chars().count(), menu_w.as_f32());
-            div()
-                .h(lh)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .whitespace_nowrap()
-                .when(selected, |d| {
-                    d.bg(theme.list_active).text_color(theme.foreground)
-                })
-                .child(icon)
-                .child(div().flex_shrink_0().child(label))
-                .when_some(cand.description.clone(), |d, desc| {
-                    d.child(
-                        div()
-                            .ml_2()
-                            .text_color(theme.muted_foreground)
-                            .child(elide(&desc, budget)),
-                    )
-                })
-                .into_any_element()
-        };
-        let rows: Vec<gpui::AnyElement> = (first..first + visible).map(row).collect();
+        let max_label_cells = label_budget(cell, menu_max_w.as_f32());
+        let mut est_w = px(120.).min(menu_max_w);
+        let rows: Vec<gpui::AnyElement> = (first..first + visible)
+            .map(|i| {
+                let cand = items[i];
+                let selected = s.index == Some(i);
+                let icon_color = if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                let icon = completion_row_icon(cand.icon.as_deref(), cand.kind, icon_color);
+                let raw_label = completion_row_label(cand, shared_dir);
+                let label = elide_middle(&raw_label, max_label_cells);
+                let label_cells = str_display_width(&label);
+                let desc = cand.description.as_deref().and_then(|d| {
+                    let budget = description_budget(cell, label_cells, menu_max_w.as_f32());
+                    let shown = elide(d, budget);
+                    (!shown.is_empty()).then_some(shown)
+                });
+                let row_w = completion_row_width(
+                    cell,
+                    label_cells,
+                    desc.as_deref().map(str_display_width),
+                );
+                est_w = est_w.max(px(row_w).min(menu_max_w));
+                div()
+                    .h(lh)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .whitespace_nowrap()
+                    .when(selected, |d| {
+                        d.bg(theme.list_active).text_color(theme.foreground)
+                    })
+                    .child(icon)
+                    .child(div().flex_shrink_0().child(label))
+                    .when_some(desc, |d, desc| {
+                        d.child(
+                            div()
+                                .ml_2()
+                                .text_color(theme.muted_foreground)
+                                .child(desc),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
 
-        let footer = |n: usize, label: String| {
-            (n > 0).then(|| {
+        let above_label = (hidden_above > 0).then(|| format!("↑ {hidden_above} more"));
+        let below_label = (hidden_below > 0).then(|| format!("↓ {hidden_below} more"));
+        for label in above_label.iter().chain(below_label.iter()) {
+            let fw = 8. + 8. + 2. + str_display_width(label) as f32 * cell + 4.;
+            est_w = est_w.max(px(fw).min(menu_max_w));
+        }
+
+        let footer = |label: Option<String>| {
+            label.map(|label| {
                 div()
                     .h(lh)
                     .flex()
@@ -857,12 +1023,13 @@ impl TerminalView {
         let menu_h = self.render.line_height * (line_count as f32) + px(10.);
 
         let gap = px(6.);
-        // Anchored under the word being completed, then pulled back inside the
-        // pane if that would hang it over the right edge.
+        // Anchored under the input start, then pulled back just enough to fit
+        // the rendered rows inside the pane's right edge.
         let anchor = px(GRID_PAD_X) + self.render.cell_width * (scol as f32);
         let x = anchor
-            .min(px(GRID_PAD_X) + grid_w - menu_w)
+            .min(px(GRID_PAD_X) + grid_w - est_w)
             .max(px(GRID_PAD_X));
+        let menu_w = (px(GRID_PAD_X) + grid_w - x).min(menu_max_w);
         let y = if place_above {
             px(GRID_PAD_Y) + self.render.line_height * (srow as f32) - menu_h - gap
         } else {
@@ -895,9 +1062,9 @@ impl TerminalView {
                 // itself in the full foreground, is the brightest line in
                 // the menu — matching what the row icons already do.
                 .text_color(theme.muted_foreground)
-                .children(footer(hidden_above, format!("↑ {hidden_above} more")))
+                .children(footer(above_label))
                 .children(rows)
-                .children(footer(hidden_below, format!("↓ {hidden_below} more"))),
+                .children(footer(below_label)),
         )
     }
 

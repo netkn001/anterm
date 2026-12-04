@@ -2457,6 +2457,56 @@ fn accepting_a_candidate_quotes_it_for_the_shell(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn long_path_completion_menu_renders_and_accepts_full_quoted_path(cx: &mut TestAppContext) {
+    anterm_ui_kit::config::pin_test_config_dir();
+    let (window, mut daemon) = harness(cx);
+    prompt_ready(&window, cx, &mut daemon);
+
+    let typed = "ls ~/'Library/Application Support/Antesk/environments'/";
+    window
+        .update(cx, |view, _, cx| {
+            view.prompt.cmd.set(typed);
+            let offered = view.offer_candidates(
+                typed,
+                3,
+                typed.chars().count(),
+                vec![
+                    dir_candidate(
+                        "~/Library/Application Support/Antesk/environments/default",
+                        3,
+                        typed.chars().count(),
+                    ),
+                    dir_candidate(
+                        "~/Library/Application Support/Antesk/environments/staging",
+                        3,
+                        typed.chars().count(),
+                    ),
+                ],
+                0,
+                cx,
+            );
+            assert!(offered.is_some());
+            assert!(view.render_completion_menu(cx).is_some());
+        })
+        .unwrap();
+
+    // Draw a real frame with the completion menu mounted, then accept the second entry.
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    window
+        .update(&mut vcx, |view, _, cx| {
+            view.completion_select(true, cx);
+            view.completion_accept(cx);
+            assert_eq!(
+                view.prompt.cmd.text(),
+                "ls ~/'Library/Application Support/Antesk/environments/staging'/",
+                "display stripping must not alter the full path inserted on accept"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn a_candidate_needing_escapes_is_never_half_applied(cx: &mut TestAppContext) {
     anterm_ui_kit::config::pin_test_config_dir();
     let (window, _daemon) = harness(cx);

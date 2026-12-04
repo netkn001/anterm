@@ -106,8 +106,10 @@ use links::{LinkAt, expand_file_command_template, link_path_style, port_route_of
 use prompt::{HOLD_WINDOW, HistorySeedSource, history_seed_source, observe_typeahead_for_owner};
 #[cfg(test)]
 use sub_views::{
-    COMPLETION_MENU_MAX_W, InputCaretPaint, description_budget, display_width, elide,
-    fig_icon_emoji, fig_icon_glyph, highlight_runs, input_caret_paint, input_cells, menu_layout,
+    COMPLETION_MENU_MAX_W, InputCaretPaint, completion_row_label, description_budget,
+    display_width, elide, elide_middle, fig_icon_emoji, fig_icon_glyph, highlight_runs,
+    input_caret_paint, input_cells, label_budget, menu_layout, shared_path_dir_prefix,
+    str_display_width,
 };
 
 pub(super) const GRID_PAD_X: f32 = 8.;

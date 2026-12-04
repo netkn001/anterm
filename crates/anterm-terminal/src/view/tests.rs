@@ -131,12 +131,12 @@ use super::{
     wsl_share_path,
 };
 use super::{
-    before_input, description_budget, drag_scroll_step, elide, encode_mouse,
-    expand_file_command_template, fallback_chain, fig_icon_emoji, fig_icon_glyph,
-    focus_report_bytes, highlight_runs, input_cells, input_char_positions,
-    input_overflow_shift, input_overlay_rows, input_start, menu_layout, paste_bytes,
-    select_end_copy, should_show_context_menu, smooth_scroll_step, submit_bytes,
-    trim_trailing_spaces, wheel_route, wrapped_click_index,
+    before_input, completion_row_label, description_budget, drag_scroll_step, elide, elide_middle,
+    encode_mouse, expand_file_command_template, fallback_chain, fig_icon_emoji, fig_icon_glyph,
+    focus_report_bytes, highlight_runs, input_cells, input_char_positions, input_overflow_shift,
+    input_overlay_rows, input_start, label_budget, menu_layout, paste_bytes, select_end_copy,
+    shared_path_dir_prefix, should_show_context_menu, smooth_scroll_step, str_display_width,
+    submit_bytes, trim_trailing_spaces, wheel_route, wrapped_click_index,
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Modifiers};
@@ -1827,10 +1827,10 @@ fn a_budget_with_no_room_to_say_anything_says_nothing() {
 #[test]
 fn the_description_budget_is_what_the_name_leaves_of_the_menu() {
     const W: f32 = COMPLETION_MENU_MAX_W;
-    // A 9px cell: 46px of row chrome, so a bare row leaves (480-46)/9 cells.
-    assert_eq!(description_budget(9., 0, W), 48);
+    // A 9px cell: 46px of row chrome, so a bare row leaves (640-46)/9 cells.
+    assert_eq!(description_budget(9., 0, W), 66);
     // Every cell the name takes is one the description does not get.
-    assert_eq!(description_budget(9., 10, W), 38);
+    assert_eq!(description_budget(9., 10, W), 56);
     // A name that fills the menu on its own leaves nothing, and never
     // underflows into a huge budget.
     assert_eq!(description_budget(9., 200, W), 0);
@@ -1839,6 +1839,121 @@ fn the_description_budget_is_what_the_name_leaves_of_the_menu() {
     // instead of eliding to a width the menu never got.
     assert!(description_budget(9., 10, 240.) < description_budget(9., 10, W));
     assert_eq!(description_budget(9., 10, 240.), 11);
+}
+
+#[test]
+fn label_budget_tracks_menu_width_and_cell_size() {
+    assert_eq!(label_budget(9., COMPLETION_MENU_MAX_W), 66);
+    assert_eq!(label_budget(9., 240.), 22);
+    assert_eq!(label_budget(0., COMPLETION_MENU_MAX_W), 0);
+}
+
+#[test]
+fn shared_path_dir_prefix_strips_long_parent_directory_for_display() {
+    use crate::prompt::completion::{Candidate, CandidateKind};
+
+    let cand = |text: &str, kind: CandidateKind| Candidate {
+        text: text.to_string(),
+        kind,
+        start: 3,
+        end: 50,
+        description: None,
+        icon: None,
+    };
+
+    // Deep path with spaces: every candidate shares the same parent dir, so the
+    // menu shows only the distinguishing child names while keeping `cand.text`
+    // intact for insertion.
+    let deep = [
+        cand(
+            "~/Library/Application Support/Antesk/environments/default",
+            CandidateKind::Dir,
+        ),
+        cand(
+            "~/Library/Application Support/Antesk/environments/staging",
+            CandidateKind::Dir,
+        ),
+        cand(
+            "~/Library/Application Support/Antesk/environments/config.json",
+            CandidateKind::File,
+        ),
+    ];
+    let refs: Vec<&Candidate> = deep.iter().collect();
+    let dir = shared_path_dir_prefix(&refs);
+    assert_eq!(dir, "~/Library/Application Support/Antesk/environments/");
+    let labels: Vec<String> = refs
+        .iter()
+        .map(|c| completion_row_label(c, dir))
+        .collect();
+    assert_eq!(labels, ["default/", "staging/", "config.json"]);
+
+    // Root and Windows paths strip cleanly too.
+    let root = [
+        cand("/Applications", CandidateKind::Dir),
+        cand("/Library", CandidateKind::Dir),
+    ];
+    let root_refs: Vec<&Candidate> = root.iter().collect();
+    let root_dir = shared_path_dir_prefix(&root_refs);
+    assert_eq!(root_dir, "/");
+    assert_eq!(completion_row_label(&root[0], root_dir), "Applications/");
+
+    let win = [
+        cand(r"C:\Users\me\Documents\Work", CandidateKind::Dir),
+        cand(r"C:\Users\me\Documents\notes.txt", CandidateKind::File),
+    ];
+    let win_refs: Vec<&Candidate> = win.iter().collect();
+    let win_dir = shared_path_dir_prefix(&win_refs);
+    assert_eq!(win_dir, r"C:\Users\me\Documents\");
+    assert_eq!(completion_row_label(&win[0], win_dir), "Work/");
+    assert_eq!(completion_row_label(&win[1], win_dir), "notes.txt");
+
+    // Non-path candidates (e.g. git branches with slashes) keep their full name.
+    let branches = [
+        cand("feat/theme-engine", CandidateKind::Value),
+        cand("feat/ghost-fix", CandidateKind::Value),
+    ];
+    let branch_refs: Vec<&Candidate> = branches.iter().collect();
+    assert_eq!(shared_path_dir_prefix(&branch_refs), "");
+    assert_eq!(completion_row_label(&branches[0], ""), "feat/theme-engine");
+
+    // Mixed non-path and path candidates do not strip inconsistently.
+    let mixed = [
+        cand("src/feat", CandidateKind::Value),
+        cand("src/main.rs", CandidateKind::File),
+    ];
+    let mixed_refs: Vec<&Candidate> = mixed.iter().collect();
+    assert_eq!(shared_path_dir_prefix(&mixed_refs), "");
+}
+
+#[test]
+fn elide_middle_keeps_prefix_and_distinguishing_suffix_within_cell_budget() {
+    assert_eq!(elide_middle("staging/", 20), "staging/");
+    assert_eq!(elide_middle("staging/", 0), "");
+    assert_eq!(elide_middle("staging/", 1), "…");
+
+    let arm = elide_middle("anterm-release-2026-12-04-macos-arm64.dmg", 24);
+    let x64 = elide_middle("anterm-release-2026-12-04-macos-x86_64.dmg", 24);
+    assert_eq!(str_display_width(&arm), 24);
+    assert_eq!(str_display_width(&x64), 24);
+    assert!(arm.starts_with("anterm-"));
+    assert!(arm.ends_with("-arm64.dmg"));
+    assert!(x64.ends_with("x86_64.dmg"));
+    assert_ne!(arm, x64, "middle elision keeps distinguishing suffixes visible");
+
+    // Wide CJK glyphs are measured in terminal columns, not scalar counts.
+    let cjk = elide_middle("项目文档_2026年度汇总报告.pdf", 14);
+    assert!(
+        str_display_width(&cjk) <= 14,
+        "got width {} for {cjk:?}",
+        str_display_width(&cjk)
+    );
+    assert!(cjk.contains('…'));
+    assert!(cjk.ends_with(".pdf"));
+
+    // A combining mark at the tail cut is dropped rather than orphaned onto `…`.
+    let comb = elide_middle("abcdefe\u{0301}gh", 6);
+    assert!(str_display_width(&comb) <= 6);
+    assert!(!comb.contains("…\u{0301}"), "dangling mark on ellipsis: {comb:?}");
 }
 
 #[test]
