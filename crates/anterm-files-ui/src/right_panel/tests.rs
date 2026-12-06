@@ -57,6 +57,7 @@ fn diff(added: u32, removed: u32, open: bool) -> InfoRow {
         value: InfoValue::Diff {
             added,
             removed,
+            paused: false,
             open: open.then(|| {
                 (
                     anterm_ui_kit::host_ops::HostId::LOCAL,

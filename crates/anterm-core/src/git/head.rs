@@ -14,6 +14,12 @@
 
 use std::path::{Path, PathBuf};
 
+/// `.git/index` byte size at or above which a repository is treated as large
+/// proactively (roughly ~80k–100k+ tracked files; Chromium is 40–80+ MiB).
+/// Checked with a single `stat()` so we skip the initial `git diff --numstat`
+/// scan altogether on huge monorepos.
+pub const LARGE_REPO_INDEX_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Where a directory's repository is, as far as the files on disk say.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RepoHead {
@@ -26,6 +32,17 @@ pub struct RepoHead {
     /// `git` lengthens until it is unambiguous, and a reftable repository,
     /// whose HEAD file is a placeholder.
     pub branch: Option<String>,
+    /// Size of `<git_dir>/index` in bytes, read with a single `stat()` call.
+    pub index_bytes: Option<u64>,
+}
+
+impl RepoHead {
+    /// Whether `<git_dir>/index` is large enough to skip automatic full-tree
+    /// git diff/status scans proactively.
+    pub fn is_large(&self) -> bool {
+        self.index_bytes
+            .is_some_and(|bytes| bytes >= LARGE_REPO_INDEX_BYTES)
+    }
 }
 
 /// The repository `cwd` is in, or `None` when it is in none.
@@ -52,7 +69,16 @@ pub fn read_head(cwd: &Path) -> Option<RepoHead> {
     let branch = std::fs::read_to_string(git_dir.join("HEAD"))
         .ok()
         .and_then(|head| branch_of(&head));
-    Some(RepoHead { root, home, branch })
+    let index_bytes = std::fs::metadata(git_dir.join("index"))
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len());
+    Some(RepoHead {
+        root,
+        home,
+        branch,
+        index_bytes,
+    })
 }
 
 /// The main working tree `root` belongs to, given its git directory.
@@ -180,5 +206,40 @@ mod tests {
             "a git dir has no working tree"
         );
         assert_eq!(read_head(&dir.path().join("gone")), None);
+    }
+
+    #[test]
+    fn large_git_index_flags_repository_proactively() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("huge");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let small = read_head(&repo).expect("a repo with HEAD");
+        assert!(!small.is_large(), "no index yet");
+
+        // Sparse file of exactly `LARGE_REPO_INDEX_BYTES`: instant on disk.
+        let index = std::fs::File::create(git_dir.join("index")).unwrap();
+        index.set_len(LARGE_REPO_INDEX_BYTES).unwrap();
+        drop(index);
+
+        let large = read_head(&repo).expect("still a repo");
+        assert_eq!(large.branch.as_deref(), Some("main"));
+        assert_eq!(large.index_bytes, Some(LARGE_REPO_INDEX_BYTES));
+        assert!(large.is_large());
+
+        // `probe_repo` sees the large index and skips `git diff --numstat HEAD`
+        // without even needing a valid git index.
+        let host = crate::host::local::LocalHost::new();
+        let crate::git::RepoProbe::Repo(snap) = crate::git::probe_repo(&*host, &repo) else {
+            panic!("expected RepoProbe::Repo");
+        };
+        assert!(snap.heavy);
+        assert!(snap.large_index);
+        assert_eq!(snap.counts, None);
+        assert_eq!(snap.branch, "main");
+        assert_eq!(snap.diff_elapsed, None);
     }
 }

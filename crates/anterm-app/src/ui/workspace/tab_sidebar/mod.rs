@@ -761,7 +761,7 @@ impl AntermApp {
                     }
                 };
 
-                let mut branch_shown: Option<(SharedString, SharedString, u32, u32)> = None;
+                let mut branch_shown: Option<(SharedString, SharedString, u32, u32, bool)> = None;
                 let mut cwd_shown: Option<(SharedString, SharedString)> = None;
                 let git_line = tab.git_status(Some(window), cx).map(|g| {
                     let mut line = h_flex()
@@ -787,9 +787,10 @@ impl AntermApp {
                         SharedString::from(g.branch.clone()),
                         g.added,
                         g.removed,
+                        g.diff_skipped,
                     ));
                     line = line.child(div().flex_1().min_w_0().truncate().child(shown));
-                    if g.added > 0 || g.removed > 0 {
+                    if !g.diff_skipped && (g.added > 0 || g.removed > 0) {
                         let mut counts = h_flex()
                             .id(("sidebar-diff", i))
                             .flex_shrink_0()
@@ -927,7 +928,7 @@ impl AntermApp {
                                             })
                                             .when_some(
                                                 info.branch.clone(),
-                                                |c, (branch, added, removed)| {
+                                                |c, (branch, added, removed, diff_skipped)| {
                                                     let mut line = h_flex()
                                                         .items_center()
                                                         .gap_1p5()
@@ -941,19 +942,30 @@ impl AntermApp {
                                                                 .text_color(muted),
                                                         )
                                                         .child(div().child(branch));
-                                                    if added > 0 {
+                                                    if diff_skipped {
                                                         line = line.child(
                                                             div()
-                                                                .text_color(success)
-                                                                .child(format!("+{added}")),
+                                                                .text_color(muted)
+                                                                .child(format!(
+                                                                    "· {}",
+                                                                    t(L10nKey::GitDiffPausedNote)
+                                                                )),
                                                         );
-                                                    }
-                                                    if removed > 0 {
-                                                        line = line.child(
-                                                            div()
-                                                                .text_color(danger)
-                                                                .child(format!("−{removed}")),
-                                                        );
+                                                    } else {
+                                                        if added > 0 {
+                                                            line = line.child(
+                                                                div()
+                                                                    .text_color(success)
+                                                                    .child(format!("+{added}")),
+                                                            );
+                                                        }
+                                                        if removed > 0 {
+                                                            line = line.child(
+                                                                div()
+                                                                    .text_color(danger)
+                                                                    .child(format!("−{removed}")),
+                                                            );
+                                                        }
                                                     }
                                                     c.child(line)
                                                 },
@@ -1390,8 +1402,10 @@ impl AntermApp {
             branch: shown
                 .branch
                 .as_ref()
-                .filter(|(shown, full, _, _)| shown != full)
-                .map(|(_, full, added, removed)| (full.clone(), *added, *removed)),
+                .filter(|(shown, full, _, _, diff_skipped)| shown != full || *diff_skipped)
+                .map(|(_, full, added, removed, diff_skipped)| {
+                    (full.clone(), *added, *removed, *diff_skipped)
+                }),
             cwd: elided(&shown.cwd),
             host: None,
         };

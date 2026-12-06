@@ -224,6 +224,9 @@ pub(super) fn counts_width(
     size: f32,
     status: &crate::git::status::GitStatus,
 ) -> f32 {
+    if status.diff_skipped {
+        return 0.;
+    }
     let mut w = 0.;
     if status.added > 0 {
         w += measure_text(ts, font, size, &format!("+{}", status.added));
@@ -248,7 +251,7 @@ pub(super) struct SidebarRowShown {
     /// row is showing a placeholder (`Shell 3`) rather than a real title,
     /// which nothing can expand.
     pub(super) title: Option<(SharedString, SharedString)>,
-    pub(super) branch: Option<(SharedString, SharedString, u32, u32)>,
+    pub(super) branch: Option<(SharedString, SharedString, u32, u32, bool)>,
     pub(super) cwd: Option<(SharedString, SharedString)>,
 }
 
@@ -258,8 +261,8 @@ pub(super) struct SidebarRowShown {
 pub(super) struct SidebarInfo {
     /// Full path, when the row's title was elided.
     pub(super) title: Option<SharedString>,
-    /// Full branch plus diff counts, when the row's branch was elided.
-    pub(super) branch: Option<(SharedString, u32, u32)>,
+    /// Full branch plus diff counts (or paused note), when the row's branch was elided.
+    pub(super) branch: Option<(SharedString, u32, u32, bool)>,
     /// Full working directory, when the row's inline cwd was elided.
     pub(super) cwd: Option<SharedString>,
     /// Remote host, when the avatar only shows a dot for it.

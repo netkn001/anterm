@@ -272,6 +272,7 @@ fn status_of_repo(root: &str, entries: Vec<StatusEntry>) -> WorkingTreeStatus {
         stash_count: 0,
         operation: None,
         prefilled_message: None,
+        untracked_mode: anterm_core::git::status::UntrackedMode::All,
     }
 }
 

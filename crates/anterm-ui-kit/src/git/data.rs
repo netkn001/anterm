@@ -18,10 +18,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Window};
+use gpui::{App, BorrowAppContext as _, Window};
 
+use anterm_core::config::GitAutoProbe;
 use anterm_core::git::ops::{GitOpError, GitOpErrorKind};
-use anterm_core::git::status::{StatusIndex, StatusProbe, WorkingTreeStatus, probe_status};
+use anterm_core::git::status::{
+    MANUAL_STATUS_DEADLINE, STATUS_PROBE_DEADLINE, STATUS_PROBE_RECOVER_FAST, STATUS_PROBE_SLOW,
+    StatusIndex, StatusProbe, UntrackedMode, WorkingTreeStatus, probe_status_with,
+};
+use crate::git::status::SLOW_STREAK_TO_HEAVY;
 use crate::host_ops::{ByHost, Host, HostId, HostOps, InFlight, SharedHost, WatchSub};
 
 /// How many network operations one (host, repository) pair may have in flight.
@@ -212,7 +217,19 @@ pub enum ScmWatcher {
     /// The file tree, while it is showing a directory inside the repository.
     FileTree,
     /// The code editor, while it has a file from the repository open.
+    /// Only consumes `.git` epoch bumps (never full `WorkingTreeStatus`).
     Editor,
+}
+
+impl ScmWatcher {
+    /// Whether this watcher needs full `git status` snapshots, as opposed to
+    /// only observing `.git` watcher epoch increments.
+    pub fn wants_status(self) -> bool {
+        match self {
+            ScmWatcher::Panel | ScmWatcher::FileTree => true,
+            ScmWatcher::Editor => false,
+        }
+    }
 }
 
 /// Who is watching which repository, and a generation to date results by.
@@ -224,6 +241,9 @@ pub enum ScmWatcher {
 #[derive(Default)]
 pub struct GitSubscriptions {
     refs: ByHost<PathBuf, u32>,
+    /// Subset of `refs` held by watchers that actually consume `git status`
+    /// (`Panel` / `FileTree`), excluding epoch-only watchers (`Editor`).
+    status_refs: ByHost<PathBuf, u32>,
     sub_gen: ByHost<PathBuf, u64>,
     /// Per window, then per watcher. Every window reconciles this one global
     /// every frame, so a watcher is only "the same one" within its window:
@@ -238,13 +258,35 @@ pub struct GitSubscriptions {
 impl GitSubscriptions {
     /// Take a hold, and report the generation results must carry to be kept.
     pub fn acquire(&mut self, host: HostId, root: &Path) -> u64 {
+        self.acquire_kind(host, root, true)
+    }
+
+    fn acquire_kind(&mut self, host: HostId, root: &Path, wants_status: bool) -> u64 {
         let next = self.count(host, root) + 1;
         self.refs.insert(host, root.to_path_buf(), next);
+        if wants_status {
+            let next_status = self.status_count(host, root) + 1;
+            self.status_refs
+                .insert(host, root.to_path_buf(), next_status);
+        }
         self.generation(host, root)
     }
 
     /// Give one back. The last one out invalidates everything in flight.
     pub fn release(&mut self, host: HostId, root: &Path) {
+        self.release_kind(host, root, true);
+    }
+
+    fn release_kind(&mut self, host: HostId, root: &Path, wants_status: bool) {
+        if wants_status {
+            let left_status = self.status_count(host, root).saturating_sub(1);
+            if left_status > 0 {
+                self.status_refs
+                    .insert(host, root.to_path_buf(), left_status);
+            } else {
+                self.status_refs.remove(host, root);
+            }
+        }
         let left = self.count(host, root).saturating_sub(1);
         if left > 0 {
             self.refs.insert(host, root.to_path_buf(), left);
@@ -263,8 +305,16 @@ impl GitSubscriptions {
         self.refs.get(host, root).copied().unwrap_or(0)
     }
 
+    pub fn status_count(&self, host: HostId, root: &Path) -> u32 {
+        self.status_refs.get(host, root).copied().unwrap_or(0)
+    }
+
     pub fn is_subscribed(&self, host: HostId, root: &Path) -> bool {
         self.count(host, root) > 0
+    }
+
+    pub fn has_status_subscriber(&self, host: HostId, root: &Path) -> bool {
+        self.status_count(host, root) > 0
     }
 
     /// State what `who` wants right now — safe to call every frame.
@@ -282,9 +332,10 @@ impl GitSubscriptions {
         if previous == target {
             return None;
         }
+        let wants_status = who.wants_status();
         match &target {
             Some((host, root)) => {
-                self.acquire(*host, root);
+                self.acquire_kind(*host, root, wants_status);
                 self.held.insert(key, (*host, root.clone()));
             }
             None => {
@@ -292,7 +343,7 @@ impl GitSubscriptions {
             }
         }
         let (host, root) = previous?;
-        self.release(host, &root);
+        self.release_kind(host, &root, wants_status);
         (!self.is_subscribed(host, &root)).then_some((host, root))
     }
 
@@ -312,12 +363,13 @@ impl GitSubscriptions {
 
     fn clear_host(&mut self, host: HostId) {
         self.refs.clear_host(host);
+        self.status_refs.clear_host(host);
         self.sub_gen.clear_host(host);
         self.held.retain(|_, (held, _)| *held != host);
     }
 
     fn is_empty(&self) -> bool {
-        self.refs.is_empty() && self.held.is_empty()
+        self.refs.is_empty() && self.status_refs.is_empty() && self.held.is_empty()
     }
 
     fn subscribed(&self) -> Vec<(HostId, PathBuf)> {
@@ -329,8 +381,16 @@ impl GitSubscriptions {
 }
 
 /// What a probe hands back to the UI thread: [`StatusProbe`], with the
-/// decoration index pre-built off-thread and the panic case folded in.
-enum ProbeLanding {
+/// decoration index pre-built off-thread and timing telemetry for hysteresis
+/// and recovery decisions.
+struct ProbeLanding {
+    kind: ProbeLandingKind,
+    elapsed: Duration,
+    timed_out: bool,
+    untracked_mode: UntrackedMode,
+}
+
+enum ProbeLandingKind {
     Status(Arc<WorkingTreeStatus>, Arc<StatusIndex>),
     NotARepo,
     Unreachable,
@@ -365,6 +425,15 @@ pub struct ScmData {
     /// stays (stale beats blank), and `is_stale` sits out
     /// [`PROBE_FAILURE_RETRY`] so a dead link is not probed at frame rate.
     failed_at: ByHost<PathBuf, Instant>,
+    /// repo root → classified as heavy/slow (auto-refresh paused).
+    heavy: ByHost<PathBuf, bool>,
+    /// repo root → structurally large (`.git/index` >= threshold); never
+    /// auto-cleared by a single fast scan.
+    large_index: ByHost<PathBuf, bool>,
+    /// repo root → consecutive slow `git status` samples (`>= STATUS_PROBE_SLOW`).
+    slow_streak: ByHost<PathBuf, u8>,
+    /// repo root → whether the last status probe timed out.
+    timed_out: ByHost<PathBuf, bool>,
     probes: InFlight<(HostId, PathBuf)>,
     network: ByHost<PathBuf, Arc<AtomicUsize>>,
     /// repo root → its `.git` watch, once someone is looking. A plain map
@@ -464,6 +533,10 @@ impl ScmData {
         self.epoch.clear_host(host);
         self.read_at.clear_host(host);
         self.failed_at.clear_host(host);
+        self.heavy.clear_host(host);
+        self.large_index.clear_host(host);
+        self.slow_streak.clear_host(host);
+        self.timed_out.clear_host(host);
         self.network.clear_host(host);
         self.watches.retain(|(held, _), _| *held != host);
         self.subs.clear_host(host);
@@ -521,6 +594,87 @@ impl ScmData {
 
     pub fn is_subscribed(&self, host: HostId, root: &Path) -> bool {
         self.subs.is_subscribed(host, root)
+    }
+
+    pub fn wants_status(&self, host: HostId, root: &Path) -> bool {
+        self.subs.has_status_subscriber(host, root)
+    }
+
+    pub fn is_heavy(&self, host: HostId, root: &Path) -> bool {
+        self.heavy.get(host, root).copied().unwrap_or(false)
+    }
+
+    pub fn is_large_index(&self, host: HostId, root: &Path) -> bool {
+        self.large_index.get(host, root).copied().unwrap_or(false)
+    }
+
+    pub fn mark_heavy(&mut self, host: HostId, root: &Path) {
+        self.heavy.insert(host, root.to_path_buf(), true);
+    }
+
+    pub fn mark_heavy_large_index(&mut self, host: HostId, root: &Path) {
+        self.heavy.insert(host, root.to_path_buf(), true);
+        self.large_index.insert(host, root.to_path_buf(), true);
+    }
+
+    /// Record timing of a `git status` probe. Returns `(became_heavy, recovered)`:
+    /// - `became_heavy`: timed out or reached [`SLOW_STREAK_TO_HEAVY`] consecutive
+    ///   slow samples (`>= STATUS_PROBE_SLOW`).
+    /// - `recovered`: manual full/normal scan completed below
+    ///   [`STATUS_PROBE_RECOVER_FAST`] on a non-large-index repository that was
+    ///   previously marked heavy.
+    pub fn record_probe_timing(
+        &mut self,
+        host: HostId,
+        root: &Path,
+        elapsed: Duration,
+        timed_out: bool,
+        untracked_mode: UntrackedMode,
+        manual: bool,
+        succeeded: bool,
+        cache_large_index: bool,
+    ) -> (bool, bool) {
+        if timed_out {
+            self.slow_streak.remove(host, root);
+            self.mark_heavy(host, root);
+            return (true, false);
+        }
+        if elapsed >= STATUS_PROBE_SLOW {
+            let next = self
+                .slow_streak
+                .get(host, root)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if next >= SLOW_STREAK_TO_HEAVY {
+                self.slow_streak.remove(host, root);
+                self.mark_heavy(host, root);
+                return (true, false);
+            }
+            self.slow_streak.insert(host, root.to_path_buf(), next);
+            return (false, false);
+        }
+        self.slow_streak.remove(host, root);
+        let is_structurally_large = cache_large_index || self.is_large_index(host, root);
+        let scans_untracked = matches!(untracked_mode, UntrackedMode::Normal | UntrackedMode::All);
+        if manual
+            && succeeded
+            && scans_untracked
+            && elapsed < STATUS_PROBE_RECOVER_FAST
+            && !is_structurally_large
+        {
+            let was_heavy = self.heavy.remove(host, root).unwrap_or(false);
+            return (false, was_heavy);
+        }
+        (false, false)
+    }
+
+    pub fn last_timed_out(&self, host: HostId, root: &Path) -> bool {
+        self.timed_out.get(host, root).copied().unwrap_or(false)
+    }
+
+    pub fn is_probing(&self, host: HostId, root: &Path) -> bool {
+        self.probes.is_pending(&(host, root.to_path_buf()))
     }
 
     /// A window is gone: whatever it was holding open, it holds no longer.
@@ -627,21 +781,123 @@ pub fn index_of(cx: &gpui::App, host: HostId, root: &Path) -> Option<Arc<StatusI
     cx.try_global::<ScmData>()?.index_for(host, root)
 }
 
-/// Read a repository's status, unless a read is already running or what we
-/// hold is current. Safe to call from `render`.
+/// Whether `(host, root)` has been detected as a large/slow repository by
+/// either `ScmData` or `GitStatusCache`.
+pub fn is_heavy_repo(cx: &gpui::App, host: HostId, root: &Path) -> bool {
+    cx.try_global::<ScmData>()
+        .is_some_and(|d| d.is_heavy(host, root))
+        || cx
+            .try_global::<crate::git::status::GitStatusCache>()
+            .is_some_and(|c| c.is_heavy_repo(host, root))
+}
+
+/// Whether a status probe is currently running for `(host, root)`.
+pub fn is_probing(cx: &gpui::App, host: HostId, root: &Path) -> bool {
+    cx.try_global::<ScmData>()
+        .is_some_and(|d| d.is_probing(host, root))
+}
+
+/// Whether the last status probe for `(host, root)` timed out.
+pub fn last_timed_out(cx: &gpui::App, host: HostId, root: &Path) -> bool {
+    cx.try_global::<ScmData>()
+        .is_some_and(|d| d.last_timed_out(host, root))
+}
+
+fn local_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Whether background auto-probing is disabled by user configuration (`Off` or
+/// matching `git_ignore_paths`) for `(host, path)`.
+pub fn git_probe_disabled_for(cx: &gpui::App, host: HostId, path: &Path) -> bool {
+    let Some(cfg) = cx.try_global::<crate::config::Config>() else {
+        return false;
+    };
+    if cfg.git_auto_probe == GitAutoProbe::Off {
+        return true;
+    }
+    let home = host.is_local().then(local_home).flatten();
+    cfg.git_path_ignored(path, home.as_deref())
+}
+
+/// Whether background `git status` auto-refresh is paused for `(host, root)`,
+/// either because of user configuration (`BranchOnly`/`Off`/excluded path) or
+/// because the repository was classified as heavy/large.
+pub fn auto_refresh_paused(cx: &gpui::App, host: HostId, root: &Path) -> bool {
+    if let Some(cfg) = cx.try_global::<crate::config::Config>() {
+        if cfg.git_auto_probe != GitAutoProbe::Auto {
+            return true;
+        }
+        let home = host.is_local().then(local_home).flatten();
+        if cfg.git_path_ignored(root, home.as_deref()) {
+            return true;
+        }
+    }
+    is_heavy_repo(cx, host, root)
+}
+
+/// Read a repository's status automatically, unless auto-refresh is paused, a
+/// read is already running, or what we hold is current. Safe to call from
+/// `render`.
 pub fn scm_refresh(host: SharedHost, root: PathBuf, cx: &mut App) {
+    if auto_refresh_paused(cx, host.id(), &root) {
+        return;
+    }
+    scm_run_probe(
+        host,
+        root,
+        UntrackedMode::All,
+        Some(STATUS_PROBE_DEADLINE),
+        false,
+        cx,
+    );
+}
+
+/// Explicitly refresh a repository's status at the user's request (or right
+/// after a user-initiated git write operation), bypassing `auto_refresh_paused`.
+pub fn scm_refresh_manual(
+    host: SharedHost,
+    root: PathBuf,
+    untracked: UntrackedMode,
+    cx: &mut App,
+) {
+    let id = host.id();
+    let data = cx.default_global::<ScmData>();
+    data.bump(id, &root);
+    data.timed_out.remove(id, &root);
+    scm_run_probe(
+        host,
+        root,
+        untracked,
+        Some(MANUAL_STATUS_DEADLINE),
+        true,
+        cx,
+    );
+}
+
+fn scm_run_probe(
+    host: SharedHost,
+    root: PathBuf,
+    untracked: UntrackedMode,
+    deadline: Option<Duration>,
+    manual: bool,
+    cx: &mut App,
+) {
     let id = host.id();
     let key = (id, root.clone());
     // Fast read-only guard so a fresh cache hit from `render` never triggers
     // global-observer notifications on `ScmData`.
-    if cx
-        .try_global::<ScmData>()
-        .is_some_and(|d| !d.is_stale(id, &root))
+    if !manual
+        && cx
+            .try_global::<ScmData>()
+            .is_some_and(|d| !d.is_stale(id, &root))
     {
         return;
     }
     let data = cx.default_global::<ScmData>();
-    if !data.is_stale(id, &root) || !data.probes.begin(key.clone()) {
+    if (!manual && !data.is_stale(id, &root)) || !data.probes.begin(key.clone()) {
         return;
     }
     let at = data.epoch(id, &root);
@@ -657,84 +913,119 @@ pub fn scm_refresh(host: SharedHost, root: PathBuf, cx: &mut App) {
             // the landing entirely — and with it `probes.finish`, wedging
             // this repository's refresh for the life of the process.
             let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                probe_status(h, &probe_root)
+                probe_status_with(h, &probe_root, untracked, deadline)
             }));
             match probe {
-                Ok(StatusProbe::Status(status)) => {
-                    let index = StatusIndex::build(&status);
-                    ProbeLanding::Status(Arc::new(*status), Arc::new(index))
+                Ok(outcome) => {
+                    let kind = match outcome.probe {
+                        StatusProbe::Status(status) => {
+                            let index = StatusIndex::build(&status);
+                            ProbeLandingKind::Status(Arc::new(*status), Arc::new(index))
+                        }
+                        StatusProbe::NotARepo => ProbeLandingKind::NotARepo,
+                        StatusProbe::Unreachable => ProbeLandingKind::Unreachable,
+                    };
+                    ProbeLanding {
+                        kind,
+                        elapsed: outcome.elapsed,
+                        timed_out: outcome.timed_out,
+                        untracked_mode: outcome.untracked_mode,
+                    }
                 }
-                Ok(StatusProbe::NotARepo) => ProbeLanding::NotARepo,
-                Ok(StatusProbe::Unreachable) | Err(_) => ProbeLanding::Unreachable,
+                Err(_) => ProbeLanding {
+                    kind: ProbeLandingKind::Unreachable,
+                    elapsed: Duration::ZERO,
+                    timed_out: false,
+                    untracked_mode: untracked,
+                },
             }
         },
         move |cx, result| {
-            let data = cx.default_global::<ScmData>();
-            // `finish` says whether the epoch held still while this was in
-            // flight. It usually did; when it did not, the result is still
-            // worth showing (stale beats blank) but something has to ask
-            // again, and nothing else will — the trigger that bumped found
-            // this probe already running and declined to start its own.
-            let superseded = !data.probes.finish(&key);
-            if data.wipe != wipe || data.generation(id, &root) != sub_gen {
-                return;
-            }
-            // Only a definitive answer counts as a read; an unreachable
-            // host leaves what is cached (stale beats blank) and rests
-            // before the next try — see `is_stale`.
-            let definitive = !matches!(result, ProbeLanding::Unreachable);
-            let mut not_a_repo = false;
-            let changed = match result {
-                ProbeLanding::Status(status, index) => {
-                    let same = data
-                        .status
-                        .get(id, root.as_path())
-                        .is_some_and(|held| **held == *status);
-                    data.status.insert(id, root.clone(), status);
-                    data.index.insert(id, root.clone(), index);
-                    !same
+            let cache_large_index = cx
+                .try_global::<crate::git::status::GitStatusCache>()
+                .is_some_and(|c| c.is_large_index_repo(id, &root));
+            let cache_was_heavy = cx
+                .try_global::<crate::git::status::GitStatusCache>()
+                .is_some_and(|c| c.is_heavy_repo(id, &root));
+            let (became_heavy, recovered, should_refresh_ui, should_reinvalidate) = {
+                let data = cx.default_global::<ScmData>();
+                let superseded = !data.probes.finish(&key);
+                if data.wipe != wipe || (!manual && data.generation(id, &root) != sub_gen) {
+                    return;
                 }
-                // Not a repository — a perfectly ordinary answer, and one
-                // that has to be recorded like any other. `read_at` below
-                // is what stops the next frame asking again: a pane whose
-                // cwd is an ordinary directory would otherwise spawn a
-                // `rev-parse` per frame, forever.
-                ProbeLanding::NotARepo => {
-                    not_a_repo = true;
-                    let held = data.status.remove(id, root.as_path()).is_some();
-                    data.index.remove(id, root.as_path());
-                    held
+                let succeeded = matches!(result.kind, ProbeLandingKind::Status(..));
+                let (became_heavy, scm_recovered) = data.record_probe_timing(
+                    id,
+                    &root,
+                    result.elapsed,
+                    result.timed_out,
+                    result.untracked_mode,
+                    manual,
+                    succeeded,
+                    cache_large_index,
+                );
+                let recovered = scm_recovered
+                    || (manual
+                        && succeeded
+                        && matches!(
+                            result.untracked_mode,
+                            UntrackedMode::Normal | UntrackedMode::All
+                        )
+                        && result.elapsed < STATUS_PROBE_RECOVER_FAST
+                        && !cache_large_index
+                        && !data.is_large_index(id, &root)
+                        && cache_was_heavy);
+                data.timed_out.insert(id, root.clone(), result.timed_out);
+                let definitive = !matches!(result.kind, ProbeLandingKind::Unreachable);
+                let mut not_a_repo = false;
+                let changed = match result.kind {
+                    ProbeLandingKind::Status(status, index) => {
+                        let same = data
+                            .status
+                            .get(id, root.as_path())
+                            .is_some_and(|held| **held == *status);
+                        data.status.insert(id, root.clone(), status);
+                        data.index.insert(id, root.clone(), index);
+                        !same
+                    }
+                    ProbeLandingKind::NotARepo => {
+                        not_a_repo = true;
+                        let held = data.status.remove(id, root.as_path()).is_some();
+                        data.index.remove(id, root.as_path());
+                        held
+                    }
+                    ProbeLandingKind::Unreachable => {
+                        data.failed_at.insert(id, root.clone(), Instant::now());
+                        false
+                    }
+                };
+                if definitive {
+                    data.failed_at.remove(id, root.as_path());
+                    data.read_at.insert(id, root.clone(), at);
                 }
-                ProbeLanding::Unreachable => {
-                    data.failed_at.insert(id, root.clone(), Instant::now());
-                    false
-                }
+                let notify_not_a_repo = not_a_repo && data.is_subscribed(id, &root);
+                let refresh_ui = changed
+                    || notify_not_a_repo
+                    || became_heavy
+                    || recovered
+                    || result.timed_out
+                    || manual;
+                let reinvalidate = superseded && !manual && !became_heavy;
+                (became_heavy, recovered, refresh_ui, reinvalidate)
             };
-            if definitive {
-                data.failed_at.remove(id, root.as_path());
-                data.read_at.insert(id, root.clone(), at);
+            if became_heavy && cx.has_global::<crate::git::status::GitStatusCache>() {
+                cx.update_global::<crate::git::status::GitStatusCache, _>(|cache, _| {
+                    cache.mark_heavy(id, &root);
+                });
+            } else if recovered && cx.has_global::<crate::git::status::GitStatusCache>() {
+                cx.update_global::<crate::git::status::GitStatusCache, _>(|cache, _| {
+                    cache.clear_heavy_if_recoverable(id, &root);
+                });
             }
-            let notify_not_a_repo = not_a_repo && data.is_subscribed(id, &root);
-            // `run_on_app` lands with an `App` and no view, and writing
-            // a global marks nothing dirty, so without this the panel and
-            // the decorations wait for the next unrelated repaint.
-            //
-            // Only when something actually moved, though. Most probes
-            // confirm what is already on screen — a re-read after a write
-            // that touched another repository, or the "still not a
-            // repository" answer for an ordinary directory — and repainting
-            // for those would put a frame behind every file the tree
-            // notices changing.
-            if changed || notify_not_a_repo {
+            if should_refresh_ui {
                 cx.refresh_windows();
             }
-            if superseded {
-                // Through the debounce, not straight back into a probe:
-                // during sustained churn on a repository whose status read
-                // outlives the event interval, a direct relaunch runs
-                // probes back to back for the whole of it. The bump-and-
-                // wait path coalesces the retry with whatever is still
-                // landing.
+            if should_reinvalidate && !auto_refresh_paused(cx, id, &root) {
                 scm_invalidate(id, &root, cx);
             }
         },
@@ -750,16 +1041,39 @@ pub fn scm_refresh(host: SharedHost, root: PathBuf, cx: &mut App) {
 /// With nobody subscribed the epoch bump is the whole job: the repository
 /// is now marked stale and whoever opens the panel next pays for one read,
 /// which is much better than running `status -uall` for an empty room.
+///
+/// When only epoch-only watchers (e.g. `ScmWatcher::Editor`) are subscribed,
+/// we bump the epoch and wake windows without spawning `git status`.
 pub fn scm_invalidate(host: HostId, root: &Path, cx: &mut App) {
-    let data = cx.default_global::<ScmData>();
-    data.bump(host, root);
-    if !data.is_subscribed(host, root) {
+    let paused = auto_refresh_paused(cx, host, root);
+    let (subscribed, wants_status, seq, sub_gen) = {
+        let data = cx.default_global::<ScmData>();
+        data.bump(host, root);
+        let subscribed = data.is_subscribed(host, root);
+        let wants_status = data.wants_status(host, root);
+        if !subscribed || !wants_status || paused {
+            (subscribed, wants_status, None, 0)
+        } else {
+            let seq = data.note_change(host, root, Instant::now());
+            let sub_gen = data.generation(host, root);
+            (subscribed, wants_status, seq, sub_gen)
+        }
+    };
+    if !subscribed {
         return;
     }
-    let Some(seq) = data.note_change(host, root, Instant::now()) else {
+    if !wants_status {
+        // Editor gutter only watches `epoch`; wake repaint without running
+        // full `git status`.
+        cx.refresh_windows();
+        return;
+    }
+    if paused {
+        return;
+    }
+    let Some(seq) = seq else {
         return;
     };
-    let sub_gen = data.generation(host, root);
     scm_debounce(host, root.to_path_buf(), seq, sub_gen, cx);
 }
 
@@ -797,7 +1111,11 @@ fn scm_debounce(host: HostId, root: PathBuf, seq: u64, sub_gen: u64, cx: &mut Ap
             }
         }
         cx.update(|cx| {
-            if cx.default_global::<ScmData>().generation(host, &root) != sub_gen {
+            let data = cx.default_global::<ScmData>();
+            if data.generation(host, &root) != sub_gen || !data.wants_status(host, &root) {
+                return;
+            }
+            if auto_refresh_paused(cx, host, &root) {
                 return;
             }
             let Some(shared) = crate::host_registry::HostRegistry::get(cx, host) else {
@@ -840,8 +1158,11 @@ pub fn scm_sync_watchers(
         let Some(shared) = crate::host_registry::HostRegistry::get(cx, host) else {
             continue;
         };
+        let wants_status = cx.default_global::<ScmData>().wants_status(host, &root);
         scm_open_watch(shared.clone(), root.clone(), cx);
-        scm_refresh(shared, root, cx);
+        if wants_status && !auto_refresh_paused(cx, host, &root) {
+            scm_refresh(shared, root, cx);
+        }
     }
     lost
 }
@@ -1573,6 +1894,7 @@ mod tests {
             stash_count: 0,
             operation: None,
             prefilled_message: None,
+            untracked_mode: UntrackedMode::All,
         }
     }
 
@@ -1737,5 +2059,149 @@ mod tests {
 
     fn spelled(paths: &[std::path::PathBuf]) -> Vec<String> {
         paths.iter().map(|p| one_spelling(p)).collect()
+    }
+
+    #[test]
+    fn editor_only_subscription_tracks_watch_without_requesting_status() {
+        let mut subs = GitSubscriptions::default();
+        let r = root();
+
+        subs.declare(1, ScmWatcher::Editor, Some((HostId::LOCAL, r.clone())));
+        assert!(
+            subs.is_subscribed(HostId::LOCAL, &r),
+            "editor holds a .git watch for epoch bumps"
+        );
+        assert!(
+            !subs.has_status_subscriber(HostId::LOCAL, &r),
+            "editor alone must never trigger full git status scans"
+        );
+
+        subs.declare(1, ScmWatcher::Panel, Some((HostId::LOCAL, r.clone())));
+        assert!(subs.has_status_subscriber(HostId::LOCAL, &r));
+
+        subs.declare(1, ScmWatcher::Panel, None);
+        assert!(
+            subs.is_subscribed(HostId::LOCAL, &r),
+            "editor watch survives panel closing"
+        );
+        assert!(
+            !subs.has_status_subscriber(HostId::LOCAL, &r),
+            "status interest drops back to zero once panel closes"
+        );
+
+        let dropped = subs.declare(1, ScmWatcher::Editor, None);
+        assert_eq!(dropped, Some((HostId::LOCAL, r.clone())));
+        assert!(subs.is_empty());
+    }
+
+    #[test]
+    fn status_probe_hysteresis_and_transient_recovery() {
+        let mut data = ScmData::default();
+        let r = root();
+
+        // Single slow sample (>= 3s) does not immediately pause auto-refresh.
+        let (heavy, rec) = data.record_probe_timing(
+            HostId::LOCAL,
+            &r,
+            Duration::from_millis(3500),
+            false,
+            UntrackedMode::All,
+            false,
+            true,
+            false,
+        );
+        assert!(!heavy && !rec);
+        assert!(!data.is_heavy(HostId::LOCAL, &r));
+
+        // Fast sample resets streak.
+        let (heavy, rec) = data.record_probe_timing(
+            HostId::LOCAL,
+            &r,
+            Duration::from_millis(200),
+            false,
+            UntrackedMode::All,
+            false,
+            true,
+            false,
+        );
+        assert!(!heavy && !rec);
+
+        // Two consecutive slow samples mark heavy.
+        assert_eq!(
+            data.record_probe_timing(
+                HostId::LOCAL,
+                &r,
+                Duration::from_millis(3200),
+                false,
+                UntrackedMode::All,
+                false,
+                true,
+                false,
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            data.record_probe_timing(
+                HostId::LOCAL,
+                &r,
+                Duration::from_millis(3400),
+                false,
+                UntrackedMode::All,
+                false,
+                true,
+                false,
+            ),
+            (true, false)
+        );
+        assert!(data.is_heavy(HostId::LOCAL, &r));
+
+        // A fast `-uno` manual refresh does NOT clear heavy (it skipped untracked scan).
+        assert_eq!(
+            data.record_probe_timing(
+                HostId::LOCAL,
+                &r,
+                Duration::from_millis(150),
+                false,
+                UntrackedMode::No,
+                true,
+                true,
+                false,
+            ),
+            (false, false)
+        );
+        assert!(data.is_heavy(HostId::LOCAL, &r));
+
+        // A fast manual `Normal` refresh (< 1s) recovers a transient heavy repo.
+        assert_eq!(
+            data.record_probe_timing(
+                HostId::LOCAL,
+                &r,
+                Duration::from_millis(250),
+                false,
+                UntrackedMode::Normal,
+                true,
+                true,
+                false,
+            ),
+            (false, true)
+        );
+        assert!(!data.is_heavy(HostId::LOCAL, &r));
+
+        // Structural large-index repo stays heavy even after a fast manual scan.
+        data.mark_heavy_large_index(HostId::LOCAL, &r);
+        assert_eq!(
+            data.record_probe_timing(
+                HostId::LOCAL,
+                &r,
+                Duration::from_millis(100),
+                false,
+                UntrackedMode::Normal,
+                true,
+                true,
+                true,
+            ),
+            (false, false)
+        );
+        assert!(data.is_heavy(HostId::LOCAL, &r));
     }
 }

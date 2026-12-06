@@ -940,6 +940,49 @@ impl SettingsWindow {
         input
     }
 
+    pub fn build_git_ignore_paths_input(
+        subs: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let value = anterm_ui_kit::config::format_git_ignore_paths(
+            &cx.global::<Config>().git_ignore_paths,
+        );
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(L10nKey::SettingsGitIgnorePathsPlaceholder))
+                .default_value(value)
+        });
+        subs.push(
+            cx.subscribe_in(&input, window, move |this, _i, ev, _w, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_git_ignore_paths(cx);
+                }
+            }),
+        );
+        input
+    }
+
+    pub fn set_git_auto_probe(
+        &mut self,
+        mode: anterm_ui_kit::config::GitAutoProbe,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.global::<Config>().git_auto_probe == mode {
+            return;
+        }
+        self.update_config(cx, |cfg| cfg.git_auto_probe = mode);
+    }
+
+    fn commit_git_ignore_paths(&mut self, cx: &mut Context<Self>) {
+        let raw = self.state.git_ignore_paths_input.read(cx).value();
+        let paths = anterm_ui_kit::config::parse_git_ignore_paths(&raw);
+        if cx.global::<Config>().git_ignore_paths == paths {
+            return;
+        }
+        self.update_config(cx, |cfg| cfg.git_ignore_paths = paths);
+    }
+
     fn commit_http_proxy(&mut self, cx: &mut Context<Self>) {
         let value = self
             .state
@@ -1072,6 +1115,11 @@ impl SettingsWindow {
             }
             L10nKey::SettingsEditorMarkdownPreview => {
                 self.set_editor_markdown_preview(defaults.editor_markdown_preview, cx)
+            }
+            L10nKey::SettingsGitAutoProbe => self.set_git_auto_probe(defaults.git_auto_probe, cx),
+            L10nKey::SettingsGitIgnorePaths => {
+                let paths = defaults.git_ignore_paths.clone();
+                self.update_config(cx, |cfg| cfg.git_ignore_paths = paths);
             }
             L10nKey::SettingsNotifyOnCommandFinish => {
                 self.set_notify_mode(defaults.notify_on_command_finish, cx)
@@ -1237,6 +1285,10 @@ impl SettingsWindow {
             }
             L10nKey::SettingsAppHttpProxy => {
                 self.state.http_proxy_input = Self::build_http_proxy_input(&mut subs, window, cx);
+            }
+            L10nKey::SettingsGitIgnorePaths => {
+                self.state.git_ignore_paths_input =
+                    Self::build_git_ignore_paths_input(&mut subs, window, cx);
             }
             _ => {}
         }

@@ -20,13 +20,13 @@ pub use schema::{
     BellMode, Config, ConfirmClose, CursorStyle, CustomShell, DOCUMENT_RATIO_HALF,
     DOCUMENT_RATIO_MAX, DOCUMENT_RATIO_MIN, DOCUMENT_RATIO_STOPS, DOCUMENT_RATIO_THIRD,
     DOCUMENT_RATIO_TWO_THIRDS, DiffViewMode, DocumentLayout, FONT_SIZE_MAX, FONT_SIZE_MIN,
-    FontFeatures, INACTIVE_PANE_OPACITY_DEFAULT, INACTIVE_PANE_OPACITY_MAX,
+    FontFeatures, GitAutoProbe, INACTIVE_PANE_OPACITY_DEFAULT, INACTIVE_PANE_OPACITY_MAX,
     INACTIVE_PANE_OPACITY_MIN, KeybindingOverride, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, LinkFileOpen,
     MAX_SCROLLBACK, MouseZoomModifier, NewTabPosition, NotifyMode, ProfileUsage,
     PromptCursorStyle, RightPanelTab, SUPPORTED_GUI_LANGUAGES, ShellConfig, StartupMode,
     TabBarPosition, UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UpdateChannel,
-    WdStrategy, WindowBackdrop, WorkingDirectory, default_font_fallbacks,
-    platform_last_resort_fallbacks,
+    WdStrategy, WindowBackdrop, WorkingDirectory, default_font_fallbacks, format_git_ignore_paths,
+    git_path_matches_ignore, parse_git_ignore_paths, platform_last_resort_fallbacks,
 };
 
 use schema::{
@@ -332,6 +332,17 @@ impl Config {
             .take()
             .map(|proxy| proxy.trim().to_string())
             .filter(|proxy| !proxy.is_empty());
+        let mut clean_git_ignores = Vec::with_capacity(self.git_ignore_paths.len());
+        for raw in std::mem::take(&mut self.git_ignore_paths) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let owned = trimmed.to_string();
+                if !clean_git_ignores.contains(&owned) {
+                    clean_git_ignores.push(owned);
+                }
+            }
+        }
+        self.git_ignore_paths = clean_git_ignores;
         if !SUPPORTED_GUI_LANGUAGES.contains(&self.gui_language.as_str()) {
             self.gui_language = default_gui_language();
         }

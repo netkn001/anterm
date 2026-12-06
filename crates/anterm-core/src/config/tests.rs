@@ -1517,3 +1517,47 @@ fn prompt_cursor_style_defaults_to_following_cursor_style() {
     let cfg: Config = serde_json::from_str(r#"{"prompt_cursor_style": "beam"}"#).unwrap();
     assert_eq!(cfg.prompt_cursor_style, PromptCursorStyle::Follow);
 }
+
+#[test]
+fn git_auto_probe_defaults_round_trips_and_parses_leniently() {
+    assert_eq!(Config::default().git_auto_probe, GitAutoProbe::Auto);
+    assert!(Config::default().git_ignore_paths.is_empty());
+
+    let cfg: Config = serde_json::from_str(
+        r#"{"git_auto_probe": "branch_only", "git_ignore_paths": [" ~/chromium ", "", "~/chromium"]}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.git_auto_probe, GitAutoProbe::BranchOnly);
+
+    let mut cfg = cfg;
+    cfg.sanitize();
+    assert_eq!(cfg.git_ignore_paths, vec!["~/chromium"]);
+
+    let off: Config = serde_json::from_str(r#"{"git_auto_probe": "off"}"#).unwrap();
+    assert_eq!(off.git_auto_probe, GitAutoProbe::Off);
+
+    // Unknown values fall back leniently to `Auto`.
+    let bad: Config = serde_json::from_str(r#"{"git_auto_probe": "bogus"}"#).unwrap();
+    assert_eq!(bad.git_auto_probe, GitAutoProbe::Auto);
+}
+
+#[test]
+fn git_ignore_paths_matches_directory_boundaries_and_tilde() {
+    let mut cfg = Config::default();
+    cfg.git_ignore_paths = parse_git_ignore_paths("~/chromium, /opt/aosp/ ; ~/chromium\n");
+    assert_eq!(cfg.git_ignore_paths, vec!["~/chromium", "/opt/aosp/"]);
+    assert_eq!(
+        format_git_ignore_paths(&cfg.git_ignore_paths),
+        "~/chromium, /opt/aosp/"
+    );
+
+    let home = Path::new("/Users/dev");
+    assert!(cfg.git_path_ignored(Path::new("/Users/dev/chromium"), Some(home)));
+    assert!(cfg.git_path_ignored(Path::new("/Users/dev/chromium/src/chrome"), Some(home)));
+    assert!(
+        !cfg.git_path_ignored(Path::new("/Users/dev/chromium-tools"), Some(home)),
+        "prefix match must respect path segment boundaries"
+    );
+    assert!(cfg.git_path_ignored(Path::new("/opt/aosp/frameworks/base"), Some(home)));
+    assert!(!cfg.git_path_ignored(Path::new("/opt/other"), Some(home)));
+}

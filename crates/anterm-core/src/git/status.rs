@@ -14,10 +14,40 @@
 //! them; the parser is just one producer.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::RecordSplitter;
 use crate::host::{Entry, Host};
+
+/// How `git status` handles untracked files.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum UntrackedMode {
+    /// `--untracked-files=all`: enumerate every untracked file (default for
+    /// normal repositories so individual files can be staged).
+    #[default]
+    All,
+    /// `--untracked-files=normal`: collapse untracked directories to `dir/`.
+    Normal,
+    /// `--untracked-files=no`: skip untracked scanning completely (fast path
+    /// for Chromium-scale repositories).
+    No,
+}
+
+/// Hard deadline for an automatic background `git status` probe.
+pub const STATUS_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Wall-clock duration at or above which `git status` counts as a slow sample
+/// toward pausing background auto-refresh.
+pub const STATUS_PROBE_SLOW: Duration = Duration::from_secs(3);
+
+/// Wall-clock duration below which a manual full/normal status refresh can
+/// automatically clear a transient (non-large-index) heavy classification.
+pub const STATUS_PROBE_RECOVER_FAST: Duration = Duration::from_secs(1);
+
+/// Generous deadline for a user-initiated manual refresh on a large repository.
+pub const MANUAL_STATUS_DEADLINE: Duration = Duration::from_secs(30);
 
 /// A path relative to the repository root, always `/`-separated.
 ///
@@ -308,6 +338,8 @@ pub struct WorkingTreeStatus {
     pub operation: Option<RepoOperation>,
     /// `.git/MERGE_MSG` or `SQUASH_MSG`, to pre-fill the commit box mid-merge.
     pub prefilled_message: Option<String>,
+    /// Which `--untracked-files` mode produced this snapshot.
+    pub untracked_mode: UntrackedMode,
 }
 
 impl WorkingTreeStatus {
@@ -466,7 +498,7 @@ impl StatusIndex {
 /// actually fixes something is the `diff --git` header. `--untracked-files=all`
 /// pays for an extra walk, but a collapsed `dir/` row cannot be staged file by
 /// file, which is most of what the panel is for.
-const STATUS_ARGS: &[&str] = &[
+const STATUS_ARGS_ALL: &[&str] = &[
     "-c",
     "core.quotePath=false",
     "status",
@@ -476,6 +508,36 @@ const STATUS_ARGS: &[&str] = &[
     "--untracked-files=all",
     "-z",
 ];
+
+const STATUS_ARGS_NORMAL: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--show-stash",
+    "--untracked-files=normal",
+    "-z",
+];
+
+const STATUS_ARGS_NO: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--show-stash",
+    "--untracked-files=no",
+    "-z",
+];
+
+fn status_args(mode: UntrackedMode) -> &'static [&'static str] {
+    match mode {
+        UntrackedMode::All => STATUS_ARGS_ALL,
+        UntrackedMode::Normal => STATUS_ARGS_NORMAL,
+        UntrackedMode::No => STATUS_ARGS_NO,
+    }
+}
 
 /// `MERGE_MSG` is a commit message, not a file; anything past this is a
 /// runaway and the commit box is better off empty than full of it.
@@ -520,6 +582,7 @@ impl ParsedStatus {
             stash_count: self.stash_count,
             operation,
             prefilled_message,
+            untracked_mode: UntrackedMode::All,
         }
     }
 }
@@ -803,7 +866,7 @@ fn head_state(oid: Option<String>, head_name: Option<String>) -> HeadState {
 /// `Unreachable` is not an answer *about the repository* — the question could
 /// not be asked — and treating it as "no repository here" made a dropped link
 /// erase a panel that was showing perfectly good (if stale) data.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StatusProbe {
     Status(Box<WorkingTreeStatus>),
     /// git ran and said so — an ordinary directory.
@@ -814,12 +877,40 @@ pub enum StatusProbe {
     Unreachable,
 }
 
+/// Result of [`probe_status_with`], carrying timing and timeout telemetry so
+/// the UI layer can auto-degrade slow/large repositories.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StatusProbeOutcome {
+    pub probe: StatusProbe,
+    pub elapsed: Duration,
+    pub timed_out: bool,
+    pub untracked_mode: UntrackedMode,
+}
+
 /// The whole working tree state for the repository containing `cwd`.
 ///
 /// Three round trips in the common case — `rev-parse`, `status`, `read_dir` —
 /// and each one is an RPC on a remote workspace, which is why none of them is
 /// split into the several calls that would read more naturally.
 pub fn probe_status(host: &dyn Host, cwd: &Path) -> StatusProbe {
+    probe_status_with(host, cwd, UntrackedMode::All, None).probe
+}
+
+/// Like [`probe_status`], with explicit untracked scanning mode and optional
+/// deadline for the `git status` command.
+pub fn probe_status_with(
+    host: &dyn Host,
+    cwd: &Path,
+    untracked: UntrackedMode,
+    deadline: Option<Duration>,
+) -> StatusProbeOutcome {
+    let started = Instant::now();
+    let unreachable = |timed_out: bool| StatusProbeOutcome {
+        probe: StatusProbe::Unreachable,
+        elapsed: started.elapsed(),
+        timed_out,
+        untracked_mode: untracked,
+    };
     let Ok(out) = host.git(
         cwd,
         &[
@@ -830,35 +921,56 @@ pub fn probe_status(host: &dyn Host, cwd: &Path) -> StatusProbe {
             "--git-common-dir",
         ],
     ) else {
-        return StatusProbe::Unreachable;
+        return unreachable(false);
     };
     if !out.success() {
         // Exit 128 with this phrase is the ordinary answer for an ordinary
         // directory; the phrase has been stable (modulo case) since git 1.x.
         // Anything else is a repository that could not be read.
         let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        return if stderr.contains("not a git repository") {
-            StatusProbe::NotARepo
-        } else {
-            StatusProbe::Unreachable
+        return StatusProbeOutcome {
+            probe: if stderr.contains("not a git repository") {
+                StatusProbe::NotARepo
+            } else {
+                StatusProbe::Unreachable
+            },
+            elapsed: started.elapsed(),
+            timed_out: false,
+            untracked_mode: untracked,
         };
     }
     let paths = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = paths.lines().map(|l| l.trim_end_matches(['\n', '\r']));
     let Some(root) = lines.next().map(|l| super::git_path(host, l)) else {
-        return StatusProbe::Unreachable;
+        return unreachable(false);
     };
     let git_dir = lines.next();
     let home = super::repo_home(host, &root, git_dir, lines.next());
     let Some(git_dir) = git_dir.map(|l| super::git_path(host, l)) else {
-        return StatusProbe::Unreachable;
+        return unreachable(false);
     };
 
-    let Ok(out) = host.git(cwd, STATUS_ARGS) else {
-        return StatusProbe::Unreachable;
+    let status_started = Instant::now();
+    let args = status_args(untracked);
+    let out = match deadline {
+        Some(limit) => host.git_with_deadline(cwd, args, limit),
+        None => host.git(cwd, args),
     };
+    let out = match out {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return StatusProbeOutcome {
+                probe: StatusProbe::Unreachable,
+                elapsed: status_started.elapsed(),
+                timed_out: true,
+                untracked_mode: untracked,
+            };
+        }
+        Err(_) => return unreachable(false),
+    };
+    let status_elapsed = status_started.elapsed();
     if !out.success() {
-        return StatusProbe::Unreachable;
+        return unreachable(false);
     }
     let mut parsed = parse_porcelain_v2(&out.stdout);
     if parsed.ahead_behind.is_none()
@@ -871,12 +983,14 @@ pub fn probe_status(host: &dyn Host, cwd: &Path) -> StatusProbe {
     let operation = detect_operation(host, &git_dir, &listing);
     let prefilled_message =
         operation.and_then(|_| read_prefilled_message(host, &git_dir, &listing));
-    StatusProbe::Status(Box::new(parsed.into_status(
-        root,
-        home,
-        operation,
-        prefilled_message,
-    )))
+    let mut status = parsed.into_status(root, home, operation, prefilled_message);
+    status.untracked_mode = untracked;
+    StatusProbeOutcome {
+        probe: StatusProbe::Status(Box::new(status)),
+        elapsed: status_elapsed,
+        timed_out: false,
+        untracked_mode: untracked,
+    }
 }
 
 /// Ask for ahead/behind again when the header could not say.
@@ -1773,5 +1887,51 @@ mod tests {
             StatusProbe::Unreachable,
             "a cwd that cannot be entered is not an answer about a repository"
         );
+    }
+
+    #[test]
+    fn probe_status_with_respects_untracked_mode() {
+        let host = crate::host::local::LocalHost::new();
+        let Some(scratch) = scratch("untracked-modes") else {
+            return;
+        };
+        let repo = scratch.0.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        if !run(&*host, &repo, &["init", "--quiet"]) {
+            return;
+        }
+        assert!(crate::git::test_support::pin_repo_config(&repo));
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        assert!(run(&*host, &repo, &["add", "-A"]));
+        assert!(run(&*host, &repo, &["commit", "--quiet", "-m", "base"]));
+
+        std::fs::write(repo.join("tracked.txt"), "edited\n").unwrap();
+        std::fs::create_dir_all(repo.join("out/nested")).unwrap();
+        std::fs::write(repo.join("out/nested/a.o"), "bin\n").unwrap();
+        std::fs::write(repo.join("out/nested/b.o"), "bin\n").unwrap();
+
+        let no_untracked = probe_status_with(&*host, &repo, UntrackedMode::No, None);
+        assert!(!no_untracked.timed_out);
+        let StatusProbe::Status(s_no) = no_untracked.probe else {
+            panic!("expected Status");
+        };
+        assert_eq!(s_no.untracked_mode, UntrackedMode::No);
+        assert_eq!(s_no.untracked().count(), 0);
+        assert_eq!(s_no.unstaged().count(), 1);
+
+        let normal = probe_status_with(&*host, &repo, UntrackedMode::Normal, None);
+        let StatusProbe::Status(s_norm) = normal.probe else {
+            panic!("expected Status");
+        };
+        assert_eq!(s_norm.untracked_mode, UntrackedMode::Normal);
+        let norm_untracked: Vec<&str> = s_norm.untracked().map(|e| e.path.as_str()).collect();
+        assert_eq!(norm_untracked, vec!["out/"]);
+
+        let all = probe_status_with(&*host, &repo, UntrackedMode::All, None);
+        let StatusProbe::Status(s_all) = all.probe else {
+            panic!("expected Status");
+        };
+        assert_eq!(s_all.untracked_mode, UntrackedMode::All);
+        assert_eq!(s_all.untracked().count(), 2);
     }
 }

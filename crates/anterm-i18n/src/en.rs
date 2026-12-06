@@ -1105,6 +1105,41 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
             "markdown preview rendered md readme"
         }
+        L10nKey::SettingsGit => "Git",
+        L10nKey::SettingsGitAutoProbe => "Status probing",
+        L10nKey::SettingsGitAutoProbeDesc => {
+            "Read branch and diff counts on directory and command changes. Large or slow repositories degrade automatically to branch-only."
+        }
+        L10nKey::SettingsGitAutoProbeAuto => "Auto",
+        L10nKey::SettingsGitAutoProbeBranchOnly => "Branch only",
+        L10nKey::SettingsGitAutoProbeOff => "Off",
+        L10nKey::SettingsGitIgnorePaths => "Excluded paths",
+        L10nKey::SettingsGitIgnorePathsDesc => {
+            "Comma-separated directories skipped by automatic Git probing and file watching (supports ~)."
+        }
+        L10nKey::SettingsGitIgnorePathsPlaceholder => "~/chromium, /path/to/monorepo",
+        L10nKey::SettingsSearchGitAutoProbeKeywords => {
+            "git status diff auto probe large repo monorepo chromium slow branch performance"
+        }
+        L10nKey::SettingsSearchGitIgnorePathsKeywords => {
+            "git ignore exclude paths large repo monorepo chromium skip"
+        }
+        L10nKey::PanelChangesPaused => "Auto check paused",
+        L10nKey::GitDiffPausedNote => "Auto diff paused",
+        L10nKey::ScmAutoRefreshPausedTitle => "Auto refresh paused",
+        L10nKey::ScmLargeRepoHint => {
+            "Large repository detected. Scan manually to avoid background CPU and disk load."
+        }
+        L10nKey::ScmProbePausedHint => {
+            "Automatic Git status scanning is paused for this repository."
+        }
+        L10nKey::ScmProbeTimedOutHint => {
+            "The last status scan timed out. Try scanning tracked files only."
+        }
+        L10nKey::ScmScanTracked => "Scan tracked",
+        L10nKey::ScmScanWithUntracked => "Include untracked",
+        L10nKey::ScmPausedTrackedBanner => "Auto refresh paused · tracked only",
+        L10nKey::ScmPausedBanner => "Auto refresh paused",
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor…",
         L10nKey::EditorNavigateBack => "Go Back",

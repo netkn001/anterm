@@ -20,7 +20,9 @@ use gpui_kit::component::{
 };
 
 use anterm_core::git::status::{DecoStatus, DirRollup, StatusIndex};
-use anterm_ui_kit::git::data::{index_of, scm_invalidate_cwd, scm_refresh};
+use anterm_ui_kit::git::data::{
+    auto_refresh_paused, git_probe_disabled_for, index_of, scm_invalidate_cwd, scm_refresh,
+};
 use crate::file_copy;
 use crate::panel_search::{PanelSearchTarget, PanelSearchView};
 use crate::right_panel::{ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, git_badge};
@@ -1018,7 +1020,12 @@ impl FileTreeView {
     ) -> Decorations {
         let mut decor: Decorations = Vec::new();
         for root in roots {
-            if let Some(host) = host {
+            if git_probe_disabled_for(cx, host_id, root) {
+                continue;
+            }
+            if !auto_refresh_paused(cx, host_id, root)
+                && let Some(host) = host
+            {
                 scm_refresh(host.clone(), root.clone(), cx);
             }
             if let Some(index) = index_of(cx, host_id, root) {

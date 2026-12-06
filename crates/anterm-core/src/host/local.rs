@@ -316,6 +316,16 @@ impl Host for LocalHost {
         git::git_output_with_env(cwd, args, &no_prompt_env())
     }
 
+    fn git_with_deadline(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        deadline: Duration,
+    ) -> io::Result<Output> {
+        guard_off_ui();
+        git::git_output_with_env_deadline(cwd, args, &no_prompt_env(), deadline)
+    }
+
     fn repo_head(&self, cwd: &Path) -> Option<Option<git::head::RepoHead>> {
         guard_off_ui();
         Some(git::head::read_head(cwd))

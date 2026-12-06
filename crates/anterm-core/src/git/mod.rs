@@ -18,14 +18,54 @@ pub mod status;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::host::{Host, Output};
+
+/// Hard ceiling for automatic `git diff --numstat HEAD` probes. Sized to
+/// tolerate cold disk caches, Windows NTFS, and remote SSH RTT while still
+/// aborting runaway scans on huge monorepos.
+pub const DIFF_NUMSTAT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Wall-clock duration at or above which `git diff --numstat HEAD` counts as a
+/// slow sample toward degrading a repository to branch-only mode.
+pub const DIFF_NUMSTAT_SLOW: Duration = Duration::from_secs(2);
+
+/// Controls how [`probe_repo_with`] queries a repository.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RepoProbeOptions {
+    /// Whether to run `git diff --numstat HEAD` for `+N -M` counts.
+    pub include_counts: bool,
+    /// Deadline for `git diff --numstat HEAD` when `include_counts` is true.
+    pub diff_deadline: Duration,
+}
+
+impl Default for RepoProbeOptions {
+    fn default() -> Self {
+        Self {
+            include_counts: true,
+            diff_deadline: DIFF_NUMSTAT_DEADLINE,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GitStatus {
     pub branch: String,
     pub added: u32,
     pub removed: u32,
+    /// True when automatic diff counting was skipped (large/slow repository or
+    /// `git_auto_probe = branch_only`). Distinguishes "not measured" from
+    /// "clean (`+0 -0`)".
+    pub diff_skipped: bool,
+}
+
+impl GitStatus {
+    /// Measured `(added, removed)` line counts, or `None` when automatic diff
+    /// counting was skipped.
+    pub fn counts(&self) -> Option<(u32, u32)> {
+        (!self.diff_skipped).then_some((self.added, self.removed))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -34,6 +74,18 @@ pub struct RepoSnapshot {
     pub home: PathBuf,
     pub branch: String,
     pub counts: Option<(u32, u32)>,
+    /// True when the probe warrants immediate heavy classification:
+    /// `.git/index` exceeded [`head::LARGE_REPO_INDEX_BYTES`], or
+    /// `git diff --numstat HEAD` hit its deadline timeout. Non-timeout slow
+    /// runs are reported through `diff_elapsed` so the cache can apply
+    /// consecutive-sample hysteresis before degrading.
+    pub heavy: bool,
+    /// True specifically when `<git_dir>/index` exceeded
+    /// [`head::LARGE_REPO_INDEX_BYTES`], which is a structural property of the
+    /// repository rather than transient disk/CPU contention.
+    pub large_index: bool,
+    /// Wall-clock duration of `git diff --numstat HEAD`, when it ran.
+    pub diff_elapsed: Option<Duration>,
 }
 
 /// What asking a directory "which repository are you in" came back with.
@@ -58,15 +110,24 @@ pub enum RepoProbe {
 const GIT_FATAL: i32 = 128;
 
 pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
-    let (root, home, branch) = match host.repo_head(cwd) {
+    probe_repo_with(host, cwd, RepoProbeOptions::default())
+}
+
+/// Like [`probe_repo`], with explicit control over diff counting and deadline.
+pub fn probe_repo_with(host: &dyn Host, cwd: &Path, opts: RepoProbeOptions) -> RepoProbe {
+    let (root, home, branch, large_index) = match host.repo_head(cwd) {
         Some(None) => return RepoProbe::NotARepo,
-        Some(Some(head)) => (
-            crate::path_spelling::spelling_on_buf(host.id(), &head.root),
-            crate::path_spelling::spelling_on_buf(host.id(), &head.home),
-            head.branch,
-        ),
+        Some(Some(head)) => {
+            let large = head.is_large();
+            (
+                crate::path_spelling::spelling_on_buf(host.id(), &head.root),
+                crate::path_spelling::spelling_on_buf(host.id(), &head.home),
+                head.branch,
+                large,
+            )
+        }
         None => match locate(host, cwd) {
-            Ok((root, home)) => (root, home, None),
+            Ok((root, home)) => (root, home, None, false),
             Err(outcome) => return outcome,
         },
     };
@@ -77,11 +138,28 @@ pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
     let Some(branch) = branch.or_else(|| branch_name(host, cwd)) else {
         return RepoProbe::Failed;
     };
+    if !opts.include_counts || large_index {
+        return RepoProbe::Repo(RepoSnapshot {
+            home,
+            root,
+            branch,
+            counts: None,
+            heavy: large_index,
+            large_index,
+            diff_elapsed: None,
+        });
+    }
+    let started = Instant::now();
+    let (counts, timed_out) = diff_numstat_with_deadline(host, cwd, opts.diff_deadline);
+    let elapsed = started.elapsed();
     RepoProbe::Repo(RepoSnapshot {
         home,
         root,
         branch,
-        counts: diff_numstat(host, cwd),
+        counts,
+        heavy: timed_out,
+        large_index: false,
+        diff_elapsed: Some(elapsed),
     })
 }
 
@@ -186,8 +264,20 @@ pub fn branch_name(host: &dyn Host, cwd: &Path) -> Option<String> {
     (!sha.is_empty()).then(|| sha.to_string())
 }
 
-fn diff_numstat(host: &dyn Host, cwd: &Path) -> Option<(u32, u32)> {
-    let out = git(host, cwd, &["diff", "--numstat", "HEAD"])?;
+fn diff_numstat_with_deadline(
+    host: &dyn Host,
+    cwd: &Path,
+    deadline: Duration,
+) -> (Option<(u32, u32)>, bool) {
+    let out = match host.git_with_deadline(cwd, &["diff", "--numstat", "HEAD"], deadline) {
+        Ok(out) if out.success() => match String::from_utf8(out.stdout) {
+            Ok(text) => text,
+            Err(_) => return (None, false),
+        },
+        Ok(_) => return (None, false),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return (None, true),
+        Err(_) => return (None, false),
+    };
     let mut added = 0u32;
     let mut removed = 0u32;
     for line in out.lines() {
@@ -199,7 +289,7 @@ fn diff_numstat(host: &dyn Host, cwd: &Path) -> Option<(u32, u32)> {
             removed += n;
         }
     }
-    Some((added, removed))
+    (Some((added, removed)), false)
 }
 
 pub fn git(host: &dyn Host, cwd: &Path, args: &[&str]) -> Option<String> {
@@ -268,6 +358,115 @@ pub fn git_output_with_env(
         status: out.status.code(),
         stdout: out.stdout,
         stderr: out.stderr,
+    })
+}
+
+/// Like [`git_output_with_env`], but kills and reaps the child process if it
+/// does not exit within `deadline`, returning [`io::ErrorKind::TimedOut`].
+pub fn git_output_with_env_deadline(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, Option<&str>)],
+    deadline: Duration,
+) -> io::Result<Output> {
+    if !cwd.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("git cwd does not exist: {}", cwd.display()),
+        ));
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Put git in its own process group so a deadline kill terminates any
+        // helper/subcommand children too and closes inherited pipes at once.
+        cmd.process_group(0);
+    }
+    let mut child = crate::proc::hide_console(&mut cmd).spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::Builder::new()
+        .name("anterm-git-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })?;
+    let stderr_reader = std::thread::Builder::new()
+        .name("anterm-git-stderr".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })?;
+
+    let end = Instant::now() + deadline;
+    let mut sleep = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= end {
+                    #[cfg(unix)]
+                    {
+                        let pgid = child.id() as libc::pid_t;
+                        if pgid > 0 {
+                            // SAFETY: `pgid` is the child's own process group
+                            // created by `process_group(0)` above, and has not
+                            // been reaped yet so the PID cannot be reused.
+                            unsafe {
+                                libc::killpg(pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    #[cfg(unix)]
+                    {
+                        let _ = stdout_reader.join();
+                        let _ = stderr_reader.join();
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("git timed out after {} ms", deadline.as_millis()),
+                    ));
+                }
+                let remaining = end.saturating_duration_since(now);
+                std::thread::sleep(sleep.min(remaining));
+                sleep = (sleep * 2).min(Duration::from_millis(20));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status: status.code(),
+        stdout,
+        stderr,
     })
 }
 
@@ -899,5 +1098,76 @@ mod tests {
         assert_eq!(diff.root, snap.root, "probe_diff agrees with probe");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_repo_with_branch_only_skips_diff_counts() {
+        let host = h();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        if git(&*host, &repo, &["init", "--quiet"]).is_none() {
+            return;
+        }
+        assert!(super::test_support::pin_repo_config(&repo));
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        assert!(git(&*host, &repo, &["add", "-A"]).is_some());
+        let mut commit = super::test_support::PINS.to_vec();
+        commit.extend_from_slice(&["commit", "--quiet", "-m", "init"]);
+        assert!(git(&*host, &repo, &commit).is_some());
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let full = match probe_repo_with(
+            &*host,
+            &repo,
+            RepoProbeOptions {
+                include_counts: true,
+                diff_deadline: DIFF_NUMSTAT_DEADLINE,
+            },
+        ) {
+            RepoProbe::Repo(s) => s,
+            other => panic!("expected repo, got {other:?}"),
+        };
+        assert_eq!(full.counts, Some((1, 0)));
+        assert!(!full.heavy);
+
+        let branch_only = match probe_repo_with(
+            &*host,
+            &repo,
+            RepoProbeOptions {
+                include_counts: false,
+                diff_deadline: DIFF_NUMSTAT_DEADLINE,
+            },
+        ) {
+            RepoProbe::Repo(s) => s,
+            other => panic!("expected repo, got {other:?}"),
+        };
+        assert_eq!(branch_only.branch, full.branch);
+        assert_eq!(branch_only.counts, None);
+        assert_eq!(branch_only.diff_elapsed, None);
+        assert!(!branch_only.heavy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_output_with_env_deadline_kills_slow_process_and_returns_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        if git_output(dir.path(), &["--version"]).is_err() {
+            return;
+        }
+        let started = Instant::now();
+        let err = git_output_with_env_deadline(
+            dir.path(),
+            &["-c", "alias.slow=!sleep 5", "slow"],
+            &[],
+            Duration::from_millis(80),
+        )
+        .expect_err("slow git command must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must kill and return promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

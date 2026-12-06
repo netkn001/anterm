@@ -447,6 +447,7 @@ mod standalone_graph_gpui_tests {
             stash_count: 0,
             operation: None,
             prefilled_message: None,
+            untracked_mode: anterm_core::git::status::UntrackedMode::All,
         });
         let mut page = empty_page();
         page.commits = (0..2_000)

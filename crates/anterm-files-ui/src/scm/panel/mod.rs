@@ -26,10 +26,14 @@ use gpui_kit::component::{
 };
 
 use anterm_core::git::ops::GitOp;
-use anterm_core::git::status::{DecoStatus, HeadState, RepoPath, StatusEntry, WorkingTreeStatus};
+use anterm_core::git::status::{
+    DecoStatus, HeadState, RepoPath, StatusEntry, UntrackedMode, WorkingTreeStatus,
+};
 use anterm_i18n::{L10nKey, t, t_fmt, t_plural};
 
-use anterm_ui_kit::git::data::status_of;
+use anterm_ui_kit::git::data::{
+    auto_refresh_paused, is_heavy_repo, is_probing, last_timed_out, scm_refresh_manual, status_of,
+};
 use anterm_ui_kit::rounding::{HAIRLINE, ROW_RADIUS, RoundedCorners as _, segment_corners};
 use crate::right_panel::{
     META, META_MONO, ROW_INSET, SEARCH_H, action_strip, git_badge, info_chip, panel_empty_view,
@@ -184,8 +188,16 @@ impl gpui::Render for ScmPanelView {
             Some(host) => host,
             None => host,
         };
-        self.scm_probe(&host, &repo.root, cx);
+        let paused = auto_refresh_paused(cx, repo.host, &repo.root);
+        if !paused {
+            self.scm_probe(&host, &repo.root, cx);
+        }
         let Some(status) = self.scm_seen_status(repo.host, &repo.root, cx) else {
+            if paused && !is_probing(cx, repo.host, &repo.root) {
+                let history = self.render_graph_section(&repo, window, cx);
+                let body = self.scm_paused_empty(&host, &repo, cx);
+                return self.scm_shell_static(Vec::new(), body, history);
+            }
             let body = panel_empty_view(t(L10nKey::PanelLoading), None, cx);
             return self.scm_shell_static(Vec::new(), body, None);
         };
@@ -196,6 +208,9 @@ impl gpui::Render for ScmPanelView {
         let commit = self.scm_commit_box(&repo, &status, window, cx);
         let buttons = self.scm_commit_buttons(&repo, &status, cx);
         let mut pinned = vec![branch];
+        if paused {
+            pinned.push(self.scm_paused_banner(&host, &repo, status.untracked_mode, cx));
+        }
         pinned.extend(naming);
         pinned.extend(switching);
         pinned.push(commit);
@@ -267,6 +282,143 @@ impl ScmPanelView {
             .children(pinned)
             .child(div().flex_1().min_h_0().child(body))
             .children(footer)
+            .into_any_element()
+    }
+
+    fn scm_paused_empty(
+        &self,
+        host: &SharedHost,
+        repo: &RepoKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let hint = if last_timed_out(cx, repo.host, &repo.root) {
+            t(L10nKey::ScmProbeTimedOutHint)
+        } else if is_heavy_repo(cx, repo.host, &repo.root) {
+            t(L10nKey::ScmLargeRepoHint)
+        } else {
+            t(L10nKey::ScmProbePausedHint)
+        };
+        let tracked_host = host.clone();
+        let tracked_root = repo.root.clone();
+        let all_host = host.clone();
+        let all_root = repo.root.clone();
+        v_flex()
+            .px(px(PINNED_INSET))
+            .py(px(10.))
+            .gap(px(8.))
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(rems(crate::right_panel::TEXT))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(t(L10nKey::ScmAutoRefreshPausedTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(META))
+                            .text_color(muted)
+                            .child(hint),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("scm-scan-tracked")
+                            .small()
+                            .outline()
+                            .label(t(L10nKey::ScmScanTracked))
+                            .on_click(cx.listener(move |_this, _, _window, cx| {
+                                scm_refresh_manual(
+                                    tracked_host.clone(),
+                                    tracked_root.clone(),
+                                    UntrackedMode::No,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("scm-scan-untracked")
+                            .small()
+                            .ghost()
+                            .label(t(L10nKey::ScmScanWithUntracked))
+                            .on_click(cx.listener(move |_this, _, _window, cx| {
+                                scm_refresh_manual(
+                                    all_host.clone(),
+                                    all_root.clone(),
+                                    UntrackedMode::Normal,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn scm_paused_banner(
+        &self,
+        host: &SharedHost,
+        repo: &RepoKey,
+        mode: UntrackedMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let label = match mode {
+            UntrackedMode::No => t(L10nKey::ScmPausedTrackedBanner),
+            UntrackedMode::Normal | UntrackedMode::All => t(L10nKey::ScmPausedBanner),
+        };
+        let probing = is_probing(cx, repo.host, &repo.root);
+        let refresh_host = host.clone();
+        let refresh_root = repo.root.clone();
+        div()
+            .px(px(PINNED_INSET))
+            .pb(px(6.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(theme.muted.opacity(0.45))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(META))
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        Button::new("scm-paused-refresh")
+                            .xsmall()
+                            .ghost()
+                            .disabled(probing)
+                            .label(t(L10nKey::ScmRefresh))
+                            .on_click(cx.listener(move |_this, _, _window, cx| {
+                                scm_refresh_manual(
+                                    refresh_host.clone(),
+                                    refresh_root.clone(),
+                                    mode,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -927,6 +1079,20 @@ impl ScmPanelView {
             Some((at, None)) if at.elapsed() < NOT_A_REPO_RETRY => return RepoLookup::NotARepo,
             _ => {}
         }
+        // Fast path: reuse root already discovered by `GitStatusCache` without
+        // spawning an extra `git rev-parse` process.
+        if let Some(cached_root) = cx
+            .try_global::<anterm_ui_kit::git::status::GitStatusCache>()
+            .and_then(|c| c.repo_root_for(id, cwd))
+            .map(Path::to_path_buf)
+            && !cx
+                .try_global::<anterm_ui_kit::git::data::ScmData>()
+                .is_some_and(|d| d.is_known_not_a_repo(id, &cached_root))
+        {
+            self.roots
+                .insert(key, (Instant::now(), Some(cached_root.clone())));
+            return RepoLookup::Root(cached_root);
+        }
         if !self.root_lookups.insert(key.clone()) {
             return RepoLookup::Pending;
         }
@@ -934,21 +1100,35 @@ impl ScmPanelView {
         anterm_ui_kit::host_ops::HostOps::run(
             host.clone(),
             cx,
-            move |h| {
-                anterm_core::git::git(
-                    h,
-                    &dir,
-                    &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-                )
-            },
-            move |this, out, cx| {
-                this.root_lookups.remove(&key);
-                let root = out
+            move |h| match h.repo_head(&dir) {
+                Some(Some(head)) => {
+                    let large = head.is_large();
+                    let root = anterm_core::path_spelling::spelling_on_buf(h.id(), &head.root);
+                    (Some(root), large)
+                }
+                Some(None) => (None, false),
+                None => {
+                    let root = anterm_core::git::git(
+                        h,
+                        &dir,
+                        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+                    )
                     .as_deref()
                     .and_then(|s| s.lines().next())
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
                     .map(|l| anterm_core::path_spelling::spelling_on_buf(id, l));
+                    (root, false)
+                }
+            },
+            move |this, (root, large), cx| {
+                this.root_lookups.remove(&key);
+                if large && let Some(root_path) = &root {
+                    cx.default_global::<anterm_ui_kit::git::data::ScmData>()
+                        .mark_heavy_large_index(id, root_path);
+                    cx.default_global::<anterm_ui_kit::git::status::GitStatusCache>()
+                        .mark_heavy_with(id, root_path, true);
+                }
                 this.roots.insert(key, (Instant::now(), root));
                 cx.notify();
             },
@@ -957,6 +1137,9 @@ impl ScmPanelView {
     }
 
     fn scm_probe(&mut self, host: &SharedHost, root: &Path, cx: &mut Context<Self>) {
+        if auto_refresh_paused(cx, host.id(), root) {
+            return;
+        }
         let key = (host.id(), root.to_path_buf());
         if status_of(cx, host.id(), root).is_none() {
             let now = Instant::now();

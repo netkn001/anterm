@@ -395,6 +395,17 @@ impl AntermApp {
             ed.sync_editor_helix_mode(helix_mode);
             ed.sync_editor_git_gutter(git_gutter, cx);
         });
+        if config.git_auto_probe != self.applied_terminal_config.git_auto_probe
+            || config.git_ignore_paths != self.applied_terminal_config.git_ignore_paths
+        {
+            self.applied_terminal_config.git_auto_probe = config.git_auto_probe;
+            self.applied_terminal_config.git_ignore_paths = config.git_ignore_paths.clone();
+            for tab in &self.tabs {
+                for leaf in tab.pane.terminals() {
+                    leaf.update(cx, |v, cx| v.refresh_git_status_after_config(cx));
+                }
+            }
+        }
         cx.notify();
     }
 }

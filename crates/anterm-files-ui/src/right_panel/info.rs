@@ -48,6 +48,7 @@ pub(super) enum InfoValue {
     Diff {
         added: u32,
         removed: u32,
+        paused: bool,
         open: Option<(anterm_ui_kit::host_ops::HostId, PathBuf)>,
     },
 }
@@ -193,7 +194,8 @@ impl RightPanelView {
                     value: InfoValue::Diff {
                         added: git.added,
                         removed: git.removed,
-                        open: (git.added > 0 || git.removed > 0)
+                        paused: git.diff_skipped,
+                        open: (git.diff_skipped || git.added > 0 || git.removed > 0)
                             .then_some(snap.diff_target.clone())
                             .flatten(),
                     },
@@ -256,6 +258,7 @@ impl RightPanelView {
             row.label,
             match &row.value {
                 InfoValue::Text(v) | InfoValue::Path(v) => v.clone(),
+                InfoValue::Diff { paused: true, .. } => t(L10nKey::PanelChangesPaused).to_string(),
                 InfoValue::Diff { added, removed, .. } => format!("+{added} −{removed}"),
             }
         );
@@ -289,35 +292,45 @@ impl RightPanelView {
             InfoValue::Diff {
                 added,
                 removed,
+                paused,
                 open,
             } => {
-                let clean = added == 0 && removed == 0;
+                let clean = !paused && added == 0 && removed == 0;
                 let counts = h_flex()
                     .flex_none()
                     .items_baseline()
                     .gap_1p5()
-                    .text_size(rems(TEXT_MONO))
-                    .font_family(mono.clone())
-                    .when(clean, |this| {
-                        this.child(
+                    .when(paused, |this| {
+                        this.text_size(rems(META)).child(
                             div()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(EMPTY.to_string()),
+                                .child(t(L10nKey::PanelChangesPaused)),
                         )
                     })
-                    .when(added > 0, |this| {
-                        this.child(
-                            div()
-                                .text_color(cx.theme().success)
-                                .child(format!("+{added}")),
-                        )
-                    })
-                    .when(removed > 0, |this| {
-                        this.child(
-                            div()
-                                .text_color(cx.theme().danger)
-                                .child(format!("−{removed}")),
-                        )
+                    .when(!paused, |this| {
+                        this.text_size(rems(TEXT_MONO))
+                            .font_family(mono.clone())
+                            .when(clean, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(EMPTY.to_string()),
+                                )
+                            })
+                            .when(added > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(cx.theme().success)
+                                        .child(format!("+{added}")),
+                                )
+                            })
+                            .when(removed > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(cx.theme().danger)
+                                        .child(format!("−{removed}")),
+                                )
+                            })
                     });
                 match open {
                     Some((host, cwd)) => counts

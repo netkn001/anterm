@@ -1041,6 +1041,37 @@ pub fn translate_zh(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 语言服务器 诊断 错误 警告 补全 定义",
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "换行 自动换行 长行 wrap",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => "markdown 预览 渲染 md",
+        L10nKey::SettingsGit => "Git",
+        L10nKey::SettingsGitAutoProbe => "状态探测",
+        L10nKey::SettingsGitAutoProbeDesc => {
+            "在切换目录或命令完成时探测分支与差异统计。大型或较慢的仓库会自动降级为仅显示分支。"
+        }
+        L10nKey::SettingsGitAutoProbeAuto => "自动",
+        L10nKey::SettingsGitAutoProbeBranchOnly => "仅分支",
+        L10nKey::SettingsGitAutoProbeOff => "关闭",
+        L10nKey::SettingsGitIgnorePaths => "排除路径",
+        L10nKey::SettingsGitIgnorePathsDesc => {
+            "用逗号分隔不需要自动进行 Git 探测与监听的目录前缀（支持 ~）。"
+        }
+        L10nKey::SettingsGitIgnorePathsPlaceholder => "~/chromium, /path/to/monorepo",
+        L10nKey::SettingsSearchGitAutoProbeKeywords => {
+            "git 状态 差异 自动探测 大仓库 性能 分支 chromium monorepo"
+        }
+        L10nKey::SettingsSearchGitIgnorePathsKeywords => {
+            "git 排除 忽略 路径 目录 大仓库 chromium monorepo"
+        }
+        L10nKey::PanelChangesPaused => "已暂停自动统计",
+        L10nKey::GitDiffPausedNote => "已暂停自动差异统计",
+        L10nKey::ScmAutoRefreshPausedTitle => "已暂停自动刷新",
+        L10nKey::ScmLargeRepoHint => {
+            "检测到大型仓库，已暂停后台扫描以避免持续占用 CPU 与磁盘。"
+        }
+        L10nKey::ScmProbePausedHint => "当前仓库已暂停自动 Git 状态扫描。",
+        L10nKey::ScmProbeTimedOutHint => "上次状态扫描已超时，建议仅扫描已跟踪文件。",
+        L10nKey::ScmScanTracked => "扫描已跟踪变更",
+        L10nKey::ScmScanWithUntracked => "含未跟踪文件",
+        L10nKey::ScmPausedTrackedBanner => "已暂停自动刷新 · 仅已跟踪",
+        L10nKey::ScmPausedBanner => "已暂停自动刷新",
         L10nKey::EditorGoToLinePlaceholder => "行号，或 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "跳转到编辑器中的符号…",
         L10nKey::EditorNavigateBack => "后退",

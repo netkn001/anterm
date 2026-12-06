@@ -286,6 +286,22 @@ pub struct Config {
     /// [`Self::editor_soft_wrap`].
     #[serde(default = "default_true")]
     pub editor_git_gutter: bool,
+    /// How aggressively anterm probes Git repositories automatically on
+    /// directory changes, command boundaries, and right-panel views.
+    ///
+    /// - `auto` (default): full probing for normal repositories; large or slow
+    ///   repositories (e.g., Chromium-scale monorepos) automatically degrade to
+    ///   branch-only status and manual Source Control refresh.
+    /// - `branch_only`: read branch names only (zero `git diff --numstat`), and
+    ///   refresh the Source Control panel manually.
+    /// - `off`: disable all automatic Git probing and `.git` file watches.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub git_auto_probe: GitAutoProbe,
+    /// Directory prefixes excluded from automatic Git probing and `.git`
+    /// watches (e.g. `~/chromium`, `/Volumes/work/aosp`). Leading `~` expands
+    /// against the pane's home directory.
+    #[serde(default)]
+    pub git_ignore_paths: Vec<String>,
     /// Whether Helix modal editing (`Normal`, `Insert`, `Select` modes) is active
     /// in the code editor, inline prompt editor, agent composer, and read-only
     /// views. Off by default.
@@ -776,6 +792,8 @@ impl Default for Config {
             editor_markdown_preview: false,
             editor_lsp: true,
             editor_git_gutter: true,
+            git_auto_probe: GitAutoProbe::default(),
+            git_ignore_paths: Vec::new(),
             helix_mode: false,
             notify_on_command_finish: NotifyMode::Unfocused,
             check_for_updates: true,
@@ -867,6 +885,125 @@ pub enum RightPanelTab {
     /// rolled-back build one thing: it does not know `"search"`, falls through
     /// `de_lenient` to `Info`, and opens there. Nothing else is lost.
     Search,
+}
+
+/// How anterm automatically probes Git repositories in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAutoProbe {
+    /// Full automatic probing for normal repositories; large or slow
+    /// repositories automatically degrade to branch-only and manual SCM refresh.
+    #[default]
+    Auto,
+    /// Read branch names only without automatic diff/status scans.
+    BranchOnly,
+    /// Disable all automatic Git probing and `.git` file watching.
+    Off,
+}
+
+/// Split a user-edited list of excluded Git paths (comma, semicolon, or newline
+/// separated), trimming whitespace and deduplicating while keeping order.
+pub fn parse_git_ignore_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split([',', ';', '\n', '\r']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_string();
+        if !out.contains(&owned) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+/// Format excluded Git paths for a single-line input field.
+pub fn format_git_ignore_paths(paths: &[String]) -> String {
+    paths.join(", ")
+}
+
+fn normalize_ignore_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let trimmed = replaced.trim_end_matches('/');
+    if trimmed.is_empty() && !replaced.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn expand_tilde(pattern: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home else {
+        return pattern.to_string();
+    };
+    let home_str = home.to_string_lossy();
+    if pattern == "~" {
+        return home_str.into_owned();
+    }
+    if let Some(rest) = pattern.strip_prefix("~/").or_else(|| pattern.strip_prefix("~\\")) {
+        let base = home_str.trim_end_matches(['/', '\\']);
+        return format!("{base}/{rest}");
+    }
+    pattern.to_string()
+}
+
+/// Whether `path` equals or sits inside any configured prefix in `patterns`.
+pub fn git_path_matches_ignore(
+    path: &std::path::Path,
+    patterns: &[String],
+    home: Option<&std::path::Path>,
+) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let target = normalize_ignore_path(&path.to_string_lossy());
+    if target.is_empty() {
+        return false;
+    }
+    let case_insensitive = cfg!(windows);
+    let target_cmp = if case_insensitive {
+        target.to_ascii_lowercase()
+    } else {
+        target
+    };
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = normalize_ignore_path(&expand_tilde(trimmed, home));
+        if expanded.is_empty() {
+            continue;
+        }
+        let pat_cmp = if case_insensitive {
+            expanded.to_ascii_lowercase()
+        } else {
+            expanded
+        };
+        if pat_cmp == "/" {
+            return target_cmp.starts_with('/');
+        }
+        if target_cmp == pat_cmp
+            || target_cmp
+                .strip_prefix(&pat_cmp)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+impl Config {
+    /// Whether automatic Git probing is excluded for `path` by `git_ignore_paths`.
+    pub fn git_path_ignored(
+        &self,
+        path: &std::path::Path,
+        home: Option<&std::path::Path>,
+    ) -> bool {
+        git_path_matches_ignore(path, &self.git_ignore_paths, home)
+    }
 }
 
 /// What opens when a file link in the grid is clicked.

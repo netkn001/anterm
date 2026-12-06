@@ -195,6 +195,7 @@ impl SettingsWindow {
             ),
             self.render_tabs_group(cx),
             self.render_editor_group(cx),
+            self.render_git_group(cx),
             self.settings_group(
                 Some(t(L10nKey::SettingsNotifications)),
                 None,
@@ -742,6 +743,59 @@ impl SettingsWindow {
             .into_any_element(),
         );
         self.settings_group(Some(t(L10nKey::SettingsTransparency)), None, rows, cx)
+    }
+
+    fn render_git_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode_idx = match cx.global::<Config>().git_auto_probe {
+            GitAutoProbe::Auto => 0,
+            GitAutoProbe::BranchOnly => 1,
+            GitAutoProbe::Off => 2,
+        };
+        let auto_probe = self.settings_choice(
+            "wt-git-auto-probe",
+            &[
+                t(L10nKey::SettingsGitAutoProbeAuto),
+                t(L10nKey::SettingsGitAutoProbeBranchOnly),
+                t(L10nKey::SettingsGitAutoProbeOff),
+            ],
+            mode_idx,
+            cx,
+            |this, ix, _w, cx| {
+                let mode = match ix {
+                    0 => GitAutoProbe::Auto,
+                    1 => GitAutoProbe::BranchOnly,
+                    _ => GitAutoProbe::Off,
+                };
+                this.set_git_auto_probe(mode, cx);
+            },
+        );
+        let mut rows = vec![
+            self.settings_row(
+                t(L10nKey::SettingsGitAutoProbe),
+                t(L10nKey::SettingsGitAutoProbeDesc),
+                auto_probe,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if let Some(ignore_input) = self
+            .active_settings()
+            .map(|s| s.git_ignore_paths_input.clone())
+        {
+            let control = self
+                .settings_text_input(&ignore_input, PATH_FIELD_W, false, cx)
+                .into_any_element();
+            rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsGitIgnorePaths),
+                    t(L10nKey::SettingsGitIgnorePathsDesc),
+                    control,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        self.settings_group(Some(t(L10nKey::SettingsGit)), None, rows, cx)
     }
 
     fn render_shell_group(&self, cx: &mut Context<Self>) -> AnyElement {

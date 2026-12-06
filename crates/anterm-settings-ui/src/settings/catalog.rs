@@ -475,6 +475,16 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: General,
+            title: SettingsGitAutoProbe,
+            keywords: SettingsSearchGitAutoProbeKeywords,
+        },
+        SearchEntry {
+            section: General,
+            title: SettingsGitIgnorePaths,
+            keywords: SettingsSearchGitIgnorePathsKeywords,
+        },
+        SearchEntry {
+            section: General,
             title: SettingsNotifyOnCommandFinish,
             keywords: SettingsSearchNotifyOnCommandFinishKeywords,
         },
@@ -586,6 +596,8 @@ impl SearchEntry {
             L10nKey::SettingsEditorLsp => "editor_lsp",
             L10nKey::SettingsEditorSoftWrap => "editor_soft_wrap",
             L10nKey::SettingsEditorMarkdownPreview => "editor_markdown_preview",
+            L10nKey::SettingsGitAutoProbe => "git_auto_probe",
+            L10nKey::SettingsGitIgnorePaths => "git_ignore_paths",
             L10nKey::SettingsNotifyOnCommandFinish => "notify_on_command_finish",
             L10nKey::SettingsNotifyThreshold => "notify_threshold_secs",
             L10nKey::SettingsTerminalBell => "bell",
@@ -704,6 +716,8 @@ impl SearchEntry {
             L10nKey::SettingsEditorLsp => t(L10nKey::SettingsEditorLspDesc),
             L10nKey::SettingsEditorSoftWrap => t(L10nKey::SettingsEditorSoftWrapDesc),
             L10nKey::SettingsEditorMarkdownPreview => t(L10nKey::SettingsEditorMarkdownPreviewDesc),
+            L10nKey::SettingsGitAutoProbe => t(L10nKey::SettingsGitAutoProbeDesc),
+            L10nKey::SettingsGitIgnorePaths => t(L10nKey::SettingsGitIgnorePathsDesc),
             L10nKey::SettingsNotifyOnCommandFinish => t(L10nKey::SettingsNotifyOnCommandFinishDesc),
             L10nKey::SettingsNotifyThreshold => t(L10nKey::SettingsNotifyThresholdDesc),
             L10nKey::SettingsAppHttpProxy => t(L10nKey::SettingsAppHttpProxyDesc),
@@ -767,6 +781,8 @@ impl SearchEntry {
             L10nKey::SettingsEditorMarkdownPreview => {
                 cfg.editor_markdown_preview != defaults.editor_markdown_preview
             }
+            L10nKey::SettingsGitAutoProbe => cfg.git_auto_probe != defaults.git_auto_probe,
+            L10nKey::SettingsGitIgnorePaths => cfg.git_ignore_paths != defaults.git_ignore_paths,
             L10nKey::SettingsNotifyOnCommandFinish => {
                 cfg.notify_on_command_finish != defaults.notify_on_command_finish
             }

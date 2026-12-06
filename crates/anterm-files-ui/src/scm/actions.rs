@@ -133,7 +133,21 @@ impl ScmPanelView {
         };
         match intent {
             ScmIntent::Refresh => {
-                anterm_ui_kit::git::data::scm_invalidate(repo.host, &repo.root, cx);
+                if anterm_ui_kit::git::data::auto_refresh_paused(cx, repo.host, &repo.root) {
+                    if let Some(host) = HostRegistry::get(cx, repo.host) {
+                        let mode = anterm_ui_kit::git::data::status_of(cx, repo.host, &repo.root)
+                            .map(|s| s.untracked_mode)
+                            .unwrap_or(anterm_core::git::status::UntrackedMode::No);
+                        anterm_ui_kit::git::data::scm_refresh_manual(
+                            host,
+                            repo.root.clone(),
+                            mode,
+                            cx,
+                        );
+                    }
+                } else {
+                    anterm_ui_kit::git::data::scm_invalidate(repo.host, &repo.root, cx);
+                }
                 cx.notify();
             }
             ScmIntent::StageAll => self.scm_op(repo, GitOp::StageAll, window, cx),
@@ -379,6 +393,7 @@ impl ScmPanelView {
             return;
         };
         let head = status.head.clone();
+        let untracked_mode = status.untracked_mode;
         let id = host.id();
 
         let slot = if op.is_network() {
@@ -414,6 +429,7 @@ impl ScmPanelView {
         }
 
         let op_root = root.clone();
+        let refresh_host = host.clone();
         anterm_ui_kit::host_ops::HostOps::run_in(
             host,
             window,
@@ -424,7 +440,16 @@ impl ScmPanelView {
                 outcome
             },
             move |this, result, window, cx| {
-                anterm_ui_kit::git::data::scm_invalidate(id, &root, cx);
+                if anterm_ui_kit::git::data::auto_refresh_paused(cx, id, &root) {
+                    anterm_ui_kit::git::data::scm_refresh_manual(
+                        refresh_host,
+                        root.clone(),
+                        untracked_mode,
+                        cx,
+                    );
+                } else {
+                    anterm_ui_kit::git::data::scm_invalidate(id, &root, cx);
+                }
                 let ok = result.is_ok();
                 if was_commit && !ok {
                     this.scm_commit_failed(id, &root);
@@ -554,6 +579,7 @@ mod tests {
             stash_count: 0,
             operation: None,
             prefilled_message: None,
+            untracked_mode: anterm_core::git::status::UntrackedMode::All,
         }
     }
 

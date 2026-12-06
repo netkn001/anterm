@@ -1612,8 +1612,20 @@ impl TerminalView {
         }
     }
 
+    fn git_probe_ignored(&self, cwd: &std::path::Path, cx: &App) -> bool {
+        let cfg = cx.global::<Config>();
+        if cfg.git_auto_probe == anterm_ui_kit::config::GitAutoProbe::Off {
+            return true;
+        }
+        let home = self.display_home(cx);
+        cfg.git_path_ignored(cwd, home.as_deref())
+    }
+
     pub fn git_status(&self, cx: &App) -> Option<anterm_ui_kit::git::status::GitStatus> {
         let cwd = self.agent.git_status_cwd.as_ref()?;
+        if self.git_probe_ignored(cwd, cx) {
+            return None;
+        }
         cx.try_global::<anterm_ui_kit::git::status::GitStatusCache>()?
             .status_for(self.session.host_id, cwd)
     }
@@ -1632,6 +1644,9 @@ impl TerminalView {
         let Some(cwd) = self.agent.git_status_cwd.as_deref() else {
             return false;
         };
+        if self.git_probe_ignored(cwd, cx) {
+            return false;
+        }
         let Some(cache) = cx.try_global::<anterm_ui_kit::git::status::GitStatusCache>() else {
             return false;
         };
@@ -1685,6 +1700,17 @@ impl TerminalView {
         let cwd = self.agent.git_status_cwd.clone();
         if cwd.is_some() {
             self.refresh_git_status(cwd, GitRefresh::Opportunistic, cx);
+        }
+    }
+
+    /// Force an edge refresh after a Git-probing config change (`git_auto_probe`
+    /// or `git_ignore_paths`).
+    pub fn refresh_git_status_after_config(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.agent.git_status_cwd.clone();
+        if cwd.is_some() {
+            self.refresh_git_status(cwd, GitRefresh::Edge, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -2256,7 +2282,9 @@ impl TerminalView {
         trigger: GitRefresh,
         cx: &mut Context<Self>,
     ) {
-        use anterm_ui_kit::git::status::GitStatusCache;
+        use anterm_ui_kit::git::status::{
+            DIFF_NUMSTAT_DEADLINE, GitStatusCache, RepoProbeOptions,
+        };
 
         let changed = self.agent.git_status_cwd != cwd;
         self.agent.git_status_cwd = cwd.clone();
@@ -2266,6 +2294,13 @@ impl TerminalView {
             }
             return;
         };
+        if self.git_probe_ignored(&cwd, cx) {
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        let mode = cx.global::<Config>().git_auto_probe;
         let id = self.session.host_id;
         let Some(host) = self.host(cx) else {
             if changed {
@@ -2279,29 +2314,35 @@ impl TerminalView {
             }
             return;
         }
+        let min_interval = match trigger {
+            GitRefresh::Edge => None,
+            GitRefresh::Opportunistic => Some(OPPORTUNISTIC_GIT_GAP),
+            GitRefresh::Retry => Some(GIT_RETRY_GAP),
+        };
         cx.default_global::<GitStatusCache>();
-        let claimed = cx.update_global::<GitStatusCache, _>(|cache, _| match trigger {
-            GitRefresh::Edge => cache.begin_probe(id, &cwd),
-            GitRefresh::Opportunistic => {
-                cache.begin_probe_throttled(id, &cwd, OPPORTUNISTIC_GIT_GAP)
-            }
-            GitRefresh::Retry => cache.begin_probe_throttled(id, &cwd, GIT_RETRY_GAP),
-        });
-        if !claimed {
+        let Some(permit) = cx.update_global::<GitStatusCache, _>(|cache, _| {
+            cache.begin_probe_for(id, &cwd, mode, min_interval, changed)
+        }) else {
             return;
-        }
+        };
+        let opts = RepoProbeOptions {
+            include_counts: permit.include_counts,
+            diff_deadline: DIFF_NUMSTAT_DEADLINE,
+        };
         let probe_cwd = cwd.clone();
         let pane = cx.weak_entity();
         anterm_ui_kit::host_ops::HostOps::run_detached(
             host,
             cx,
-            move |h| anterm_ui_kit::git::status::probe_repo(h, &probe_cwd),
+            move |h| anterm_ui_kit::git::status::probe_repo_with(h, &probe_cwd, opts),
             move |cx, result| {
                 use anterm_ui_kit::git::status::RepoProbe;
                 let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| match result {
-                    RepoProbe::Repo(snap) => cache.finish_probe(id, &cwd, Some(snap)),
-                    RepoProbe::NotARepo => cache.finish_probe(id, &cwd, None),
-                    RepoProbe::Failed => cache.fail_probe(id, &cwd),
+                    RepoProbe::Repo(snap) => {
+                        cache.finish_probe_with(id, &cwd, &permit, Some(snap))
+                    }
+                    RepoProbe::NotARepo => cache.finish_probe_with(id, &cwd, &permit, None),
+                    RepoProbe::Failed => cache.fail_probe_with(id, &cwd, &permit),
                 });
                 if rerun {
                     let _ = pane.update(cx, |view, cx| {

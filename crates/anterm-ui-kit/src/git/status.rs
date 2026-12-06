@@ -2,8 +2,45 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use anterm_core::git::{GitStatus, RepoProbe, RepoSnapshot, probe_repo};
+use anterm_core::config::GitAutoProbe;
+pub use anterm_core::git::{
+    DIFF_NUMSTAT_DEADLINE, DIFF_NUMSTAT_SLOW, GitStatus, RepoProbe, RepoProbeOptions, RepoSnapshot,
+    probe_repo, probe_repo_with,
+};
 use crate::host_ops::{ByHost, HostId, InFlight};
+
+/// `diff --numstat HEAD` duration below this is treated as fast (no extra
+/// cooldown on `Edge` refreshes).
+const MEDIUM_DIFF_THRESHOLD: Duration = Duration::from_millis(200);
+const ADAPTIVE_COOLDOWN_MIN: Duration = Duration::from_secs(2);
+const ADAPTIVE_COOLDOWN_MAX: Duration = Duration::from_secs(15);
+
+/// Consecutive slow probes (`>= DIFF_NUMSTAT_SLOW`) required before a
+/// repository is degraded to [`RepoWeight::Heavy`]. Prevents a single transient
+/// disk/build/SSH spike from permanently disabling automatic diff counts.
+pub const SLOW_STREAK_TO_HEAVY: u8 = 2;
+
+/// Learned cost profile for a repository root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RepoWeight {
+    /// Measured below timeout; `last_diff` drives adaptive cooldown and
+    /// `slow_streak` counts consecutive runs at or above [`DIFF_NUMSTAT_SLOW`].
+    Normal {
+        last_diff: Duration,
+        slow_streak: u8,
+    },
+    /// Large `.git/index`, timed-out probe, or repeated slow `diff --numstat HEAD`.
+    /// Future automatic probes skip diff counting and report branch-only status.
+    Heavy { large_index: bool },
+}
+
+/// Ticket returned by [`GitStatusCache::begin_probe_for`] carrying the exact
+/// in-flight dedup key and whether this probe should run `diff --numstat`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProbePermit {
+    pub claim_key: PathBuf,
+    pub include_counts: bool,
+}
 
 /// The spelling a directory is keyed by in here.
 ///
@@ -30,6 +67,7 @@ pub struct GitStatusCache {
     roots: ByHost<PathBuf, Option<PathBuf>>,
     homes: ByHost<PathBuf, PathBuf>,
     status: ByHost<PathBuf, GitStatus>,
+    weights: ByHost<PathBuf, RepoWeight>,
     probes: InFlight<(HostId, PathBuf)>,
     last_probe: ByHost<PathBuf, Instant>,
 }
@@ -69,15 +107,174 @@ impl GitStatusCache {
         self.roots.clear_host(host);
         self.homes.clear_host(host);
         self.status.clear_host(host);
+        self.weights.clear_host(host);
         self.last_probe.clear_host(host);
     }
 
+    /// Whether `(host, root)` has been classified as a large/slow repository.
+    pub fn is_heavy_repo(&self, host: HostId, root: &Path) -> bool {
+        let root = key(host, root);
+        matches!(
+            self.weights.get(host, &*root),
+            Some(RepoWeight::Heavy { .. })
+        )
+    }
+
+    /// Whether `(host, root)` was classified as heavy due to a large
+    /// `.git/index` (structural, not auto-recovered by a single fast scan).
+    pub fn is_large_index_repo(&self, host: HostId, root: &Path) -> bool {
+        let root = key(host, root);
+        matches!(
+            self.weights.get(host, &*root),
+            Some(RepoWeight::Heavy { large_index: true })
+        )
+    }
+
+    /// Whether `cwd` belongs to a repository already known to be heavy.
+    pub fn is_heavy_for_cwd(&self, host: HostId, cwd: &Path) -> bool {
+        let cwd = key(host, cwd);
+        self.roots
+            .get(host, &*cwd)
+            .and_then(Option::as_deref)
+            .is_some_and(|root| {
+                matches!(self.weights.get(host, root), Some(RepoWeight::Heavy { .. }))
+            })
+    }
+
+    /// Mark `(host, root)` as heavy (e.g. after `ScmData` observes repeated
+    /// slow or timed-out `git status`). Updates any cached status row to
+    /// reflect that automatic diff counts are paused.
+    pub fn mark_heavy(&mut self, host: HostId, root: &Path) {
+        self.mark_heavy_with(host, root, false);
+    }
+
+    /// Mark `(host, root)` as heavy, recording whether it was structurally
+    /// detected via `.git/index` size (`large_index == true`).
+    pub fn mark_heavy_with(&mut self, host: HostId, root: &Path, large_index: bool) {
+        let root = key(host, root).into_owned();
+        let preserve_large = matches!(
+            self.weights.get(host, &root),
+            Some(RepoWeight::Heavy { large_index: true })
+        );
+        self.weights.insert(
+            host,
+            root.clone(),
+            RepoWeight::Heavy {
+                large_index: large_index || preserve_large,
+            },
+        );
+        if let Some(existing) = self.status.get(host, &root).cloned()
+            && !existing.diff_skipped
+        {
+            self.status.insert(
+                host,
+                root,
+                GitStatus {
+                    branch: existing.branch,
+                    added: 0,
+                    removed: 0,
+                    diff_skipped: true,
+                },
+            );
+        }
+    }
+
+    /// Clear a transient heavy classification (one caused by slow/timed-out
+    /// probes rather than a large `.git/index`). Returns `true` if cleared.
+    pub fn clear_heavy_if_recoverable(&mut self, host: HostId, root: &Path) -> bool {
+        let root = key(host, root).into_owned();
+        match self.weights.get(host, &root) {
+            Some(RepoWeight::Heavy { large_index: false }) => {
+                self.weights.remove(host, &root);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Adaptive cooldown for a repository based on its last measured
+    /// `diff --numstat HEAD` latency. Returns zero for fast (< 200ms) or
+    /// already-degraded heavy repositories.
+    pub fn adaptive_cooldown(&self, host: HostId, cwd: &Path) -> Duration {
+        let cwd = key(host, cwd);
+        let Some(root) = self.roots.get(host, &*cwd).and_then(Option::as_deref) else {
+            return Duration::ZERO;
+        };
+        match self.weights.get(host, root) {
+            Some(RepoWeight::Normal { last_diff, .. }) if *last_diff >= MEDIUM_DIFF_THRESHOLD => {
+                (*last_diff * 6).clamp(ADAPTIVE_COOLDOWN_MIN, ADAPTIVE_COOLDOWN_MAX)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Claim a probe for `(host, cwd)` honoring `mode`, repo-root deduplication,
+    /// heavy-repo degradation, and adaptive cooldowns.
+    ///
+    /// - `min_interval == None`: edge trigger (cwd changed or command finished).
+    /// - `min_interval == Some(gap)`: throttled trigger (opportunistic / retry).
+    pub fn begin_probe_for(
+        &mut self,
+        host: HostId,
+        cwd: &Path,
+        mode: GitAutoProbe,
+        min_interval: Option<Duration>,
+        cwd_changed: bool,
+    ) -> Option<ProbePermit> {
+        if mode == GitAutoProbe::Off {
+            return None;
+        }
+        let cwd_key = key(host, cwd);
+        let claim_key = self.throttle_key(host, &cwd_key).to_path_buf();
+        let include_counts =
+            mode == GitAutoProbe::Auto && !self.is_heavy_for_cwd(host, &cwd_key);
+
+        if let Some(min) = min_interval {
+            let effective = if include_counts {
+                min.max(self.adaptive_cooldown(host, &cwd_key))
+            } else {
+                min
+            };
+            if !self.probe_due_key(host, &claim_key, effective) {
+                return None;
+            }
+            self.last_probe.insert(host, claim_key.clone(), Instant::now());
+            self.probes.begin((host, claim_key.clone()));
+            return Some(ProbePermit {
+                claim_key,
+                include_counts,
+            });
+        }
+
+        if !cwd_changed && include_counts {
+            let cooldown = self.adaptive_cooldown(host, &cwd_key);
+            if !cooldown.is_zero()
+                && self
+                    .last_probe
+                    .get(host, &claim_key)
+                    .is_some_and(|at| at.elapsed() < cooldown)
+            {
+                return None;
+            }
+        }
+        if self.probes.begin((host, claim_key.clone())) {
+            Some(ProbePermit {
+                claim_key,
+                include_counts,
+            })
+        } else {
+            self.probes.invalidate(&(host, claim_key));
+            None
+        }
+    }
+
     pub fn begin_probe(&mut self, host: HostId, cwd: &Path) -> bool {
-        let key = (host, key(host, cwd).into_owned());
-        if self.probes.begin(key.clone()) {
+        let cwd_key = key(host, cwd);
+        let claim = (host, self.throttle_key(host, &cwd_key).to_path_buf());
+        if self.probes.begin(claim.clone()) {
             true
         } else {
-            self.probes.invalidate(&key);
+            self.probes.invalidate(&claim);
             false
         }
     }
@@ -91,10 +288,10 @@ impl GitStatusCache {
         if !self.probe_due(host, cwd, min_interval) {
             return false;
         }
-        let cwd = key(host, cwd);
-        let throttle = self.throttle_key(host, &cwd).to_path_buf();
-        self.last_probe.insert(host, throttle, Instant::now());
-        self.probes.begin((host, cwd.into_owned()));
+        let cwd_key = key(host, cwd);
+        let claim = self.throttle_key(host, &cwd_key).to_path_buf();
+        self.last_probe.insert(host, claim.clone(), Instant::now());
+        self.probes.begin((host, claim));
         true
     }
 
@@ -106,13 +303,18 @@ impl GitStatusCache {
     /// "not yet", and a pane asking three times a second redraws the window
     /// three times a second to be told no.
     pub fn probe_due(&self, host: HostId, cwd: &Path, min_interval: Duration) -> bool {
-        let cwd = key(host, cwd);
-        if self.probes.is_pending(&(host, cwd.to_path_buf())) {
+        let cwd_key = key(host, cwd);
+        let claim = self.throttle_key(host, &cwd_key);
+        self.probe_due_key(host, claim, min_interval)
+    }
+
+    fn probe_due_key(&self, host: HostId, claim: &Path, min_interval: Duration) -> bool {
+        if self.probes.is_pending(&(host, claim.to_path_buf())) {
             return false;
         }
         !self
             .last_probe
-            .get(host, self.throttle_key(host, &cwd))
+            .get(host, claim)
             .is_some_and(|at| at.elapsed() < min_interval)
     }
 
@@ -169,8 +371,19 @@ impl GitStatusCache {
         let Some(status) = self.status.get(host, &*root) else {
             return false;
         };
-        let (added, removed) = counts.unwrap_or((status.added, status.removed));
-        if status.branch == branch && status.added == added && status.removed == removed {
+        let (added, removed, diff_skipped) = if status.diff_skipped {
+            // For heavy / branch-only repos, settle branch drift without
+            // surfacing un-refreshed diff numbers in the sidebar.
+            (0, 0, true)
+        } else {
+            let (a, r) = counts.unwrap_or((status.added, status.removed));
+            (a, r, false)
+        };
+        if status.branch == branch
+            && status.added == added
+            && status.removed == removed
+            && status.diff_skipped == diff_skipped
+        {
             return false;
         }
         self.status.insert(
@@ -180,6 +393,7 @@ impl GitStatusCache {
                 branch: branch.to_string(),
                 added,
                 removed,
+                diff_skipped,
             },
         );
         true
@@ -191,6 +405,22 @@ impl GitStatusCache {
         cwd: &Path,
         snapshot: Option<RepoSnapshot>,
     ) -> bool {
+        let cwd_key = key(host, cwd);
+        let claim_key = self.throttle_key(host, &cwd_key).to_path_buf();
+        let permit = ProbePermit {
+            claim_key,
+            include_counts: true,
+        };
+        self.finish_probe_with(host, cwd, &permit, snapshot)
+    }
+
+    pub fn finish_probe_with(
+        &mut self,
+        host: HostId,
+        cwd: &Path,
+        permit: &ProbePermit,
+        snapshot: Option<RepoSnapshot>,
+    ) -> bool {
         // A snapshot arrives spelled by `git`, the cwd by whoever asked for
         // the probe. Both land in the cache's own spelling or the root a
         // status is filed under is not the root the next lookup asks for.
@@ -200,7 +430,7 @@ impl GitStatusCache {
             home: key(host, &snap.home).into_owned(),
             ..snap
         });
-        let rerun = !self.probes.finish(&(host, cwd.to_path_buf()));
+        let invalidated = !self.probes.finish(&(host, permit.claim_key.clone()));
         let throttle = match &snapshot {
             Some(snap) => snap.root.clone(),
             // A negative result removes the cwd-to-root mapping below, so
@@ -208,14 +438,66 @@ impl GitStatusCache {
             None => cwd.to_path_buf(),
         };
         self.last_probe.insert(host, throttle, Instant::now());
+        let mut newly_heavy = false;
         match snapshot {
             Some(snap) => {
-                let (added, removed) = snap.counts.unwrap_or_else(|| {
-                    self.status
+                if snap.heavy || snap.large_index {
+                    newly_heavy = true;
+                    let preserve_large = self.is_large_index_repo(host, &snap.root);
+                    self.weights.insert(
+                        host,
+                        snap.root.clone(),
+                        RepoWeight::Heavy {
+                            large_index: snap.large_index || preserve_large,
+                        },
+                    );
+                } else if let Some(elapsed) = snap.diff_elapsed
+                    && !self.is_heavy_repo(host, &snap.root)
+                {
+                    let prev_streak = match self.weights.get(host, &snap.root) {
+                        Some(RepoWeight::Normal { slow_streak, .. }) => *slow_streak,
+                        _ => 0,
+                    };
+                    if elapsed >= DIFF_NUMSTAT_SLOW {
+                        let next_streak = prev_streak.saturating_add(1);
+                        if next_streak >= SLOW_STREAK_TO_HEAVY {
+                            newly_heavy = true;
+                            self.weights.insert(
+                                host,
+                                snap.root.clone(),
+                                RepoWeight::Heavy { large_index: false },
+                            );
+                        } else {
+                            self.weights.insert(
+                                host,
+                                snap.root.clone(),
+                                RepoWeight::Normal {
+                                    last_diff: elapsed,
+                                    slow_streak: next_streak,
+                                },
+                            );
+                        }
+                    } else {
+                        self.weights.insert(
+                            host,
+                            snap.root.clone(),
+                            RepoWeight::Normal {
+                                last_diff: elapsed,
+                                slow_streak: 0,
+                            },
+                        );
+                    }
+                }
+                let is_heavy = self.is_heavy_repo(host, &snap.root);
+                let (added, removed, diff_skipped) = match snap.counts {
+                    Some((a, r)) if !is_heavy => (a, r, false),
+                    _ if snap.heavy || is_heavy || !permit.include_counts => (0, 0, true),
+                    _ => self
+                        .status
                         .get(host, &snap.root)
-                        .map(|g| (g.added, g.removed))
-                        .unwrap_or((0, 0))
-                });
+                        .map(|g| (g.added, g.removed, g.diff_skipped))
+                        .unwrap_or((0, 0, false)),
+                };
                 self.status.insert(
                     host,
                     snap.root.clone(),
@@ -223,6 +505,7 @@ impl GitStatusCache {
                         branch: snap.branch,
                         added,
                         removed,
+                        diff_skipped,
                     },
                 );
                 self.homes.insert(host, snap.root.clone(), snap.home);
@@ -232,7 +515,7 @@ impl GitStatusCache {
                 self.roots.insert(host, cwd.to_path_buf(), None);
             }
         }
-        rerun
+        invalidated && !newly_heavy
     }
 
     /// Land a probe that got no answer ([`RepoProbe::Failed`]).
@@ -244,8 +527,18 @@ impl GitStatusCache {
     /// unanswered, which is what lets a tab keep the group it remembers
     /// instead of dropping into Ungrouped on a `git` that did not run.
     pub fn fail_probe(&mut self, host: HostId, cwd: &Path) -> bool {
+        let cwd_key = key(host, cwd);
+        let claim_key = self.throttle_key(host, &cwd_key).to_path_buf();
+        let permit = ProbePermit {
+            claim_key,
+            include_counts: true,
+        };
+        self.fail_probe_with(host, cwd, &permit)
+    }
+
+    pub fn fail_probe_with(&mut self, host: HostId, cwd: &Path, permit: &ProbePermit) -> bool {
         let cwd = key(host, cwd);
-        let rerun = !self.probes.finish(&(host, cwd.to_path_buf()));
+        let rerun = !self.probes.finish(&(host, permit.claim_key.clone()));
         let throttle = self.throttle_key(host, &cwd).to_path_buf();
         self.last_probe.insert(host, throttle, Instant::now());
         rerun
@@ -264,6 +557,9 @@ mod tests {
             home: PathBuf::from(root),
             branch: branch.into(),
             counts,
+            heavy: false,
+            large_index: false,
+            diff_elapsed: None,
         }
     }
 
@@ -273,6 +569,9 @@ mod tests {
             home: PathBuf::from(home),
             branch: branch.into(),
             counts: Some((0, 0)),
+            heavy: false,
+            large_index: false,
+            diff_elapsed: None,
         }
     }
     #[test]
@@ -814,5 +1113,181 @@ mod tests {
 
         let other = Path::new("/other");
         assert!(cache.begin_probe_throttled(L, other, gap));
+    }
+
+    #[test]
+    fn heavy_repo_degrades_future_probes_to_branch_only_and_suppresses_rerun() {
+        let mut cache = GitStatusCache::default();
+        let cwd = Path::new("/chromium/src/chrome");
+
+        let permit = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .expect("first probe allowed");
+        assert!(permit.include_counts);
+
+        // Another command finishes while the slow first probe is in flight.
+        assert!(
+            cache
+                .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, false)
+                .is_none()
+        );
+
+        let heavy_snap = RepoSnapshot {
+            root: PathBuf::from("/chromium"),
+            home: PathBuf::from("/chromium"),
+            branch: "main".into(),
+            counts: None,
+            heavy: true,
+            large_index: true,
+            diff_elapsed: None,
+        };
+        assert!(
+            !cache.finish_probe_with(L, cwd, &permit, Some(heavy_snap)),
+            "a probe that just proved heavy must not immediately rerun"
+        );
+        assert!(cache.is_heavy_repo(L, Path::new("/chromium")));
+        let status = cache.status_for(L, cwd).expect("branch is recorded");
+        assert_eq!(status.branch, "main");
+        assert!(status.diff_skipped);
+        assert_eq!(status.counts(), None);
+
+        // Subsequent probes skip `diff --numstat` automatically.
+        let next = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, false)
+            .expect("branch-only head read stays allowed");
+        assert!(!next.include_counts);
+    }
+
+    #[test]
+    fn probes_deduplicate_across_subdirectories_of_one_repo() {
+        let mut cache = GitStatusCache::default();
+        let a = Path::new("/repo/src/a");
+        let b = Path::new("/repo/src/b");
+
+        // Teach the cache both cwds belong to `/repo`.
+        for cwd in [a, b] {
+            let p = cache
+                .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+                .unwrap();
+            cache.finish_probe_with(L, cwd, &p, Some(snap("/repo", "main", Some((1, 0)))));
+        }
+
+        // Starting a probe from `a` claims `/repo`, so `b` folds into it.
+        let p_a = cache
+            .begin_probe_for(L, a, GitAutoProbe::Auto, None, true)
+            .expect("first subdir claims repo");
+        assert_eq!(p_a.claim_key, PathBuf::from("/repo"));
+        assert!(
+            cache
+                .begin_probe_for(L, b, GitAutoProbe::Auto, None, true)
+                .is_none(),
+            "second subdir must share the in-flight repo probe"
+        );
+        assert!(
+            cache.finish_probe_with(L, a, &p_a, Some(snap("/repo", "main", Some((2, 0))))),
+            "invalidated while in flight"
+        );
+    }
+
+    #[test]
+    fn medium_repo_throttles_same_cwd_edge_but_allows_cd() {
+        let mut cache = GitStatusCache::default();
+        let cwd = Path::new("/medium/sub");
+        let p = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .unwrap();
+        let mut s = snap("/medium", "main", Some((4, 2)));
+        s.diff_elapsed = Some(Duration::from_millis(300));
+        cache.finish_probe_with(L, cwd, &p, Some(s));
+
+        assert!(cache.adaptive_cooldown(L, cwd) >= Duration::from_secs(1));
+        assert!(
+            cache
+                .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, false)
+                .is_none(),
+            "command finish right after a 300ms diff is cooled down"
+        );
+        assert!(
+            cache
+                .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+                .is_some(),
+            "an explicit cwd change still probes"
+        );
+    }
+
+    #[test]
+    fn git_auto_probe_off_and_branch_only_are_honoured() {
+        let mut cache = GitStatusCache::default();
+        let cwd = Path::new("/repo");
+        assert!(
+            cache
+                .begin_probe_for(L, cwd, GitAutoProbe::Off, None, true)
+                .is_none()
+        );
+        let p = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::BranchOnly, None, true)
+            .expect("branch-only still reads branch");
+        assert!(!p.include_counts);
+        cache.finish_probe_with(L, cwd, &p, Some(snap("/repo", "dev", None)));
+        let st = cache.status_for(L, cwd).unwrap();
+        assert_eq!(st.branch, "dev");
+        assert!(st.diff_skipped);
+        assert_eq!(st.counts(), None);
+    }
+
+    #[test]
+    fn single_slow_diff_does_not_degrade_until_two_consecutive_and_transient_recovers() {
+        let mut cache = GitStatusCache::default();
+        let cwd = Path::new("/busy/sub");
+        let root = Path::new("/busy");
+
+        // 1st slow probe (>= 2s): cools down, does NOT mark heavy yet.
+        let p1 = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .unwrap();
+        let mut s1 = snap("/busy", "main", Some((3, 1)));
+        s1.diff_elapsed = Some(Duration::from_millis(2500));
+        cache.finish_probe_with(L, cwd, &p1, Some(s1));
+        assert!(!cache.is_heavy_repo(L, root));
+        assert!(!cache.status_for(L, cwd).unwrap().diff_skipped);
+        assert!(cache.adaptive_cooldown(L, cwd) >= Duration::from_secs(10));
+
+        // A fast probe resets the slow streak.
+        let p_fast = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .unwrap();
+        let mut s_fast = snap("/busy", "main", Some((3, 1)));
+        s_fast.diff_elapsed = Some(Duration::from_millis(120));
+        cache.finish_probe_with(L, cwd, &p_fast, Some(s_fast));
+        assert!(!cache.is_heavy_repo(L, root));
+
+        // 1st slow probe after reset: still not heavy.
+        let p2 = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .unwrap();
+        let mut s2 = snap("/busy", "main", Some((3, 1)));
+        s2.diff_elapsed = Some(Duration::from_millis(2200));
+        cache.finish_probe_with(L, cwd, &p2, Some(s2));
+        assert!(!cache.is_heavy_repo(L, root));
+
+        // 2nd consecutive slow probe: upgrades to Heavy (recoverable).
+        let p3 = cache
+            .begin_probe_for(L, cwd, GitAutoProbe::Auto, None, true)
+            .unwrap();
+        let mut s3 = snap("/busy", "main", Some((3, 1)));
+        s3.diff_elapsed = Some(Duration::from_millis(2300));
+        cache.finish_probe_with(L, cwd, &p3, Some(s3));
+        assert!(cache.is_heavy_repo(L, root));
+        assert!(!cache.is_large_index_repo(L, root));
+        assert!(cache.status_for(L, cwd).unwrap().diff_skipped);
+
+        // Transient heavy can be cleared, whereas large-index heavy cannot.
+        assert!(cache.clear_heavy_if_recoverable(L, root));
+        assert!(!cache.is_heavy_repo(L, root));
+
+        cache.mark_heavy_with(L, root, true);
+        assert!(cache.is_large_index_repo(L, root));
+        assert!(!cache.clear_heavy_if_recoverable(L, root));
+        assert!(cache.is_heavy_repo(L, root));
     }
 }

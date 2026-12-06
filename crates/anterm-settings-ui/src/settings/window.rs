@@ -117,6 +117,7 @@ impl SettingsWindow {
             Self::build_shell_inputs(&mut subs, window, cx);
         let link_file_command_input = Self::build_link_file_command_input(&mut subs, window, cx);
         let http_proxy_input = Self::build_http_proxy_input(&mut subs, window, cx);
+        let git_ignore_paths_input = Self::build_git_ignore_paths_input(&mut subs, window, cx);
         let mobile_store = Self::init_mobile_store();
         let mobile_relay_input =
             Self::build_mobile_relay_input(mobile_store.as_ref(), &mut subs, window, cx);
@@ -208,6 +209,7 @@ impl SettingsWindow {
             wd_path_input,
             link_file_command_input,
             http_proxy_input,
+            git_ignore_paths_input,
             theme_editor: None,
             theme_draft: None,
             theme_draft_error: None,
@@ -356,6 +358,9 @@ impl SettingsWindow {
         }
         s.link_file_command_input.update(cx, |state, cx| {
             state.set_placeholder(t(L10nKey::AppPlaceholderOpenInDefaultApp), window, cx)
+        });
+        s.git_ignore_paths_input.update(cx, |state, cx| {
+            state.set_placeholder(t(L10nKey::SettingsGitIgnorePathsPlaceholder), window, cx)
         });
         cx.notify();
     }

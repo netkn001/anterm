@@ -14,8 +14,9 @@ use std::cell::{Cell, RefCell};
 use uuid::Uuid;
 
 use anterm_ui_kit::config::{
-    BellMode, Config, ConfirmClose, CursorStyle, LinkFileOpen, MouseZoomModifier, NewTabPosition,
-    NotifyMode, TabBarPosition, UI_FONT_SIZE_DEFAULT, UpdateChannel, WindowBackdrop,
+    BellMode, Config, ConfirmClose, CursorStyle, GitAutoProbe, LinkFileOpen, MouseZoomModifier,
+    NewTabPosition, NotifyMode, TabBarPosition, UI_FONT_SIZE_DEFAULT, UpdateChannel,
+    WindowBackdrop,
 };
 use anterm_ui_kit::keychain::{CredentialStore as _, OsCredentialStore, key_account_from_contents};
 use anterm_core::ssh_profile::{SshProfile, to_connect_string};
@@ -282,6 +283,7 @@ pub struct SettingsState {
     pub wd_path_input: Entity<InputState>,
     pub link_file_command_input: Entity<InputState>,
     pub http_proxy_input: Entity<InputState>,
+    pub git_ignore_paths_input: Entity<InputState>,
     pub theme_editor: Option<ThemeEditor>,
     pub theme_draft: Option<(presets::Theme, presets::Theme)>,
     pub theme_draft_error: Option<String>,

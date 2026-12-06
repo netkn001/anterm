@@ -722,6 +722,8 @@ pub(crate) struct TerminalConfigSnapshot {
     pub(crate) font_features: Option<gpui::FontFeatures>,
     pub(crate) cursor_style: ConfigCursorStyle,
     pub(crate) scrollback_limit: usize,
+    pub(crate) git_auto_probe: crate::core::config::GitAutoProbe,
+    pub(crate) git_ignore_paths: Vec<String>,
 }
 
 impl TerminalConfigSnapshot {
@@ -738,6 +740,8 @@ impl TerminalConfigSnapshot {
                 .map(crate::core::config::gpui_font_features),
             cursor_style: cfg.cursor_style,
             scrollback_limit: cfg.scrollback_limit,
+            git_auto_probe: cfg.git_auto_probe,
+            git_ignore_paths: cfg.git_ignore_paths.clone(),
         }
     }
 }
@@ -1277,16 +1281,22 @@ impl AntermApp {
         if !rp.visible || rp.tab != RightPanelTab::Scm {
             return None;
         }
-        if let Some(repo) = rp.scm.read(cx).active_repo() {
-            return Some((repo.host, repo.root.clone()));
+        let (host, root) = if let Some(repo) = rp.scm.read(cx).active_repo() {
+            (repo.host, repo.root.clone())
+        } else {
+            let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
+            let view = leaf.read(cx);
+            let host = view.host_id();
+            let root = cx
+                .try_global::<crate::git::status::GitStatusCache>()?
+                .repo_root_for(host, view.git_status_cwd()?)?
+                .to_path_buf();
+            (host, root)
+        };
+        if crate::git::data::auto_refresh_paused(cx, host, &root) {
+            return None;
         }
-        let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
-        let view = leaf.read(cx);
-        let host = view.host_id();
-        let root = cx
-            .try_global::<crate::git::status::GitStatusCache>()?
-            .repo_root_for(host, view.git_status_cwd()?)?;
-        Some((host, root.to_path_buf()))
+        Some((host, root))
     }
 
     fn scm_tree_target(
@@ -1303,6 +1313,9 @@ impl AntermApp {
         let root = cx
             .try_global::<crate::git::status::GitStatusCache>()?
             .repo_root_for(host, view.git_status_cwd()?)?;
+        if crate::git::data::auto_refresh_paused(cx, host, root) {
+            return None;
+        }
         Some((host, root.to_path_buf()))
     }
 
@@ -1310,6 +1323,9 @@ impl AntermApp {
         &self,
         cx: &App,
     ) -> Option<(crate::ui::remote::host_ops::HostId, std::path::PathBuf)> {
+        if !cx.global::<Config>().editor_git_gutter {
+            return None;
+        }
         let ed = self.editor.read(cx);
         if !ed.code_panel_visible() {
             return None;
@@ -1319,6 +1335,9 @@ impl AntermApp {
             .try_global::<crate::git::status::GitStatusCache>()
             .and_then(|cache| cache.repo_root_for(host, path.parent()?))
             .or_else(|| ed.editor_gutter_root())?;
+        if crate::git::data::git_probe_disabled_for(cx, host, root) {
+            return None;
+        }
         Some((host, root.to_path_buf()))
     }
 
