@@ -33,6 +33,8 @@ pub enum StreamKind {
     PortTunnel = 0x04,
     /// Structured coding-agent transcript stream (zero PTY resize impact).
     Transcript = 0x05,
+    /// Live host desktop theme stream (initial snapshot + push on theme change).
+    Theme = 0x06,
 }
 
 impl StreamKind {
@@ -43,6 +45,7 @@ impl StreamKind {
             0x03 => Some(Self::Pane),
             0x04 => Some(Self::PortTunnel),
             0x05 => Some(Self::Transcript),
+            0x06 => Some(Self::Theme),
             _ => None,
         }
     }
@@ -298,6 +301,81 @@ pub struct TranscriptStreamOpen {
     pub since_seq: u64,
 }
 
+/// Opening metadata sent on [`StreamKind::Theme`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeStreamOpen {
+    /// Optional theme id already cached on the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_theme_id: Option<String>,
+}
+
+/// Canvas background fill matching desktop's `presets::Fill`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostThemeFill {
+    Solid { rgb: u32 },
+    Vertical { top_rgb: u32, bottom_rgb: u32 },
+    Horizontal { left_rgb: u32, right_rgb: u32 },
+}
+
+impl HostThemeFill {
+    pub fn primary_rgb(self) -> u32 {
+        match self {
+            Self::Solid { rgb } => rgb,
+            Self::Vertical { top_rgb, .. } => top_rgb,
+            Self::Horizontal { left_rgb, .. } => left_rgb,
+        }
+    }
+
+    pub fn end_rgb(self) -> u32 {
+        match self {
+            Self::Solid { rgb } => rgb,
+            Self::Vertical { bottom_rgb, .. } => bottom_rgb,
+            Self::Horizontal { right_rgb, .. } => right_rgb,
+        }
+    }
+}
+
+/// Resolved desktop theme tokens streamed over [`StreamKind::Theme`] so mobile
+/// chrome and terminal renderers follow the PC's active theme (built-in, custom
+/// YAML/Ghostty/iTerm, gradient, or Follow-System light/dark) in real time.
+///
+/// Every RGB color is packed 24-bit `0x00RRGGBB`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostThemeSnapshot {
+    pub id: String,
+    pub name: String,
+    pub dark: bool,
+    pub background_fill: HostThemeFill,
+    pub background_rgb: u32,
+    pub foreground_rgb: u32,
+    pub muted_foreground_rgb: u32,
+    pub surface_rgb: u32,
+    pub elevated_surface_rgb: u32,
+    pub subtle_surface_rgb: u32,
+    pub border_rgb: u32,
+    pub divider_rgb: u32,
+    pub accent_rgb: u32,
+    pub on_accent_rgb: u32,
+    pub selection_rgb: u32,
+    pub caret_rgb: u32,
+    pub danger_rgb: u32,
+    pub warning_rgb: u32,
+    pub success_rgb: u32,
+    pub info_rgb: u32,
+    pub ansi16_rgb: [u32; 16],
+}
+
+/// Frame pushed by the host over [`StreamKind::Theme`].
+///
+/// `theme: None` indicates a headless host with no desktop theme applied yet;
+/// clients retain their fallback/cached appearance until `Some(snapshot)` arrives.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeStreamMsg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<HostThemeSnapshot>,
+}
+
 /// Push notification registration stored per paired mobile device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushEndpoint {
@@ -413,11 +491,53 @@ mod tests {
             StreamKind::Pane,
             StreamKind::PortTunnel,
             StreamKind::Transcript,
+            StreamKind::Theme,
         ] {
             assert_eq!(StreamKind::from_byte(kind.as_byte()), Some(kind));
         }
         assert_eq!(StreamKind::from_byte(0x00), None);
         assert_eq!(StreamKind::from_byte(0x99), None);
+    }
+
+    #[test]
+    fn host_theme_snapshot_round_trips_json_including_gradient_fill() {
+        let snap = HostThemeSnapshot {
+            id: "verdant".into(),
+            name: "Verdant Light".into(),
+            dark: false,
+            background_fill: HostThemeFill::Vertical {
+                top_rgb: 0xfffef7,
+                bottom_rgb: 0xeefbf2,
+            },
+            background_rgb: 0xfffef7,
+            foreground_rgb: 0x24362a,
+            muted_foreground_rgb: 0x556b5d,
+            surface_rgb: 0xf1f9f3,
+            elevated_surface_rgb: 0xffffff,
+            subtle_surface_rgb: 0xe8f2ea,
+            border_rgb: 0xc8dccf,
+            divider_rgb: 0xd8e8dd,
+            accent_rgb: 0x269e4a,
+            on_accent_rgb: 0xffffff,
+            selection_rgb: 0xd5f2de,
+            caret_rgb: 0x269e4a,
+            danger_rgb: 0xc43c43,
+            warning_rgb: 0xb2741c,
+            success_rgb: 0x2d8650,
+            info_rgb: 0x269e4a,
+            ansi16_rgb: [
+                0x24362a, 0xe54d5e, 0x269e4a, 0xcc8106, 0x1e80e6, 0xa852c2, 0x0b968e, 0x6b7f72,
+                0x556b5d, 0xc73446, 0x1a7f39, 0xa16403, 0x1568c4, 0x8a39a6, 0x067872, 0x384d3f,
+            ],
+        };
+        let msg = ThemeStreamMsg {
+            theme: Some(snap.clone()),
+        };
+        let encoded = serde_json::to_vec(&msg).unwrap();
+        let decoded: ThemeStreamMsg = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+        assert_eq!(snap.background_fill.primary_rgb(), 0xfffef7);
+        assert_eq!(snap.background_fill.end_rgb(), 0xeefbf2);
     }
 
     #[test]

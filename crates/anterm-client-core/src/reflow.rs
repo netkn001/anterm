@@ -127,11 +127,12 @@ pub fn reflow_terminal_styled<T>(
             logical_lines.push(finalize_logical_line(
                 std::mem::take(&mut current_spans),
                 target_cols,
+                palette.fg,
             ));
         }
     }
     if !current_spans.is_empty() {
-        logical_lines.push(finalize_logical_line(current_spans, target_cols));
+        logical_lines.push(finalize_logical_line(current_spans, target_cols, palette.fg));
     }
 
     // Drop trailing empty viewport padding rows while keeping at least one line.
@@ -209,6 +210,7 @@ fn push_styled_char(
 fn finalize_logical_line(
     mut spans: Vec<ReflowSpan>,
     target_cols: usize,
+    default_fg_rgba: u32,
 ) -> (String, Vec<ReflowSpan>) {
     // Strip trailing space padding from the terminal row while preserving styles.
     while let Some(last) = spans.last_mut() {
@@ -244,7 +246,7 @@ fn finalize_logical_line(
             .iter()
             .find(|s| s.text.contains(first))
             .map(|s| (s.fg_rgba, s.bg_rgba, s.style))
-            .unwrap_or((PaletteRgba::default().fg, 0, 0));
+            .unwrap_or((default_fg_rgba, 0, 0));
         return (
             collapsed.clone(),
             vec![ReflowSpan {

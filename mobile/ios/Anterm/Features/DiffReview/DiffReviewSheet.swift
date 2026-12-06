@@ -20,6 +20,10 @@ struct DiffReviewSheet: View {
     @State private var isLoading: Bool = false
     @State private var loadError: String?
 
+    private var theme: MobileTheme {
+        store.theme
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -36,7 +40,7 @@ struct DiffReviewSheet: View {
                         } else if let err = loadError {
                             Text(err)
                                 .font(.footnote)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(theme.warning)
                                 .padding()
                         } else {
                             switch mode {
@@ -44,7 +48,7 @@ struct DiffReviewSheet: View {
                                 if let path = entry.filePath {
                                     Text(path)
                                         .font(.system(.footnote, design: .monospaced).weight(.semibold))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(theme.mutedForeground)
                                 }
                                 unifiedDiffLinesView(
                                     text: entry.body,
@@ -55,7 +59,7 @@ struct DiffReviewSheet: View {
                                     if snap.unifiedDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         Text("Working tree clean (no uncommitted diff).")
                                             .font(.subheadline)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(theme.mutedForeground)
                                             .frame(maxWidth: .infinity)
                                             .padding(.top, 48)
                                     } else {
@@ -71,7 +75,9 @@ struct DiffReviewSheet: View {
                     .padding(14)
                 }
             }
-            .background(Color(red: 0.06, green: 0.07, blue: 0.09).ignoresSafeArea())
+            .foregroundStyle(theme.foreground)
+            .background(theme.canvasBackground.ignoresSafeArea())
+            .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -124,7 +130,10 @@ struct DiffReviewSheet: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .background(Color.white.opacity(0.04))
+        .background(theme.barBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.divider).frame(height: 0.5)
+        }
     }
 
     private func fileChip(title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -133,8 +142,12 @@ struct DiffReviewSheet: View {
                 .font(.system(.caption, design: .monospaced).weight(.medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(active ? Color.accentColor : Color.white.opacity(0.08), in: Capsule())
-                .foregroundStyle(active ? Color.black : Color.primary)
+                .background(active ? theme.accent : theme.subtleSurface, in: Capsule())
+                .foregroundStyle(active ? theme.onAccent : theme.foreground)
+                .overlay(
+                    Capsule()
+                        .stroke(active ? Color.clear : theme.border.opacity(0.45), lineWidth: 1)
+                )
         }
         .buttonStyle(.plain)
     }
@@ -165,18 +178,19 @@ struct DiffReviewSheet: View {
     }
 
     private func lineStyle(for line: String) -> (fg: Color, bg: Color) {
+        let tintOpacity = theme.isDark ? 0.14 : 0.10
         if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") {
-            return (.secondary, Color.white.opacity(0.06))
+            return (theme.mutedForeground, theme.subtleSurface)
         }
         if line.hasPrefix("@@") {
-            return (.cyan, Color.cyan.opacity(0.12))
+            return (theme.info, theme.info.opacity(tintOpacity))
         }
         if line.hasPrefix("+") {
-            return (.green, Color.green.opacity(0.12))
+            return (theme.success, theme.success.opacity(tintOpacity))
         }
         if line.hasPrefix("-") {
-            return (.red, Color.red.opacity(0.12))
+            return (theme.danger, theme.danger.opacity(tintOpacity))
         }
-        return (.primary.opacity(0.88), .clear)
+        return (theme.foreground.opacity(0.90), .clear)
     }
 }

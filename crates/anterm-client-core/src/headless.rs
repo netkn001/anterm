@@ -101,6 +101,7 @@ impl HeadlessTerminal {
 
     pub fn set_palette(&mut self, palette: PaletteRgba) {
         self.palette = palette;
+        self.mirror.publish(&self.term);
         self.needs_full_redraw = true;
     }
 
@@ -341,5 +342,37 @@ mod tests {
 
         let frame = term.pack_frame();
         assert!(frame.len() > crate::frame::FRAME_HEADER_BYTES);
+    }
+
+    #[test]
+    fn set_palette_bumps_revision_and_updates_packed_and_reflow_colors() {
+        let mut term = HeadlessTerminal::new(20, 4);
+        term.apply_daemon_msg(&DaemonMsg::Output(b"hello".to_vec()));
+        let rev_before = term.mirror().grid_revision();
+
+        let light = PaletteRgba::from_rgb24(0x1f2328, 0xffffff, &[0x24292f; 16]);
+        term.set_palette(light.clone());
+
+        assert!(
+            term.mirror().grid_revision() > rev_before,
+            "palette switch must bump grid_revision so Metal and Reflow redraw immediately"
+        );
+        let frame = term.pack_frame();
+        let row0_cell0_fg = u32::from_le_bytes(
+            frame[crate::frame::FRAME_HEADER_BYTES + 8..crate::frame::FRAME_HEADER_BYTES + 12]
+                .try_into()
+                .unwrap(),
+        );
+        let row0_cell0_bg = u32::from_le_bytes(
+            frame[crate::frame::FRAME_HEADER_BYTES + 12..crate::frame::FRAME_HEADER_BYTES + 16]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(row0_cell0_fg, light.fg);
+        assert_eq!(row0_cell0_bg, light.bg);
+
+        let rows = term.reflow_lines(0, 20);
+        assert_eq!(rows[0].spans[0].fg_rgba, light.fg);
+        assert_eq!(rows[0].spans[0].bg_rgba, 0);
     }
 }

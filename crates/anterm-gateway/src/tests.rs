@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use anterm_protocol::cli_agent::CLIAgent;
 use anterm_protocol::gateway::{
-    MobileRole, PairRequest, PairingBundle, PortTunnelOpen, TranscriptStreamOpen,
+    HostThemeFill, HostThemeSnapshot, MobileRole, PairRequest, PairingBundle, PortTunnelOpen,
+    ThemeStreamOpen, TranscriptStreamOpen,
 };
 use anterm_protocol::transcript::TranscriptEntryKind;
 use iroh::SecretKey;
@@ -19,6 +20,7 @@ use crate::store::{GatewayStore, render_qr_ascii};
 struct MockBackend {
     transcript_path: Mutex<Option<PathBuf>>,
     preview_ports: Mutex<HashSet<u16>>,
+    theme_tx: tokio::sync::watch::Sender<Option<HostThemeSnapshot>>,
 }
 
 impl GatewayBackend for MockBackend {
@@ -58,6 +60,42 @@ impl GatewayBackend for MockBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn host_theme(&self) -> Option<HostThemeSnapshot> {
+        self.theme_tx.borrow().clone()
+    }
+
+    fn subscribe_host_theme(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<HostThemeSnapshot>>> {
+        Some(self.theme_tx.subscribe())
+    }
+}
+
+fn sample_theme(id: &str, dark: bool, bg: u32) -> HostThemeSnapshot {
+    HostThemeSnapshot {
+        id: id.into(),
+        name: id.into(),
+        dark,
+        background_fill: HostThemeFill::Solid { rgb: bg },
+        background_rgb: bg,
+        foreground_rgb: if dark { 0xe6edf3 } else { 0x1f2328 },
+        muted_foreground_rgb: if dark { 0x8b949e } else { 0x57606a },
+        surface_rgb: if dark { 0x161b22 } else { 0xf6f8fa },
+        elevated_surface_rgb: if dark { 0x161b22 } else { 0xffffff },
+        subtle_surface_rgb: if dark { 0x21262d } else { 0xeaeef2 },
+        border_rgb: if dark { 0x30363d } else { 0xd0d7de },
+        divider_rgb: if dark { 0x21262d } else { 0xd8dee4 },
+        accent_rgb: if dark { 0x58a6ff } else { 0x0969da },
+        on_accent_rgb: if dark { 0x121418 } else { 0xffffff },
+        selection_rgb: if dark { 0x21354d } else { 0xdbeafe },
+        caret_rgb: if dark { 0x58a6ff } else { 0x0969da },
+        danger_rgb: 0xd1242f,
+        warning_rgb: 0xbf8700,
+        success_rgb: 0x2da44e,
+        info_rgb: 0x0969da,
+        ansi16_rgb: [bg; 16],
     }
 }
 
@@ -100,9 +138,12 @@ async fn end_to_end_iroh_pairing_transcript_port_tunnel_and_revocation() {
 
     let mut ports = HashSet::new();
     ports.insert(dev_port);
+    let (theme_tx, _theme_rx) =
+        tokio::sync::watch::channel(Some(sample_theme("github_dark", true, 0x0d1117)));
     let backend = Arc::new(MockBackend {
         transcript_path: Mutex::new(Some(transcript_file.clone())),
         preview_ports: Mutex::new(ports),
+        theme_tx: theme_tx.clone(),
     });
 
     let server = GatewayServer::start(store.clone(), backend).await.unwrap();
@@ -211,6 +252,38 @@ async fn end_to_end_iroh_pairing_transcript_port_tunnel_and_revocation() {
     let n = t_recv.read(&mut http_resp).await.unwrap().unwrap();
     let body = String::from_utf8_lossy(&http_resp[..n]);
     assert!(body.contains("hello-anterm!"), "got {body}");
+
+    // 4b. Open live Theme stream: receives initial PC theme and instant push on PC theme switch!
+    let mut theme_stream = conn
+        .open_theme(ThemeStreamOpen::default())
+        .await
+        .unwrap();
+    let initial_theme = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        theme_stream.next_update(),
+    )
+    .await
+    .expect("initial theme arrives immediately")
+    .unwrap();
+    assert_eq!(
+        initial_theme.theme.as_ref().map(|t| (t.id.as_str(), t.dark)),
+        Some(("github_dark", true))
+    );
+
+    theme_tx
+        .send(Some(sample_theme("github_light", false, 0xffffff)))
+        .unwrap();
+    let updated_theme = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        theme_stream.next_update(),
+    )
+    .await
+    .expect("live theme switch arrives promptly")
+    .unwrap();
+    assert_eq!(
+        updated_theme.theme.as_ref().map(|t| (t.id.as_str(), t.dark)),
+        Some(("github_light", false))
+    );
 
     // 5. Revoke device on host and verify immediate denial on next stream!
     assert!(store.revoke_device(&phone_id).unwrap());

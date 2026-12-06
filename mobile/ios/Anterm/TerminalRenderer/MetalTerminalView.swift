@@ -90,10 +90,11 @@ final class TerminalMTKView: MTKView {
 /// pinch-to-zoom, and bounded pan/scrollback without altering PC PTY columns.
 struct MetalTerminalView: UIViewRepresentable {
     let frameBytes: Data
+    let theme: MobileTheme
     var onScroll: ((Int32) -> Void)?
 
     func makeCoordinator() -> MetalTerminalRenderer {
-        MetalTerminalRenderer(onScroll: onScroll)
+        MetalTerminalRenderer(theme: theme, onScroll: onScroll)
     }
 
     func makeUIView(context: Context) -> TerminalMTKView {
@@ -107,7 +108,7 @@ struct MetalTerminalView: UIViewRepresentable {
         view.contentMode = .redraw
         view.layer.contentsGravity = .topLeft
         view.layer.needsDisplayOnBoundsChange = true
-        view.clearColor = MTLClearColor(red: 0.051, green: 0.067, blue: 0.090, alpha: 1.0)
+        view.clearColor = theme.metalClearColor
         view.delegate = context.coordinator
         view.onDrawableSizeChanged = { [weak coordinator = context.coordinator] size in
             coordinator?.handleDrawableSizeChanged(size)
@@ -133,12 +134,14 @@ struct MetalTerminalView: UIViewRepresentable {
         view.addGestureRecognizer(doubleTap)
 
         context.coordinator.attach(view: view)
+        context.coordinator.applyTheme(theme, view: view)
         context.coordinator.applyFrame(frameBytes, view: view)
         return view
     }
 
     func updateUIView(_ uiView: TerminalMTKView, context: Context) {
         context.coordinator.onScroll = onScroll
+        context.coordinator.applyTheme(theme, view: uiView)
         context.coordinator.applyFrame(frameBytes, view: uiView)
     }
 }
@@ -239,6 +242,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private var cursorRow: Int = 0
     private var cursorVisible: Bool = true
     private var grid: [[DecodedPackedCell]] = []
+    private var defaultFgRgba: UInt32
+    private var defaultBgRgba: UInt32
+    private var caretRgba: UInt32
+    private var appliedTheme: MobileTheme
 
     private var zoomScale: Float = 1.0
     private var panOffset: SIMD2<Float> = .zero
@@ -259,8 +266,24 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private lazy var regularFont: CTFont = CTFontCreateWithName("Menlo-Regular" as CFString, 52, nil)
     private lazy var boldFont: CTFont = CTFontCreateWithName("Menlo-Bold" as CFString, 52, nil)
 
-    init(onScroll: ((Int32) -> Void)?) {
+    init(theme: MobileTheme, onScroll: ((Int32) -> Void)?) {
+        self.appliedTheme = theme
+        self.defaultFgRgba = theme.defaultFgRgba
+        self.defaultBgRgba = theme.defaultBgRgba
+        self.caretRgba = theme.caretRgba
         self.onScroll = onScroll
+    }
+
+    func applyTheme(_ theme: MobileTheme, view: MTKView) {
+        let changed = theme != appliedTheme
+        appliedTheme = theme
+        defaultFgRgba = theme.defaultFgRgba
+        defaultBgRgba = theme.defaultBgRgba
+        caretRgba = theme.caretRgba
+        view.clearColor = theme.metalClearColor
+        if changed {
+            view.setNeedsDisplay()
+        }
     }
 
     func gestureRecognizer(
@@ -396,7 +419,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         guard minY < 0 else { return 0 }
 
         var lastActiveRow = min(max(cursorRow, 0), max(rows - 1, 0))
-        let defaultBg: UInt32 = 0x0D1117FF
+        let defaultBg: UInt32 = defaultBgRgba
         outer: for r in stride(from: min(rows, grid.count) - 1, through: 0, by: -1) {
             for cell in grid[r] {
                 if cell.codepoint > 32 || cell.bgRgba != defaultBg {
@@ -500,7 +523,12 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
             if newCols != self.cols || newRows != self.rows || self.grid.count != newRows {
                 self.cols = newCols
                 self.rows = newRows
-                let blank = DecodedPackedCell(codepoint: 32, fgRgba: 0xE6EDF3FF, bgRgba: 0x0D1117FF, style: 0)
+                let blank = DecodedPackedCell(
+                    codepoint: 32,
+                    fgRgba: self.defaultFgRgba,
+                    bgRgba: self.defaultBgRgba,
+                    style: 0
+                )
                 self.grid = Array(repeating: Array(repeating: blank, count: newCols), count: newRows)
             }
             self.cursorCol = cCol
@@ -604,12 +632,12 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
                 var fg = unpackRgba(cell.fgRgba)
                 var bg = unpackRgba(cell.bgRgba)
                 if isDim {
-                    fg.x *= 0.65
-                    fg.y *= 0.65
-                    fg.z *= 0.65
+                    // Blend toward the cell background so SGR 2 dim reads softly on both dark and light themes.
+                    fg = bg + (fg - bg) * 0.65
                 }
                 if cursorVisible && r == cursorRow && (c == cursorCol || (isWide && c + 1 == cursorCol)) {
-                    swap(&fg, &bg)
+                    bg = unpackRgba(caretRgba)
+                    fg = caretContrastInk(caret: caretRgba, bg: defaultBgRgba, fg: defaultFgRgba)
                 }
 
                 let uv: SIMD4<Float>
@@ -851,5 +879,22 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         let b = Float((packed >> 8) & 0xFF) / 255.0
         let a = Float(packed & 0xFF) / 255.0
         return SIMD4<Float>(r, g, b, a)
+    }
+
+    private func caretContrastInk(caret: UInt32, bg: UInt32, fg: UInt32) -> SIMD4<Float> {
+        let lCaret = relativeLuminance(caret)
+        let lBg = relativeLuminance(bg)
+        let lFg = relativeLuminance(fg)
+        let cBg = (max(lCaret, lBg) + 0.05) / (min(lCaret, lBg) + 0.05)
+        let cFg = (max(lCaret, lFg) + 0.05) / (min(lCaret, lFg) + 0.05)
+        return unpackRgba(cBg >= cFg ? bg : fg)
+    }
+
+    private func relativeLuminance(_ packed: UInt32) -> Float {
+        func lin(_ c: UInt32) -> Float {
+            let s = Float(c & 0xFF) / 255.0
+            return s <= 0.03928 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * lin(packed >> 24) + 0.7152 * lin(packed >> 16) + 0.0722 * lin(packed >> 8)
     }
 }

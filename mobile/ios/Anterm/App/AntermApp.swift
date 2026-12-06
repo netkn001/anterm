@@ -11,8 +11,8 @@ struct AntermApp: App {
                 WorkbenchView()
             }
             .environmentObject(store)
-            .preferredColorScheme(.dark)
-            .tint(Color(red: 0.36, green: 0.68, blue: 1.0))
+            .preferredColorScheme(store.theme.colorScheme)
+            .tint(store.theme.accent)
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .background:

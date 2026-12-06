@@ -60,6 +60,7 @@ final class MobileWorkbenchStore: ObservableObject {
 
     @Published var activePreviewURL: URL?
     @Published var showPairingSheet: Bool = false
+    @Published var theme: MobileTheme = .fallbackDark
 
     private var client: MobileClient?
     private var hostSession: MobileHostSession?
@@ -92,6 +93,9 @@ final class MobileWorkbenchStore: ObservableObject {
             self.client = created
             self.deviceName = created.deviceName()
             self.pairedHosts = created.listPairedHosts()
+            if let cachedTheme = created.lastSyncedTheme() {
+                self.theme = MobileTheme(ffi: cachedTheme)
+            }
         } catch {
             self.errorBanner = "Failed to initialize mobile core: \(error.localizedDescription)"
         }
@@ -153,6 +157,9 @@ final class MobileWorkbenchStore: ObservableObject {
         defer { isConnecting = false }
         errorBanner = nil
         connectionStatus = "Connecting to \(host.hostName)..."
+        if let cached = client.cachedThemeForHost(hostNodeId: host.hostNodeId) {
+            applyTheme(MobileTheme(ffi: cached))
+        }
         do {
             let session = try await Task.detached(priority: .userInitiated) {
                 try client.connectHost(hostNodeId: host.hostNodeId)
@@ -162,6 +169,7 @@ final class MobileWorkbenchStore: ObservableObject {
             self.isConnected = true
             self.isReconnecting = false
             self.connectionStatus = "Connected · E2EE QUIC"
+            syncThemeFromSession()
             await refreshWorkspace()
             startWorkspaceEventLoop()
         } catch {
@@ -223,6 +231,7 @@ final class MobileWorkbenchStore: ObservableObject {
         isConnected = true
         isReconnecting = false
         connectionStatus = "Connected · E2EE QUIC"
+        syncThemeFromSession()
         startWorkspaceEventLoop()
         await refreshWorkspace()
         if let pane = activePane {
@@ -299,6 +308,7 @@ final class MobileWorkbenchStore: ObservableObject {
                     self.isReconnecting = false
                     self.errorBanner = nil
                     self.connectionStatus = "Connected · E2EE QUIC"
+                    self.syncThemeFromSession()
                     await self.refreshWorkspace()
                     self.startWorkspaceEventLoop()
                     if let pane = paneToRestore, self.activePane?.id == pane.id {
@@ -636,6 +646,18 @@ final class MobileWorkbenchStore: ObservableObject {
         activePreviewURL = nil
     }
 
+    private func syncThemeFromSession() {
+        guard let synced = hostSession?.currentTheme() else { return }
+        applyTheme(MobileTheme(ffi: synced))
+    }
+
+    private func applyTheme(_ next: MobileTheme) {
+        guard next != theme else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            theme = next
+        }
+    }
+
     private func startWorkspaceEventLoop() {
         guard let hostSession else { return }
         workspaceEventTask?.cancel()
@@ -649,6 +671,10 @@ final class MobileWorkbenchStore: ObservableObject {
                     if ev.kind == .disconnected {
                         await self.reconnectActiveHost(reason: "Connection lost — reconnecting...")
                         return
+                    }
+                    if ev.kind == .themeChanged {
+                        self.syncThemeFromSession()
+                        continue
                     }
                     await self.refreshWorkspace()
                 } else if !hostSession.isConnected() {

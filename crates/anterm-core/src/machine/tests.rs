@@ -42,6 +42,46 @@ fn the_appearance_hint_round_trips_and_defaults_to_light() {
     );
 }
 
+#[test]
+fn host_theme_snapshot_persists_and_tolerates_missing_or_corrupt_files() {
+    use anterm_protocol::gateway::{HostThemeFill, HostThemeSnapshot};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("nested").join(HOST_THEME_FILE);
+
+    assert_eq!(read_host_theme(&path), None);
+
+    let snap = HostThemeSnapshot {
+        id: "tokyo_night".into(),
+        name: "Tokyo Night".into(),
+        dark: true,
+        background_fill: HostThemeFill::Solid { rgb: 0x1a1b26 },
+        background_rgb: 0x1a1b26,
+        foreground_rgb: 0xc0caf5,
+        muted_foreground_rgb: 0x7a82a8,
+        surface_rgb: 0x222434,
+        elevated_surface_rgb: 0x222434,
+        subtle_surface_rgb: 0x282b3e,
+        border_rgb: 0x3b4261,
+        divider_rgb: 0x2f3549,
+        accent_rgb: 0x7aa2f7,
+        on_accent_rgb: 0x121418,
+        selection_rgb: 0x2e3654,
+        caret_rgb: 0xc0caf5,
+        danger_rgb: 0xf7768e,
+        warning_rgb: 0xe0af68,
+        success_rgb: 0x9ece6a,
+        info_rgb: 0x7aa2f7,
+        ansi16_rgb: [0x15161e; 16],
+    };
+
+    write_host_theme(&path, &snap).unwrap();
+    assert_eq!(read_host_theme(&path), Some(snap));
+
+    std::fs::write(&path, "{broken json").unwrap();
+    assert_eq!(read_host_theme(&path), None);
+}
+
 fn seed(pane: u64, cwd: &str) -> PaneSeed {
     PaneSeed {
         pane,

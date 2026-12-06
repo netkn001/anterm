@@ -18,11 +18,12 @@ pub mod store;
 pub mod wire;
 
 pub use anterm_protocol::gateway::{
-    ControlStreamOpen, DEFAULT_PAIRING_TTL_SECS, GATEWAY_ALPN, MobileGatewayStoreData, MobileRole,
-    PairReply, PairRequest, PairedDeviceRecord, PairingBundle, PaneStreamOpen, PortTunnelOpen,
-    PortTunnelReply, PushEndpoint, StreamKind, TranscriptStreamOpen,
+    ControlStreamOpen, DEFAULT_PAIRING_TTL_SECS, GATEWAY_ALPN, HostThemeFill, HostThemeSnapshot,
+    MobileGatewayStoreData, MobileRole, PairReply, PairRequest, PairedDeviceRecord, PairingBundle,
+    PaneStreamOpen, PortTunnelOpen, PortTunnelReply, PushEndpoint, StreamKind, ThemeStreamMsg,
+    ThemeStreamOpen, TranscriptStreamOpen,
 };
-pub use client::{GatewayClient, GatewayConnection, GatewayControlClient};
+pub use client::{GatewayClient, GatewayConnection, GatewayControlClient, GatewayThemeStream};
 #[cfg(feature = "host")]
 pub use runtime::{
     GatewayRuntime, GatewayRuntimeStatus, is_desktop_recently_active, record_desktop_activity,

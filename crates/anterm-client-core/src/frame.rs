@@ -74,6 +74,20 @@ impl Default for PaletteRgba {
 }
 
 impl PaletteRgba {
+    /// Build an RGBA (`0xRRGGBBAA`) terminal palette from 24-bit `0x00RRGGBB` values.
+    pub fn from_rgb24(fg_rgb: u32, bg_rgb: u32, ansi16_rgb: &[u32; 16]) -> Self {
+        let pack = |rgb: u32| ((rgb & 0x00FF_FFFF) << 8) | 0xFF;
+        let mut ansi16 = [0u32; 16];
+        for (slot, &rgb) in ansi16.iter_mut().zip(ansi16_rgb.iter()) {
+            *slot = pack(rgb);
+        }
+        Self {
+            fg: pack(fg_rgb),
+            bg: pack(bg_rgb),
+            ansi16,
+        }
+    }
+
     pub fn resolve(&self, color: Color, default_rgba: u32) -> u32 {
         match color {
             Color::Spec(rgb) => rgba(rgb.r, rgb.g, rgb.b, 0xFF),

@@ -27,6 +27,10 @@ struct ActivePaneView: View {
         store.activePane ?? pane
     }
 
+    private var theme: MobileTheme {
+        store.theme
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             layerSwitcherBar
@@ -38,14 +42,14 @@ struct ActivePaneView: View {
                             .controlSize(.mini)
                         Text(store.connectionStatus)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(theme.warning)
                     } else {
                         Image(systemName: "wifi.exclamationmark")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(theme.warning)
                         Text(store.connectionStatus)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(theme.warning)
                         Spacer()
                         Button("Reconnect") {
                             Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
@@ -60,7 +64,7 @@ struct ActivePaneView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.orange.opacity(0.12))
+                .background(theme.warning.opacity(theme.isDark ? 0.14 : 0.10))
             }
 
             ZStack {
@@ -90,7 +94,9 @@ struct ActivePaneView: View {
             composerBar
             adaptiveKeyboardAccessoryBar
         }
-        .background(Color(red: 0.06, green: 0.07, blue: 0.09).ignoresSafeArea())
+        .foregroundStyle(theme.foreground)
+        .background(theme.canvasBackground.ignoresSafeArea())
+        .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
         .navigationTitle(livePane.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -130,7 +136,7 @@ struct ActivePaneView: View {
                                 : "rectangle.compress.vertical"
                         )
                     }
-                    .tint(store.hasSizeLease ? .orange : .accentColor)
+                    .tint(store.hasSizeLease ? theme.warning : theme.accent)
                     .accessibilityLabel(store.hasSizeLease ? "Release Width" : "Fit Phone")
                 }
             }
@@ -156,6 +162,9 @@ struct ActivePaneView: View {
                         appendCommentDraft(snippet)
                     }
                 )
+                .environmentObject(store)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.accent)
             }
         }
         .sheet(isPresented: $showRepoDiffSheet) {
@@ -167,6 +176,8 @@ struct ActivePaneView: View {
                     }
                 )
                 .environmentObject(store)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.accent)
             }
         }
         .sheet(isPresented: $showFileBrowserSheet) {
@@ -182,6 +193,8 @@ struct ActivePaneView: View {
                     promptDraft.append(formatted + " ")
                 }
                 .environmentObject(store)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.accent)
             }
         }
         .sheet(isPresented: Binding(
@@ -192,6 +205,8 @@ struct ActivePaneView: View {
                 WebPreviewSheet(url: url) {
                     store.stopPreview()
                 }
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.accent)
             }
         }
     }
@@ -268,13 +283,18 @@ struct ActivePaneView: View {
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(.orange.opacity(0.22), in: Capsule())
-                    .foregroundStyle(.orange)
+                    .background(theme.warning.opacity(0.22), in: Capsule())
+                    .foregroundStyle(theme.warning)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.04))
+        .background(theme.barBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.divider)
+                .frame(height: 0.5)
+        }
     }
 
     // MARK: - Layer 1: Native Agent Transcript Stream (0% PC PTY impact)
@@ -287,19 +307,19 @@ struct ActivePaneView: View {
                         VStack(spacing: 8) {
                             Image(systemName: "sparkles")
                                 .font(.title2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.mutedForeground)
                             Text("Waiting for agent transcript...")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.mutedForeground)
                             Text("Zero interference with desktop PTY layout.")
                                 .font(.caption)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(theme.mutedForeground.opacity(0.75))
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.top, 48)
                     } else {
                         ForEach(store.transcriptEntries, id: \.seq) { entry in
-                            TranscriptEntryCard(entry: entry) {
+                            TranscriptEntryCard(entry: entry, theme: theme) {
                                 selectedDiffEntry = entry
                                 showTranscriptDiffSheet = true
                             }
@@ -393,11 +413,12 @@ struct ActivePaneView: View {
                     } label: {
                         Label("Latest", systemImage: "arrow.down")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.foreground)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                            .background(theme.elevatedSurface.opacity(0.95), in: Capsule())
+                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                            .shadow(color: theme.shadowColor, radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 14)
@@ -450,7 +471,7 @@ struct ActivePaneView: View {
 
     private func reflowDividerColor(for line: FfiReflowLine) -> Color {
         guard let first = line.spans.first else {
-            return Color.white.opacity(0.14)
+            return theme.divider
         }
         return reflowRgbaColor(first.fgRgba, opacityScale: 0.35)
     }
@@ -459,7 +480,7 @@ struct ActivePaneView: View {
         if line.spans.isEmpty {
             var plain = AttributedString(line.text.isEmpty ? " " : line.text)
             plain.font = .system(size: 13, weight: .regular, design: .monospaced)
-            plain.foregroundColor = Color(red: 0.90, green: 0.93, blue: 0.95, opacity: 0.94)
+            plain.foregroundColor = theme.foreground.opacity(0.94)
             return plain
         }
 
@@ -517,13 +538,14 @@ struct ActivePaneView: View {
                         .font(.caption2)
                     Spacer()
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.mutedForeground)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(0.03))
+                .background(theme.barBackground)
             }
             MetalTerminalView(
                 frameBytes: store.metalFrameBytes,
+                theme: theme,
                 onScroll: { delta in
                     store.scrollActivePane(delta: delta)
                 }
@@ -567,7 +589,10 @@ struct ActivePaneView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.orange.opacity(0.10))
+        .background(theme.warning.opacity(theme.isDark ? 0.12 : 0.10))
+        .overlay(alignment: .top) {
+            Rectangle().fill(theme.warning.opacity(0.28)).frame(height: 0.5)
+        }
     }
 
     private var mentionSuggestionStrip: some View {
@@ -579,9 +604,13 @@ struct ActivePaneView: View {
                     } label: {
                         Label(hit.name, systemImage: hit.isDir ? "folder" : "doc.text")
                             .font(.caption)
+                            .foregroundStyle(theme.accent)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                            .background(
+                                theme.accent.opacity(theme.isDark ? 0.18 : 0.13),
+                                in: Capsule()
+                            )
                     }
                     .buttonStyle(.plain)
                 }
@@ -589,7 +618,7 @@ struct ActivePaneView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
-        .background(Color.white.opacity(0.03))
+        .background(theme.barBackground)
     }
 
     private var attachmentChipStrip: some View {
@@ -610,13 +639,14 @@ struct ActivePaneView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                    .background(theme.subtleSurface, in: Capsule())
+                    .overlay(Capsule().stroke(theme.border.opacity(0.45), lineWidth: 1))
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
         }
-        .background(Color.white.opacity(0.03))
+        .background(theme.barBackground)
     }
 
     private var composerBar: some View {
@@ -629,7 +659,7 @@ struct ActivePaneView: View {
                 } else {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 24))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.mutedForeground)
                 }
             }
             .disabled(isUploadingAttachment)
@@ -639,7 +669,11 @@ struct ActivePaneView: View {
                 .lineLimit(1...5)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+                .background(theme.subtleSurface, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(theme.border.opacity(0.5), lineWidth: 1)
+                )
                 .font(.subheadline)
 
             Button {
@@ -666,7 +700,10 @@ struct ActivePaneView: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 6)
-        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+        .background(theme.barBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(theme.divider).frame(height: 0.5)
+        }
     }
 
     private var adaptiveKeyboardAccessoryBar: some View {
@@ -690,13 +727,13 @@ struct ActivePaneView: View {
             if composerFocused {
                 Divider()
                     .frame(height: 18)
-                    .overlay(Color.white.opacity(0.14))
+                    .overlay(theme.divider)
                 Button {
                     dismissKeyboard()
                 } label: {
                     Image(systemName: "keyboard.chevron.compact.down")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.mutedForeground)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                 }
@@ -704,7 +741,7 @@ struct ActivePaneView: View {
                 .accessibilityLabel("Dismiss Keyboard")
             }
         }
-        .background(Color(red: 0.07, green: 0.08, blue: 0.10))
+        .background(theme.accessoryBarBackground)
     }
 
     private func dismissKeyboard() {
@@ -723,8 +760,12 @@ struct ActivePaneView: View {
                 .font(.system(.caption, design: .monospaced).weight(.medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
-                .foregroundStyle(.primary)
+                .background(theme.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(theme.border.opacity(0.45), lineWidth: 1)
+                )
+                .foregroundStyle(theme.foreground)
         }
         .buttonStyle(.plain)
     }
@@ -732,6 +773,7 @@ struct ActivePaneView: View {
 
 private struct TranscriptEntryCard: View {
     let entry: FfiTranscriptEntry
+    let theme: MobileTheme
     let onOpenDiff: () -> Void
 
     @State private var expanded: Bool = false
@@ -743,8 +785,16 @@ private struct TranscriptEntryCard: View {
                 Spacer(minLength: 32)
                 Text(entry.body)
                     .font(.subheadline)
+                    .foregroundStyle(theme.foreground)
                     .padding(12)
-                    .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 14))
+                    .background(
+                        theme.accent.opacity(theme.isDark ? 0.22 : 0.15),
+                        in: RoundedRectangle(cornerRadius: 14)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(theme.accent.opacity(0.32), lineWidth: 1)
+                    )
             }
 
         case .assistantMarkdown:
@@ -761,63 +811,78 @@ private struct TranscriptEntryCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(theme.border.opacity(0.45), lineWidth: 1)
+            )
 
         case .thinking:
             DisclosureGroup(isExpanded: $expanded) {
                 Text(entry.body)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.mutedForeground)
                     .padding(.top, 4)
             } label: {
                 Label("Thinking", systemImage: "brain")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.mutedForeground)
             }
             .padding(10)
-            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+            .background(theme.nestedCardBackground, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(theme.border.opacity(0.35), lineWidth: 1)
+            )
 
         case .toolCall, .toolResult:
             DisclosureGroup(isExpanded: $expanded) {
                 Text(entry.body)
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(entry.isError ? .red : .secondary)
+                    .foregroundStyle(entry.isError ? theme.danger : theme.mutedForeground)
                     .padding(.top, 4)
                     .textSelection(.enabled)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: entry.isError ? "xmark.octagon.fill" : "wrench.and.screwdriver")
-                        .foregroundStyle(entry.isError ? .red : .accentColor)
+                        .foregroundStyle(entry.isError ? theme.danger : theme.accent)
                     Text(entry.title.isEmpty ? (entry.toolName ?? "Tool") : entry.title)
                         .font(.caption.weight(.semibold))
                 }
             }
             .padding(10)
-            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(theme.border.opacity(0.4), lineWidth: 1)
+            )
 
         case .editDiff:
             Button(action: onOpenDiff) {
                 HStack {
                     Image(systemName: "doc.text.magnifyingglass")
-                        .foregroundStyle(.green)
+                        .foregroundStyle(theme.success)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.filePath ?? entry.title)
                             .font(.system(.caption, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(theme.foreground)
                         Text("Tap to inspect inline diff")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.mutedForeground)
                     }
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(theme.mutedForeground.opacity(0.7))
                 }
                 .padding(11)
-                .background(.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                .background(
+                    theme.success.opacity(theme.isDark ? 0.10 : 0.08),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .stroke(.green.opacity(0.28), lineWidth: 1)
+                        .stroke(theme.success.opacity(0.30), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -825,7 +890,7 @@ private struct TranscriptEntryCard: View {
         case .systemNotice:
             Text(entry.body)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.mutedForeground)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 4)
         }

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anterm_client_core::HeadlessTerminal;
@@ -14,26 +14,38 @@ use anterm_gateway::client::{
     GatewayClient, GatewayConnection, GatewayControlClient, GatewayPaneStream,
 };
 use anterm_gateway::{
-    MobileRole, PairRequest, PairingBundle, PaneStreamOpen, PortTunnelOpen, TranscriptStreamOpen,
+    HostThemeSnapshot, MobileRole, PairRequest, PairingBundle, PaneStreamOpen, PortTunnelOpen,
+    ThemeStreamOpen, TranscriptStreamOpen,
 };
 use anterm_protocol::cli_agent::AgentStatus;
 use anterm_protocol::pane::{ClientMsg, LeaseRequest, WinSize};
 use anterm_protocol::util::{unix_now, write_atomic_private};
 use iroh::SecretKey;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::types::{
-    FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiMobileRole,
-    FfiPairedHost, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiReflowSpan, FfiRemoteRoute,
-    FfiTabSummary, FfiTranscriptBatch, FfiTranscriptEntry, FfiWorkspaceEvent,
-    FfiWorkspaceEventKind, FfiWorkspaceSnapshot, MobileError, approval_bytes, parse_cli_agent,
+    FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiHostTheme,
+    FfiMobileRole, FfiPairedHost, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiReflowSpan,
+    FfiRemoteRoute, FfiTabSummary, FfiTranscriptBatch, FfiTranscriptEntry, FfiWorkspaceEvent,
+    FfiWorkspaceEventKind, FfiWorkspaceSnapshot, MobileError, approval_bytes,
+    host_theme_to_palette, parse_cli_agent,
 };
 
 const DEVICE_KEY_FILE: &str = "mobile_device.key";
 const DEVICE_NAME_FILE: &str = "mobile_device_name.txt";
 const PAIRED_HOSTS_FILE: &str = "paired_hosts.json";
+const HOST_THEMES_FILE: &str = "host_themes.json";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedHostThemes {
+    #[serde(default)]
+    last_active_host_id: Option<String>,
+    #[serde(default)]
+    by_host: HashMap<String, HostThemeSnapshot>,
+}
 
 /// Root mobile client owned by the iOS app process.
 #[derive(uniffi::Object)]
@@ -43,6 +55,7 @@ pub struct MobileClient {
     secret_key: SecretKey,
     rt: Arc<tokio::runtime::Runtime>,
     hosts: Mutex<Vec<FfiPairedHost>>,
+    theme_cache: Arc<Mutex<CachedHostThemes>>,
 }
 
 #[uniffi::export]
@@ -55,6 +68,7 @@ impl MobileClient {
         std::fs::create_dir_all(&dir)?;
         let secret_key = load_or_create_device_key(&dir)?;
         let hosts = load_paired_hosts(&dir).unwrap_or_default();
+        let theme_cache = load_host_themes(&dir).unwrap_or_default();
         let saved_name = std::fs::read_to_string(dir.join(DEVICE_NAME_FILE))
             .ok()
             .map(|s| s.trim().to_string())
@@ -79,6 +93,7 @@ impl MobileClient {
             secret_key,
             rt: Arc::new(rt),
             hosts: Mutex::new(hosts),
+            theme_cache: Arc::new(Mutex::new(theme_cache)),
         }))
     }
 
@@ -144,7 +159,36 @@ impl MobileClient {
         let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|h| h.host_node_id != host_node_id);
         save_paired_hosts(&self.storage_dir, &guard)?;
+        drop(guard);
+
+        let mut cache = self.theme_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = cache.by_host.remove(&host_node_id).is_some()
+            || cache.last_active_host_id.as_deref() == Some(host_node_id.as_str());
+        if cache.last_active_host_id.as_deref() == Some(host_node_id.as_str()) {
+            cache.last_active_host_id = None;
+        }
+        if changed {
+            let _ = save_host_themes(&self.storage_dir, &cache);
+        }
         Ok(())
+    }
+
+    /// Return the most recently synced PC desktop theme cached on this device so
+    /// the mobile UI launches directly in the PC's theme before reconnecting.
+    pub fn last_synced_theme(&self) -> Option<FfiHostTheme> {
+        let cache = self.theme_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = cache.last_active_host_id.as_deref()
+            && let Some(snap) = cache.by_host.get(id)
+        {
+            return Some(FfiHostTheme::from(snap));
+        }
+        cache.by_host.values().next().map(FfiHostTheme::from)
+    }
+
+    /// Return the last cached desktop theme for a specific paired host.
+    pub fn cached_theme_for_host(&self, host_node_id: String) -> Option<FfiHostTheme> {
+        let cache = self.theme_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.by_host.get(&host_node_id).map(FfiHostTheme::from)
     }
 
     /// Pair with a desktop/server host by scanning or pasting its
@@ -223,6 +267,30 @@ impl MobileClient {
             Ok::<_, anyhow::Error>((client, conn))
         })?;
 
+        let cached_for_host = self
+            .theme_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_host
+            .get(&host.host_node_id)
+            .cloned();
+        let current_theme = Arc::new(Mutex::new(cached_for_host.clone()));
+        let open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (theme_ev_tx, theme_ev_rx) = mpsc::unbounded_channel::<()>();
+
+        let theme_task = spawn_host_theme_sync(
+            &self.rt,
+            conn.clone(),
+            host.host_node_id.clone(),
+            self.storage_dir.clone(),
+            Arc::clone(&self.theme_cache),
+            Arc::clone(&current_theme),
+            Arc::clone(&open_panes),
+            theme_ev_tx.clone(),
+            cached_for_host.map(|t| t.id),
+        );
+
         Ok(Arc::new(MobileHostSession {
             host,
             device_name: self.device_name(),
@@ -231,6 +299,11 @@ impl MobileClient {
             conn,
             control: Mutex::new(None),
             connected: AtomicBool::new(true),
+            current_theme,
+            open_panes,
+            _theme_ev_tx: theme_ev_tx,
+            theme_ev_rx: Arc::new(tokio::sync::Mutex::new(theme_ev_rx)),
+            theme_task: Mutex::new(Some(theme_task)),
         }))
     }
 }
@@ -245,6 +318,13 @@ pub struct MobileHostSession {
     conn: GatewayConnection,
     control: Mutex<Option<Arc<GatewayControlClient>>>,
     connected: AtomicBool,
+    current_theme: Arc<Mutex<Option<HostThemeSnapshot>>>,
+    open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>>,
+    /// Retained so `theme_ev_rx` never yields `None` when connected to older
+    /// desktop hosts that do not support `StreamKind::Theme`.
+    _theme_ev_tx: mpsc::UnboundedSender<()>,
+    theme_ev_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>>,
+    theme_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl MobileHostSession {
@@ -317,6 +397,15 @@ impl MobileHostSession {
 
     pub fn role(&self) -> FfiMobileRole {
         self.host.role
+    }
+
+    /// Return the latest desktop theme synced from this connected host (if any).
+    pub fn current_theme(&self) -> Option<FfiHostTheme> {
+        self.current_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(FfiHostTheme::from)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -410,7 +499,8 @@ impl MobileHostSession {
     }
 
     /// Wait up to `timeout_ms` for the next live desktop control event
-    /// (`Layout`, `LayoutResync`, `AgentStatus`, `PaneExited`, or `Disconnected`).
+    /// (`Layout`, `LayoutResync`, `AgentStatus`, `PaneExited`, `ThemeChanged`,
+    /// or `Disconnected`).
     pub fn poll_workspace_event(&self, timeout_ms: u64) -> Option<FfiWorkspaceEvent> {
         if !self.is_connected() {
             return Some(FfiWorkspaceEvent {
@@ -420,6 +510,24 @@ impl MobileHostSession {
                     .conn
                     .close_reason()
                     .or_else(|| Some("connection closed".into())),
+            });
+        }
+        // Surface any pending live desktop theme change immediately before
+        // blocking on the control stream.
+        if let Ok(mut rx) = self.theme_ev_rx.try_lock()
+            && rx.try_recv().is_ok()
+        {
+            while rx.try_recv().is_ok() {}
+            let theme_id = self
+                .current_theme
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|t| t.id.clone());
+            return Some(FfiWorkspaceEvent {
+                kind: FfiWorkspaceEventKind::ThemeChanged,
+                pane_id: None,
+                detail: theme_id,
             });
         }
         let ctrl = match self.ensure_control() {
@@ -433,10 +541,39 @@ impl MobileHostSession {
                 });
             }
         };
+        enum PollOutcome {
+            Theme,
+            Control(Option<ControlEvent>),
+        }
+        let theme_ev_rx = Arc::clone(&self.theme_ev_rx);
         match self.rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), ctrl.next_event()).await
+            let mut rx = theme_ev_rx.lock().await;
+            tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                tokio::select! {
+                    biased;
+                    Some(()) = rx.recv() => {
+                        while rx.try_recv().is_ok() {}
+                        PollOutcome::Theme
+                    }
+                    ev = ctrl.next_event() => PollOutcome::Control(ev),
+                }
+            })
+            .await
         }) {
-            Ok(Some(ev)) => match ev {
+            Ok(PollOutcome::Theme) => {
+                let theme_id = self
+                    .current_theme
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|t| t.id.clone());
+                Some(FfiWorkspaceEvent {
+                    kind: FfiWorkspaceEventKind::ThemeChanged,
+                    pane_id: None,
+                    detail: theme_id,
+                })
+            }
+            Ok(PollOutcome::Control(Some(ev))) => match ev {
                 ControlEvent::Layout { .. } | ControlEvent::LayoutResync => {
                     Some(FfiWorkspaceEvent {
                         kind: FfiWorkspaceEventKind::LayoutChanged,
@@ -456,7 +593,7 @@ impl MobileHostSession {
                 }),
                 _ => None,
             },
-            Ok(None) => {
+            Ok(PollOutcome::Control(None)) => {
                 // Control event stream closed cleanly or due to dead QUIC connection.
                 self.connected.store(false, Ordering::Relaxed);
                 *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -698,7 +835,21 @@ impl MobileHostSession {
             .await
         })?;
 
-        let term = Arc::new(Mutex::new(HeadlessTerminal::new(100, 30)));
+        let mut headless = HeadlessTerminal::new(100, 30);
+        if let Some(theme) = self
+            .current_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            headless.set_palette(host_theme_to_palette(theme));
+        }
+        let term = Arc::new(Mutex::new(headless));
+        {
+            let mut panes = self.open_panes.lock().unwrap_or_else(|e| e.into_inner());
+            panes.retain(|w| w.strong_count() > 0);
+            panes.push(Arc::downgrade(&term));
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -831,6 +982,14 @@ impl MobileHostSession {
 
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        if let Some(handle) = self
+            .theme_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         if let Some(ctrl) = self.control.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = self.rt.spawn(async move {
                 ctrl.close().await;
@@ -1087,6 +1246,81 @@ fn save_paired_hosts(dir: &Path, hosts: &[FfiPairedHost]) -> Result<(), MobileEr
         .map_err(|e| MobileError::msg(format!("failed to serialize hosts: {e}")))?;
     write_atomic_private(&dir.join(PAIRED_HOSTS_FILE), &json)?;
     Ok(())
+}
+
+fn load_host_themes(dir: &Path) -> Option<CachedHostThemes> {
+    let raw = std::fs::read_to_string(dir.join(HOST_THEMES_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_host_themes(dir: &Path, cache: &CachedHostThemes) -> Result<(), MobileError> {
+    let json = serde_json::to_vec_pretty(cache)
+        .map_err(|e| MobileError::msg(format!("failed to serialize host themes: {e}")))?;
+    write_atomic_private(&dir.join(HOST_THEMES_FILE), &json)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_host_theme_sync(
+    rt: &tokio::runtime::Runtime,
+    conn: GatewayConnection,
+    host_node_id: String,
+    storage_dir: PathBuf,
+    theme_cache: Arc<Mutex<CachedHostThemes>>,
+    current_theme: Arc<Mutex<Option<HostThemeSnapshot>>>,
+    open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>>,
+    theme_ev_tx: mpsc::UnboundedSender<()>,
+    cached_theme_id: Option<String>,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn(async move {
+        let mut stream = match conn
+            .open_theme(ThemeStreamOpen { cached_theme_id })
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log::debug!("host theme stream unavailable: {e}");
+                return;
+            }
+        };
+
+        while let Ok(msg) = stream.next_update().await {
+            let Some(snap) = msg.theme else {
+                continue;
+            };
+            let palette = host_theme_to_palette(&snap);
+            let changed = {
+                let mut cur = current_theme.lock().unwrap_or_else(|e| e.into_inner());
+                let diff = cur.as_ref() != Some(&snap);
+                *cur = Some(snap.clone());
+                diff
+            };
+            {
+                let mut cache = theme_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let cache_dirty = cache.last_active_host_id.as_deref()
+                    != Some(host_node_id.as_str())
+                    || cache.by_host.get(&host_node_id) != Some(&snap);
+                if cache_dirty {
+                    cache.last_active_host_id = Some(host_node_id.clone());
+                    cache.by_host.insert(host_node_id.clone(), snap);
+                    let _ = save_host_themes(&storage_dir, &cache);
+                }
+            }
+            if changed {
+                let live_terms: Vec<Arc<Mutex<HeadlessTerminal>>> = {
+                    let mut panes = open_panes.lock().unwrap_or_else(|e| e.into_inner());
+                    panes.retain(|w| w.strong_count() > 0);
+                    panes.iter().filter_map(Weak::upgrade).collect()
+                };
+                for term in live_terms {
+                    term.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_palette(palette.clone());
+                }
+                let _ = theme_ev_tx.send(());
+            }
+        }
+    })
 }
 
 fn build_workspace_snapshot(

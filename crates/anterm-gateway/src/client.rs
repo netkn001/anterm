@@ -16,7 +16,8 @@ use anterm_core::daemon::control::{
 };
 use anterm_protocol::gateway::{
     ControlStreamOpen, GATEWAY_ALPN, PairReply, PairRequest, PairingBundle, PaneStreamOpen,
-    PortTunnelOpen, PortTunnelReply, StreamKind, TranscriptStreamOpen,
+    PortTunnelOpen, PortTunnelReply, StreamKind, ThemeStreamMsg, ThemeStreamOpen,
+    TranscriptStreamOpen,
 };
 use anterm_protocol::pane::{ClientMsg, DaemonMsg, MAX_FRAME};
 use anterm_protocol::transcript::TranscriptBatch;
@@ -188,6 +189,19 @@ impl GatewayConnection {
         Ok(GatewayTranscriptStream { recv })
     }
 
+    /// Open a live desktop theme stream (`StreamKind::Theme`).
+    pub async fn open_theme(&self, open: ThemeStreamOpen) -> anyhow::Result<GatewayThemeStream> {
+        let (mut send, recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| anyhow::anyhow!("theme stream open failed: {e}"))?;
+        wire::write_stream_kind(&mut send, StreamKind::Theme).await?;
+        wire::write_json_msg(&mut send, &open).await?;
+        let _ = send.finish();
+        Ok(GatewayThemeStream { recv })
+    }
+
     /// Open a localhost dev-server TCP tunnel (`StreamKind::PortTunnel`).
     pub async fn open_port_tunnel(
         &self,
@@ -251,6 +265,18 @@ impl GatewayTranscriptStream {
     pub async fn next_batch(&mut self) -> anyhow::Result<TranscriptBatch> {
         let batch: TranscriptBatch = wire::read_json_msg(&mut self.recv).await?;
         Ok(batch)
+    }
+}
+
+/// Async stream of live host desktop [`ThemeStreamMsg`] updates.
+pub struct GatewayThemeStream {
+    recv: RecvStream,
+}
+
+impl GatewayThemeStream {
+    pub async fn next_update(&mut self) -> anyhow::Result<ThemeStreamMsg> {
+        let msg: ThemeStreamMsg = wire::read_json_msg(&mut self.recv).await?;
+        Ok(msg)
     }
 }
 

@@ -15,8 +15,9 @@ use anterm_core::client::PaneClient;
 use anterm_core::daemon::protocol::{ClientMsg, DaemonMsg, PROTOCOL_VERSION, WinSize};
 use anterm_protocol::cli_agent::CLIAgent;
 use anterm_protocol::gateway::{
-    ControlStreamOpen, GATEWAY_ALPN, MobileRole, PairReply, PairRequest, PairingBundle,
-    PaneStreamOpen, PortTunnelOpen, PortTunnelReply, StreamKind, TranscriptStreamOpen,
+    ControlStreamOpen, GATEWAY_ALPN, HostThemeSnapshot, MobileRole, PairReply, PairRequest,
+    PairingBundle, PaneStreamOpen, PortTunnelOpen, PortTunnelReply, StreamKind, ThemeStreamMsg,
+    ThemeStreamOpen, TranscriptStreamOpen,
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, TransportAddr};
@@ -51,6 +52,18 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
     /// Return the set of localhost TCP ports allowed for `PortTunnel` preview.
     fn allowed_preview_ports(&self, pane_id: Option<u64>) -> HashSet<u16>;
+
+    /// Return the desktop host's current resolved theme snapshot, if available.
+    fn host_theme(&self) -> Option<HostThemeSnapshot> {
+        None
+    }
+
+    /// Optional live watch receiver for instant in-process desktop theme updates.
+    fn subscribe_host_theme(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<HostThemeSnapshot>>> {
+        None
+    }
 }
 
 /// Production backend bridging into the local `anterm-server` Unix/TCP sockets.
@@ -148,6 +161,16 @@ impl GatewayBackend for LocalDaemonBackend {
             }
         }
         ports
+    }
+
+    fn host_theme(&self) -> Option<HostThemeSnapshot> {
+        anterm_core::machine::host_theme()
+    }
+
+    fn subscribe_host_theme(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<HostThemeSnapshot>>> {
+        Some(anterm_core::machine::subscribe_host_theme())
     }
 }
 
@@ -306,6 +329,7 @@ async fn dispatch_stream(
         StreamKind::Pane => handle_pane_stream(role, device_name, send, recv, backend).await,
         StreamKind::PortTunnel => handle_port_tunnel(role, send, recv, backend).await,
         StreamKind::Transcript => handle_transcript_stream(send, recv, backend).await,
+        StreamKind::Theme => handle_theme_stream(send, recv, backend).await,
         StreamKind::Pair => unreachable!(),
     }
 }
@@ -487,6 +511,64 @@ async fn handle_transcript_stream(
         if batch.reset || !batch.entries.is_empty() {
             cursor = batch.next_seq;
             if wire::write_json_msg(&mut send, &batch).await.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_theme_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    backend: &Arc<dyn GatewayBackend>,
+) -> anyhow::Result<()> {
+    let _open: ThemeStreamOpen = wire::read_json_msg(&mut recv).await?;
+    let mut rx = backend.subscribe_host_theme();
+    let mut last_sent = backend.host_theme();
+    wire::write_json_msg(
+        &mut send,
+        &ThemeStreamMsg {
+            theme: last_sent.clone(),
+        },
+    )
+    .await?;
+
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+
+    loop {
+        let next = match rx.as_mut() {
+            Some(watch_rx) => {
+                tokio::select! {
+                    _ = send.stopped() => break,
+                    changed = watch_rx.changed() => {
+                        match changed {
+                            Ok(()) => watch_rx
+                                .borrow_and_update()
+                                .clone()
+                                .or_else(|| backend.host_theme()),
+                            Err(_) => break,
+                        }
+                    }
+                    _ = poll.tick() => backend.host_theme(),
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = send.stopped() => break,
+                    _ = poll.tick() => backend.host_theme(),
+                }
+            }
+        };
+
+        if next != last_sent {
+            last_sent = next.clone();
+            if wire::write_json_msg(&mut send, &ThemeStreamMsg { theme: next })
+                .await
+                .is_err()
+            {
                 break;
             }
         }

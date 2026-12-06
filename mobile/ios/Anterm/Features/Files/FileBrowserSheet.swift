@@ -16,6 +16,10 @@ struct FileBrowserSheet: View {
     @State private var isLoading: Bool = false
     @State private var errorText: String?
 
+    private var theme: MobileTheme {
+        store.theme
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -25,7 +29,9 @@ struct FileBrowserSheet: View {
                     directoryListView
                 }
             }
-            .background(Color(red: 0.06, green: 0.07, blue: 0.09).ignoresSafeArea())
+            .foregroundStyle(theme.foreground)
+            .background(theme.canvasBackground.ignoresSafeArea())
+            .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
             .navigationTitle(
                 previewFile?.name ?? ((currentPath as NSString).lastPathComponent.isEmpty ? rootPath : (currentPath as NSString).lastPathComponent)
             )
@@ -67,10 +73,12 @@ struct FileBrowserSheet: View {
             if let errorText {
                 Text(errorText)
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(theme.warning)
+                    .listRowBackground(theme.cardBackground)
             }
             if isLoading {
                 ProgressView()
+                    .listRowBackground(theme.cardBackground)
             } else {
                 ForEach(entries, id: \.path) { entry in
                     Button {
@@ -82,10 +90,10 @@ struct FileBrowserSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: entry.isDir ? "folder.fill" : "doc.text")
-                                .foregroundStyle(entry.isDir ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(entry.isDir ? theme.accent : theme.mutedForeground)
                             Text(entry.name)
                                 .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(entry.ignored ? .secondary : .primary)
+                                .foregroundStyle(entry.ignored ? theme.mutedForeground : theme.foreground)
                             Spacer()
                             if !entry.isDir {
                                 Button("@") {
@@ -99,6 +107,8 @@ struct FileBrowserSheet: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(theme.cardBackground)
+                    .listRowSeparatorTint(theme.divider)
                 }
             }
         }

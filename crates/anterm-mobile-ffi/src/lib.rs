@@ -19,11 +19,11 @@ pub use session::{
     MobileTranscriptSession,
 };
 pub use types::{
-    FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiMobileRole,
-    FfiPairedHost, FfiPairingInfo, FfiPaneSummary, FfiQuickApproval, FfiReflowLine, FfiReflowSpan,
-    FfiRemoteRoute, FfiTabSummary, FfiTranscriptBatch, FfiTranscriptEntry,
-    FfiTranscriptEntryKind, FfiWorkspaceEvent, FfiWorkspaceEventKind, FfiWorkspaceSnapshot,
-    MobileError,
+    FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiHostTheme,
+    FfiMobileRole, FfiPairedHost, FfiPairingInfo, FfiPaneSummary, FfiQuickApproval, FfiReflowLine,
+    FfiReflowSpan, FfiRemoteRoute, FfiTabSummary, FfiThemeFillKind, FfiTranscriptBatch,
+    FfiTranscriptEntry, FfiTranscriptEntryKind, FfiWorkspaceEvent, FfiWorkspaceEventKind,
+    FfiWorkspaceSnapshot, MobileError,
 };
 
 /// Parse an `anterm://pair/v1?...` QR code URI without performing any network I/O.
@@ -540,5 +540,187 @@ mod tests {
         );
         assert_eq!(ev.kind, FfiWorkspaceEventKind::Disconnected);
         session.disconnect();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_session_follows_live_desktop_theme_updates_and_persists_cache() {
+        use anterm_core::host::local::LocalHost;
+        use anterm_core::host::server::{Services, serve_with};
+        use anterm_core::machine::MachineStore;
+        use anterm_gateway::{HostThemeFill, HostThemeSnapshot};
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let mobile_dir = tempfile::tempdir().unwrap();
+        let machine_store = Arc::new(MachineStore::open(host_dir.path().join("machine.json")));
+
+        let dark_theme = HostThemeSnapshot {
+            id: "verdant_dark".into(),
+            name: "Verdant Dark".into(),
+            dark: true,
+            background_fill: HostThemeFill::Vertical {
+                top_rgb: 0x252d31,
+                bottom_rgb: 0x1f2e28,
+            },
+            background_rgb: 0x252d31,
+            foreground_rgb: 0xe6efe9,
+            muted_foreground_rgb: 0x8ea398,
+            surface_rgb: 0x2d373a,
+            elevated_surface_rgb: 0x2d373a,
+            subtle_surface_rgb: 0x343e41,
+            border_rgb: 0x3e4b4d,
+            divider_rgb: 0x354144,
+            accent_rgb: 0x52cf7c,
+            on_accent_rgb: 0x121418,
+            selection_rgb: 0x2f4b40,
+            caret_rgb: 0x76e39b,
+            danger_rgb: 0xf47888,
+            warning_rgb: 0xf0ca6e,
+            success_rgb: 0x52cf7c,
+            info_rgb: 0x6ab6f7,
+            ansi16_rgb: [0x52cf7c; 16],
+        };
+        let light_theme = HostThemeSnapshot {
+            id: "verdant".into(),
+            name: "Verdant Light".into(),
+            dark: false,
+            background_fill: HostThemeFill::Vertical {
+                top_rgb: 0xfffef7,
+                bottom_rgb: 0xeefbf2,
+            },
+            background_rgb: 0xfffef7,
+            foreground_rgb: 0x24362a,
+            muted_foreground_rgb: 0x556b5d,
+            surface_rgb: 0xf1f9f3,
+            elevated_surface_rgb: 0xffffff,
+            subtle_surface_rgb: 0xe8f2ea,
+            border_rgb: 0xc8dccf,
+            divider_rgb: 0xd8e8dd,
+            accent_rgb: 0x269e4a,
+            on_accent_rgb: 0xffffff,
+            selection_rgb: 0xd5f2de,
+            caret_rgb: 0x269e4a,
+            danger_rgb: 0xc43c43,
+            warning_rgb: 0xb2741c,
+            success_rgb: 0x2d8650,
+            info_rgb: 0x269e4a,
+            ansi16_rgb: [0x269e4a; 16],
+        };
+
+        let (theme_tx, _theme_rx) = tokio::sync::watch::channel(Some(dark_theme.clone()));
+
+        struct ThemeBackend {
+            services: Services,
+            theme_tx: tokio::sync::watch::Sender<Option<HostThemeSnapshot>>,
+        }
+        impl GatewayBackend for ThemeBackend {
+            fn host_name(&self) -> String {
+                "theme-mac".into()
+            }
+            fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                let (c, s) = std::os::unix::net::UnixStream::pair()?;
+                let services = self.services.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_with(s, LocalHost::shared(), services);
+                });
+                Ok(c)
+            }
+            fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "mock"))
+            }
+            fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+                None
+            }
+            fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+                HashSet::new()
+            }
+            fn host_theme(&self) -> Option<HostThemeSnapshot> {
+                self.theme_tx.borrow().clone()
+            }
+            fn subscribe_host_theme(
+                &self,
+            ) -> Option<tokio::sync::watch::Receiver<Option<HostThemeSnapshot>>> {
+                Some(self.theme_tx.subscribe())
+            }
+        }
+
+        let services = Services {
+            machine: Some(Arc::clone(&machine_store)),
+            attachments: Arc::new(Default::default()),
+            panes: None,
+        };
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (uri, server_holder) = host_rt.block_on(async {
+            let store = GatewayStore::open(host_dir.path().to_path_buf());
+            store
+                .update_config(|c| {
+                    c.enabled = true;
+                    c.lan_only = true;
+                })
+                .unwrap();
+            let backend = Arc::new(ThemeBackend {
+                services,
+                theme_tx: theme_tx.clone(),
+            });
+            let server = GatewayServer::start(store, backend).await.unwrap();
+            let bundle = server
+                .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+                .unwrap();
+            (bundle.to_uri(), Mutex::new(Some(server)))
+        });
+
+        let client = MobileClient::new(
+            mobile_dir.path().display().to_string(),
+            "iPhone 17 Pro".into(),
+        )
+        .unwrap();
+        assert!(client.last_synced_theme().is_none());
+
+        let paired = client.pair_with_uri(uri).unwrap();
+        let session = client.connect_host(paired.host_node_id.clone()).unwrap();
+
+        // 1. Initial theme arrives via ThemeChanged event.
+        let ev1 = session
+            .poll_workspace_event(3000)
+            .expect("initial theme event must arrive");
+        assert_eq!(ev1.kind, FfiWorkspaceEventKind::ThemeChanged);
+        let synced1 = session.current_theme().expect("current theme populated");
+        assert_eq!(synced1.id, "verdant_dark");
+        assert!(synced1.is_dark);
+        assert_eq!(synced1.fill_kind, FfiThemeFillKind::VerticalGradient);
+        assert_eq!(synced1.background_rgb, 0x252d31);
+        assert_eq!(synced1.background_end_rgb, 0x1f2e28);
+
+        // 2. Switch PC theme live -> mobile receives instant ThemeChanged event!
+        theme_tx.send(Some(light_theme)).unwrap();
+        let ev2 = session
+            .poll_workspace_event(3000)
+            .expect("live theme switch event must arrive");
+        assert_eq!(ev2.kind, FfiWorkspaceEventKind::ThemeChanged);
+        let synced2 = session.current_theme().expect("updated theme populated");
+        assert_eq!(synced2.id, "verdant");
+        assert!(!synced2.is_dark);
+        assert_eq!(synced2.background_rgb, 0xfffef7);
+        assert_eq!(synced2.background_end_rgb, 0xeefbf2);
+
+        session.disconnect();
+        if let Some(server) = server_holder.lock().unwrap().take() {
+            host_rt.block_on(server.shutdown());
+        }
+
+        // 3. Relaunch MobileClient from the same storage_dir -> remembers last PC theme!
+        let reloaded = MobileClient::new(
+            mobile_dir.path().display().to_string(),
+            "iPhone 17 Pro".into(),
+        )
+        .unwrap();
+        let cached = reloaded
+            .last_synced_theme()
+            .expect("cached PC theme should survive app restart");
+        assert_eq!(cached.id, "verdant");
+        assert!(!cached.is_dark);
     }
 }

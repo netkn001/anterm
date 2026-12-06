@@ -10,6 +10,10 @@ struct PairingView: View {
     @State private var isPairing: Bool = false
     @State private var showScanner: Bool = false
 
+    private var theme: MobileTheme {
+        store.theme
+    }
+
     private var preview: FfiPairingInfo? {
         let trimmed = uriText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -34,6 +38,7 @@ struct PairingView: View {
                         .autocorrectionDisabled()
                         .lineLimit(3...6)
                 }
+                .listRowBackground(theme.cardBackground)
 
                 if let info = preview {
                     Section("Host Preview") {
@@ -42,9 +47,10 @@ struct PairingView: View {
                         LabeledContent("Transport", value: info.relayUrl == nil ? "LAN Direct" : "P2P + Relay")
                         if info.isExpired {
                             Label("QR code has expired — generate a new one on Desktop.", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(theme.warning)
                         }
                     }
+                    .listRowBackground(theme.cardBackground)
                 }
 
                 Section {
@@ -60,14 +66,19 @@ struct PairingView: View {
                     LabeledContent("Node ID") {
                         Text(String(store.deviceNodeId.prefix(18)) + "...")
                             .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.mutedForeground)
                     }
                 } header: {
                     Text("This Device")
                 } footer: {
                     Text("Shown in Desktop Settings → Mobile so you can tell multiple phones/iPads apart.")
                 }
+                .listRowBackground(theme.cardBackground)
             }
+            .foregroundStyle(theme.foreground)
+            .scrollContentBackground(.hidden)
+            .background(theme.canvasBackground.ignoresSafeArea())
+            .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
             .onAppear {
                 deviceNameDraft = store.deviceName

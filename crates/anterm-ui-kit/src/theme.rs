@@ -610,7 +610,7 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     // OSC 11 background query before anterm's emulator can answer it. Derived
     // state, so it deliberately stays out of the user's `config.json`.
     anterm_core::machine::note_appearance(theme.dark);
-    apply_theme_preset(window, &theme, !follow, cx);
+    apply_theme_preset(window, &theme, !follow, true, cx);
 }
 
 /// Applies `preset_id` to live GPUI theme globals without touching `Config` or
@@ -618,13 +618,77 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
 /// and arrow-highlighted themes across open windows.
 pub fn apply_preset_preview(window: Option<&mut Window>, preset_id: &str, cx: &mut App) {
     let theme = presets::by_id(cx, preset_id);
-    apply_theme_preset(window, &theme, true, cx);
+    apply_theme_preset(window, &theme, true, false, cx);
+}
+
+/// Build the resolved desktop theme snapshot streamed to paired mobile clients.
+pub fn build_host_theme_snapshot(
+    theme: &presets::Theme,
+    legible_palette: bool,
+) -> anterm_protocol::gateway::HostThemeSnapshot {
+    let m = theme.neutrals();
+    let sem = theme.semantics();
+    let interaction = theme.interactions();
+    let active = theme.active_palette(legible_palette);
+    host_theme_snapshot_from_parts(theme, &m, &sem, &interaction, &active)
+}
+
+fn host_theme_snapshot_from_parts(
+    theme: &presets::Theme,
+    m: &presets::Neutrals,
+    sem: &presets::Semantics,
+    interaction: &presets::Interactions,
+    active: &crate::palette_colors::ActivePalette,
+) -> anterm_protocol::gateway::HostThemeSnapshot {
+    use anterm_protocol::gateway::{HostThemeFill, HostThemeSnapshot};
+
+    let mask = |c: u32| c & 0x00FF_FFFF;
+    let background_fill = match theme.background {
+        Fill::Solid(c) => HostThemeFill::Solid { rgb: mask(c) },
+        Fill::Vertical { top, bottom } => HostThemeFill::Vertical {
+            top_rgb: mask(top),
+            bottom_rgb: mask(bottom),
+        },
+        Fill::Horizontal { left, right } => HostThemeFill::Horizontal {
+            left_rgb: mask(left),
+            right_rgb: mask(right),
+        },
+    };
+    let mut ansi16_rgb = [0u32; 16];
+    for (i, c) in active.ansi16.iter().enumerate() {
+        ansi16_rgb[i] = ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32);
+    }
+
+    HostThemeSnapshot {
+        id: theme.id.clone(),
+        name: theme.name.clone(),
+        dark: theme.dark,
+        background_fill,
+        background_rgb: mask(m.background),
+        foreground_rgb: mask(m.foreground),
+        muted_foreground_rgb: mask(m.muted_foreground),
+        surface_rgb: mask(if theme.dark { m.popover } else { m.rail }),
+        elevated_surface_rgb: mask(m.popover),
+        subtle_surface_rgb: mask(m.secondary),
+        border_rgb: mask(m.border),
+        divider_rgb: mask(m.divider),
+        accent_rgb: mask(interaction.primary.fill),
+        on_accent_rgb: mask(interaction.primary.on_fill),
+        selection_rgb: mask(m.selection),
+        caret_rgb: mask(m.caret),
+        danger_rgb: mask(sem.danger.ink),
+        warning_rgb: mask(sem.warning.ink),
+        success_rgb: mask(sem.success.ink),
+        info_rgb: mask(sem.info.ink),
+        ansi16_rgb,
+    }
 }
 
 fn apply_theme_preset(
     mut window: Option<&mut Window>,
     theme: &presets::Theme,
     pin_native_appearance: bool,
+    publish_host_theme: bool,
     cx: &mut App,
 ) {
     let config = cx.global::<Config>();
@@ -648,6 +712,11 @@ fn apply_theme_preset(
     let sem = theme.semantics();
     let interaction = theme.interactions();
     let active = theme.active_palette(config.theme_legible_palette);
+
+    if publish_host_theme {
+        let snapshot = host_theme_snapshot_from_parts(theme, &m, &sem, &interaction, &active);
+        anterm_core::machine::note_host_theme(snapshot);
+    }
 
     let backdrop = config.window_backdrop;
     let ui_font_family = config.ui_font_family.clone();
@@ -1228,6 +1297,39 @@ mod tests {
             apply_theme(None, cx);
             assert_eq!(Theme::global(cx).background, tokyo_bg);
         });
+    }
+
+    #[test]
+    fn build_host_theme_snapshot_captures_gradient_light_and_dark_tokens() {
+        use anterm_protocol::gateway::HostThemeFill;
+
+        let builtins = crate::presets::builtins();
+        let verdant = builtins.iter().find(|t| t.id == "verdant").unwrap();
+        let light_snap = build_host_theme_snapshot(verdant, true);
+        assert_eq!(light_snap.id, "verdant");
+        assert_eq!(light_snap.name, "Verdant Light");
+        assert!(!light_snap.dark);
+        assert_eq!(
+            light_snap.background_fill,
+            HostThemeFill::Vertical {
+                top_rgb: 0xfffef7,
+                bottom_rgb: 0xeefbf2,
+            }
+        );
+        assert_eq!(light_snap.surface_rgb, 0xf1f9f3);
+        assert_eq!(light_snap.elevated_surface_rgb, 0xffffff);
+        assert_ne!(light_snap.accent_rgb, light_snap.on_accent_rgb);
+
+        let gh_dark = builtins.iter().find(|t| t.id == "github_dark").unwrap();
+        let dark_snap = build_host_theme_snapshot(gh_dark, true);
+        assert_eq!(dark_snap.id, "github_dark");
+        assert!(dark_snap.dark);
+        assert_eq!(
+            dark_snap.background_fill,
+            HostThemeFill::Solid { rgb: 0x0d1117 }
+        );
+        assert_eq!(dark_snap.surface_rgb, 0x161b22);
+        assert_eq!(dark_snap.elevated_surface_rgb, 0x161b22);
     }
 
     #[test]

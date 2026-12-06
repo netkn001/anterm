@@ -7,7 +7,11 @@ mod tests;
 
 pub use crate::util::unix_now;
 
-pub use appearance::{APPEARANCE_FILE, Appearance, appearance, appearance_path, note_appearance};
+pub use appearance::{
+    APPEARANCE_FILE, Appearance, HOST_THEME_FILE, appearance, appearance_path, host_theme,
+    host_theme_path, note_appearance, note_host_theme, read_host_theme, subscribe_host_theme,
+    write_host_theme,
+};
 pub use migration::{DATA_DIR_ENV, adopt_legacy_data_dir};
 pub use model::{
     AgentFacts, Axis, CLOSED_TAB_TTL, ClosedTab, LayoutDelta, MAX_CLOSED_TABS, MAX_PANES, Machine,

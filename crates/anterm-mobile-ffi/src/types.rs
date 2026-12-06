@@ -1,7 +1,8 @@
 //! Shared UniFFI value types and error definitions exported to Swift/Kotlin.
 
 use anterm_client_core::composer::QuickApprovalAction;
-use anterm_protocol::gateway::{MobileRole, PairingBundle};
+use anterm_client_core::frame::PaletteRgba;
+use anterm_protocol::gateway::{HostThemeFill, HostThemeSnapshot, MobileRole, PairingBundle};
 use anterm_protocol::transcript::{TranscriptBatch, TranscriptEntry, TranscriptEntryKind};
 use serde::{Deserialize, Serialize};
 
@@ -333,7 +334,86 @@ pub enum FfiWorkspaceEventKind {
     LayoutChanged,
     AgentStatusChanged,
     PaneExited,
+    ThemeChanged,
     Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum FfiThemeFillKind {
+    Solid,
+    VerticalGradient,
+    HorizontalGradient,
+}
+
+/// Complete resolved desktop theme tokens synced from PC over E2EE QUIC.
+/// Every RGB field uses packed 24-bit `0x00RRGGBB`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiHostTheme {
+    pub id: String,
+    pub name: String,
+    pub is_dark: bool,
+    pub fill_kind: FfiThemeFillKind,
+    pub background_rgb: u32,
+    pub background_end_rgb: u32,
+    pub foreground_rgb: u32,
+    pub muted_foreground_rgb: u32,
+    pub surface_rgb: u32,
+    pub elevated_surface_rgb: u32,
+    pub subtle_surface_rgb: u32,
+    pub border_rgb: u32,
+    pub divider_rgb: u32,
+    pub accent_rgb: u32,
+    pub on_accent_rgb: u32,
+    pub selection_rgb: u32,
+    pub caret_rgb: u32,
+    pub danger_rgb: u32,
+    pub warning_rgb: u32,
+    pub success_rgb: u32,
+    pub info_rgb: u32,
+    pub ansi16_rgb: Vec<u32>,
+}
+
+impl From<&HostThemeSnapshot> for FfiHostTheme {
+    fn from(snap: &HostThemeSnapshot) -> Self {
+        let (fill_kind, background_rgb, background_end_rgb) = match snap.background_fill {
+            HostThemeFill::Solid { rgb } => (FfiThemeFillKind::Solid, rgb, rgb),
+            HostThemeFill::Vertical {
+                top_rgb,
+                bottom_rgb,
+            } => (FfiThemeFillKind::VerticalGradient, top_rgb, bottom_rgb),
+            HostThemeFill::Horizontal { left_rgb, right_rgb } => {
+                (FfiThemeFillKind::HorizontalGradient, left_rgb, right_rgb)
+            }
+        };
+        Self {
+            id: snap.id.clone(),
+            name: snap.name.clone(),
+            is_dark: snap.dark,
+            fill_kind,
+            background_rgb,
+            background_end_rgb,
+            foreground_rgb: snap.foreground_rgb,
+            muted_foreground_rgb: snap.muted_foreground_rgb,
+            surface_rgb: snap.surface_rgb,
+            elevated_surface_rgb: snap.elevated_surface_rgb,
+            subtle_surface_rgb: snap.subtle_surface_rgb,
+            border_rgb: snap.border_rgb,
+            divider_rgb: snap.divider_rgb,
+            accent_rgb: snap.accent_rgb,
+            on_accent_rgb: snap.on_accent_rgb,
+            selection_rgb: snap.selection_rgb,
+            caret_rgb: snap.caret_rgb,
+            danger_rgb: snap.danger_rgb,
+            warning_rgb: snap.warning_rgb,
+            success_rgb: snap.success_rgb,
+            info_rgb: snap.info_rgb,
+            ansi16_rgb: snap.ansi16_rgb.to_vec(),
+        }
+    }
+}
+
+pub(crate) fn host_theme_to_palette(snap: &HostThemeSnapshot) -> PaletteRgba {
+    PaletteRgba::from_rgb24(snap.foreground_rgb, snap.background_rgb, &snap.ansi16_rgb)
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

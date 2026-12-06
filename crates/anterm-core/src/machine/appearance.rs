@@ -1,14 +1,22 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use anterm_protocol::gateway::HostThemeSnapshot;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use super::migration::data_dir;
 
 pub const APPEARANCE_FILE: &str = "appearance.json";
+pub const HOST_THEME_FILE: &str = "host_theme.json";
 
 pub fn appearance_path() -> io::Result<PathBuf> {
     Ok(data_dir()?.join(APPEARANCE_FILE))
+}
+
+pub fn host_theme_path() -> io::Result<PathBuf> {
+    Ok(data_dir()?.join(HOST_THEME_FILE))
 }
 
 /// The light/dark mode the GUI last applied, cached beside the machine tree.
@@ -73,6 +81,69 @@ pub(super) fn read_appearance(path: &Path) -> Appearance {
 
 pub(super) fn write_appearance(path: &Path, appearance: Appearance) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(&appearance).map_err(io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::config::write_atomic_private(path, &bytes)
+}
+
+static HOST_THEME_WATCH: OnceLock<watch::Sender<Option<HostThemeSnapshot>>> = OnceLock::new();
+
+fn host_theme_watch_tx() -> &'static watch::Sender<Option<HostThemeSnapshot>> {
+    HOST_THEME_WATCH.get_or_init(|| {
+        let (tx, _rx) = watch::channel(None);
+        tx
+    })
+}
+
+/// Subscribe to in-process live desktop theme updates published by
+/// [`note_host_theme`]. Used by the embedded mobile gateway for instant pushes.
+pub fn subscribe_host_theme() -> watch::Receiver<Option<HostThemeSnapshot>> {
+    host_theme_watch_tx().subscribe()
+}
+
+/// Return the host desktop's latest resolved theme snapshot, preferring the
+/// in-process live value (when running inside `anterm-app`) and falling back to
+/// `host_theme.json` on disk (for standalone `anterm-server gateway`).
+pub fn host_theme() -> Option<HostThemeSnapshot> {
+    if let Some(in_memory) = host_theme_watch_tx().borrow().clone() {
+        return Some(in_memory);
+    }
+    let path = host_theme_path().ok()?;
+    read_host_theme(&path)
+}
+
+/// Record the full resolved desktop theme snapshot just applied by the GUI.
+/// Broadcasts immediately to any in-process subscribers (e.g. embedded mobile
+/// gateway) and atomically updates `host_theme.json` on disk when changed.
+pub fn note_host_theme(snapshot: HostThemeSnapshot) {
+    let tx = host_theme_watch_tx();
+    let changed_in_mem = tx.borrow().as_ref() != Some(&snapshot);
+    if changed_in_mem {
+        let _ = tx.send(Some(snapshot.clone()));
+    }
+    let Ok(path) = host_theme_path() else { return };
+    if read_host_theme(&path).as_ref() == Some(&snapshot) && path.exists() {
+        return;
+    }
+    if let Err(e) = write_host_theme(&path, &snapshot) {
+        log::warn!("could not write {}: {e}", path.display());
+    }
+}
+
+pub fn read_host_theme(path: &Path) -> Option<HostThemeSnapshot> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<HostThemeSnapshot>(crate::config::strip_bom(&text)) {
+        Ok(theme) => Some(theme),
+        Err(e) => {
+            log::warn!("{} does not parse ({e}); ignoring host theme", path.display());
+            None
+        }
+    }
+}
+
+pub fn write_host_theme(path: &Path, theme: &HostThemeSnapshot) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(theme).map_err(io::Error::other)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
