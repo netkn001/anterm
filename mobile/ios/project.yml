@@ -27,16 +27,16 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.anterm.mobile
         PRODUCT_NAME: Anterm
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "0.3.0"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "4"
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
         OTHER_LDFLAGS: "$(inherited) -lc++ -lresolv"
     info:
       path: Anterm/Info.plist
       properties:
         CFBundleDisplayName: Anterm
-        CFBundleShortVersionString: "0.3.0"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "0.4.0"
+        CFBundleVersion: "4"
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

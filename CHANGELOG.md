@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- **Large-repository Git probing guard & manual SCM refresh**: added `git_auto_probe` (`auto` / `branch_only` / `off`) and `git_ignore_paths` settings, upfront `.git/index` size detection (`>= 10 MiB`), process-group deadlines with adaptive cooldown and two-strike hysteresis, concurrent probe deduplication, editor epoch-only SCM watching, and manual `Scan tracked` (`-uno`) / `Include untracked` (`-unormal`) controls in SCM, Info, and sidebar views.
+- **Multi-pane broadcast input**: broadcast keyboard input simultaneously across split panes in the active tab.
+- **Inactive pane opacity slider**: added a Settings control to dim unfocused split panes for clearer focus hierarchy.
+- **Verdant Light, Verdant Dark & Montserrat Dark themes**: added new built-in themes featuring sunlit gradient backdrops and rendered gradient swatches in the theme picker.
+
+### Fixed
+
+- **Terminal completion label truncation**: strip shared path prefixes and middle-elide long completion labels so filenames remain legible in the completion popup.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
@@ -48,7 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/netkn001/anterm/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/netkn001/anterm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/netkn001/anterm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/netkn001/anterm/releases/tag/v0.1.0
