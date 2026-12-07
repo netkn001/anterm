@@ -108,6 +108,7 @@ pub fn submit_plan(agent: CLIAgent, text: &str, bracketed: bool) -> Vec<Step> {
                     | CLIAgent::Copilot
                     | CLIAgent::Kimi
                     | CLIAgent::PrimeAgent
+                    | CLIAgent::Antigravity
             ) || reads_like_gemini(agent)
                 || !types_cleanly(body));
         let bytes = match pasted {
@@ -155,7 +156,7 @@ pub fn compose_message(
             })
             .collect::<Vec<_>>()
             .join(" "),
-        CLIAgent::OhMyPi => attached
+        CLIAgent::OhMyPi | CLIAgent::Antigravity => attached
             .iter()
             .map(|p| mention(Some(agent), p, shell))
             .collect::<Vec<_>>()
@@ -347,6 +348,7 @@ pub fn mention(agent: Option<CLIAgent>, path: &str, shell: Option<&str>) -> Stri
         Some(a) if reads_like_gemini(a) => {}
         Some(
             CLIAgent::Claude
+            | CLIAgent::Antigravity
             | CLIAgent::Kimi
             | CLIAgent::Pi
             | CLIAgent::OhMyPi

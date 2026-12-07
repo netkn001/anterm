@@ -723,4 +723,38 @@ mod tests {
         assert_eq!(cached.id, "verdant");
         assert!(!cached.is_dark);
     }
+
+    #[test]
+    fn antigravity_composer_mentions_attachments_and_approvals_work() {
+        assert_eq!(
+            format_agent_mention("antigravity".into(), "src/main.rs".into()),
+            "@src/main.rs"
+        );
+        assert_eq!(
+            format_agent_mention("agy".into(), "my notes/plan.md".into()),
+            r#"@"my notes/plan.md""#
+        );
+
+        let steps = build_agent_submit_bytes(
+            "antigravity".into(),
+            "check screenshot".into(),
+            vec!["/tmp/shot.jpg".into()],
+            true,
+        );
+        assert_eq!(steps.len(), 2, "must send pasted body then Enter separately");
+        let first = String::from_utf8_lossy(&steps[0]);
+        assert!(first.contains("check screenshot"));
+        assert!(first.contains("@/tmp/shot.jpg"));
+        assert!(first.starts_with("\x1b[200~") && first.ends_with("\x1b[201~"));
+        assert_eq!(steps[1], b"\r");
+
+        assert_eq!(
+            build_quick_approval_bytes(Some("antigravity".into()), FfiQuickApproval::ApproveOnce),
+            b"\r"
+        );
+        assert_eq!(
+            build_quick_approval_bytes(Some("antigravity".into()), FfiQuickApproval::Deny),
+            b"\x1b"
+        );
+    }
 }

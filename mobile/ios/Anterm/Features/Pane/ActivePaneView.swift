@@ -123,7 +123,7 @@ struct ActivePaneView: View {
                     } label: {
                         Image(systemName: "safari")
                     }
-                    .accessibilityLabel("Preview Port \(firstPort)")
+                    .accessibilityLabel("Preview Port \(String(firstPort))")
                 }
 
                 if store.renderLayer == .metal {
@@ -333,6 +333,11 @@ struct ActivePaneView: View {
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture {
                 if composerFocused { dismissKeyboard() }
+            }
+            .onChange(of: store.renderLayer) { _, nextLayer in
+                if nextLayer == .transcript {
+                    Task { await store.ensureTranscriptAttached(for: livePane) }
+                }
             }
             .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
                 if let lastSeq {
@@ -676,26 +681,41 @@ struct ActivePaneView: View {
                 )
                 .font(.subheadline)
 
+            let trimmedDraft = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasDraftContent = !trimmedDraft.isEmpty || !attachedHostPaths.isEmpty
+            let canSendBareReturn = !hasDraftContent && store.renderLayer != .transcript
+
             Button {
-                let text = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty || !attachedHostPaths.isEmpty else { return }
-                if livePane.agentName != nil {
-                    store.sendPrompt(text, attachments: attachedHostPaths)
-                } else {
-                    let combined = ([text] + attachedHostPaths).filter { !$0.isEmpty }.joined(separator: " ")
-                    store.sendRawText(combined + "\r")
+                if hasDraftContent {
+                    if livePane.agentName != nil {
+                        store.sendPrompt(trimmedDraft, attachments: attachedHostPaths)
+                    } else {
+                        let combined = ([trimmedDraft] + attachedHostPaths)
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                        store.sendRawText(combined + "\r")
+                    }
+                    promptDraft = ""
+                    attachedHostPaths = []
+                    mentionResults = []
+                } else if canSendBareReturn {
+                    triggerKeyHaptic()
+                    store.sendRawText("\r")
                 }
-                promptDraft = ""
-                attachedHostPaths = []
-                mentionResults = []
             } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 28))
+                if canSendBareReturn {
+                    Image(systemName: "return")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(theme.onAccent)
+                        .frame(width: 28, height: 28)
+                        .background(theme.accent, in: Circle())
+                } else {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 28))
+                }
             }
-            .disabled(
-                promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && attachedHostPaths.isEmpty
-            )
+            .disabled(!hasDraftContent && !canSendBareReturn)
+            .accessibilityLabel(canSendBareReturn ? "Send Enter" : "Send")
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -709,12 +729,16 @@ struct ActivePaneView: View {
     private var adaptiveKeyboardAccessoryBar: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    keyChip("Esc") { store.sendRawText("\u{1B}") }
-                    keyChip("Tab") { store.sendRawText("\t") }
-                    keyChip("Ctrl+C") { store.sendRawText("\u{03}") }
+                HStack(spacing: 7) {
+                    keyChip("↵", emphasized: true) { store.sendRawText("\r") }
                     keyChip("↑") { store.sendRawText("\u{1B}[A") }
                     keyChip("↓") { store.sendRawText("\u{1B}[B") }
+                    keyChip("←") { store.sendRawText("\u{1B}[D") }
+                    keyChip("→") { store.sendRawText("\u{1B}[C") }
+                    keyChip("Esc") { store.sendRawText("\u{1B}") }
+                    keyChip("Space") { store.sendRawText(" ") }
+                    keyChip("Tab") { store.sendRawText("\t") }
+                    keyChip("Ctrl+C") { store.sendRawText("\u{03}") }
                     keyChip("/") { promptDraft.append("/") }
                     keyChip("@") { promptDraft.append("@") }
                     keyChip("|") { store.sendRawText("|") }
@@ -754,18 +778,37 @@ struct ActivePaneView: View {
         )
     }
 
-    private func keyChip(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func triggerKeyHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func keyChip(
+        _ label: String,
+        emphasized: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            triggerKeyHaptic()
+            action()
+        } label: {
             Text(label)
-                .font(.system(.caption, design: .monospaced).weight(.medium))
-                .padding(.horizontal, 10)
+                .font(.system(.caption, design: .monospaced).weight(emphasized ? .bold : .medium))
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(theme.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
+                .background(
+                    emphasized
+                        ? theme.accent.opacity(theme.isDark ? 0.24 : 0.16)
+                        : theme.subtleSurface,
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .stroke(theme.border.opacity(0.45), lineWidth: 1)
+                        .stroke(
+                            emphasized ? theme.accent.opacity(0.55) : theme.border.opacity(0.45),
+                            lineWidth: 1
+                        )
                 )
-                .foregroundStyle(theme.foreground)
+                .foregroundStyle(emphasized ? theme.accent : theme.foreground)
         }
         .buttonStyle(.plain)
     }
@@ -798,16 +841,13 @@ private struct TranscriptEntryCard: View {
             }
 
         case .assistantMarkdown:
-            VStack(alignment: .leading, spacing: 6) {
-                if let attributed = try? AttributedString(markdown: entry.body) {
-                    Text(attributed)
-                        .font(.subheadline)
-                        .textSelection(.enabled)
-                } else {
-                    Text(entry.body)
-                        .font(.subheadline)
-                        .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                if !entry.title.isEmpty {
+                    Text(entry.title)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(theme.mutedForeground)
                 }
+                MarkdownContentView(markdown: entry.body, theme: theme)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -822,7 +862,9 @@ private struct TranscriptEntryCard: View {
                 Text(entry.body)
                     .font(.caption)
                     .foregroundStyle(theme.mutedForeground)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 4)
+                    .textSelection(.enabled)
             } label: {
                 Label("Thinking", systemImage: "brain")
                     .font(.caption.weight(.medium))
@@ -835,19 +877,36 @@ private struct TranscriptEntryCard: View {
                     .stroke(theme.border.opacity(0.35), lineWidth: 1)
             )
 
-        case .toolCall, .toolResult:
+        case .toolCall:
             DisclosureGroup(isExpanded: $expanded) {
-                Text(entry.body)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(entry.isError ? theme.danger : theme.mutedForeground)
-                    .padding(.top, 4)
-                    .textSelection(.enabled)
+                if !entry.body.isEmpty {
+                    Text(entry.body)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(theme.mutedForeground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                        .textSelection(.enabled)
+                }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: entry.isError ? "xmark.octagon.fill" : "wrench.and.screwdriver")
-                        .foregroundStyle(entry.isError ? theme.danger : theme.accent)
+                    Image(systemName: toolIconName(for: entry.toolName))
+                        .font(.caption)
+                        .foregroundStyle(theme.accent)
                     Text(entry.title.isEmpty ? (entry.toolName ?? "Tool") : entry.title)
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.foreground)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    if let tool = entry.toolName, !tool.isEmpty, tool != entry.title {
+                        Text(tool)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(theme.mutedForeground)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(theme.subtleSurface, in: Capsule())
+                            .fixedSize()
+                    }
                 }
             }
             .padding(10)
@@ -857,18 +916,65 @@ private struct TranscriptEntryCard: View {
                     .stroke(theme.border.opacity(0.4), lineWidth: 1)
             )
 
+        case .toolResult:
+            DisclosureGroup(isExpanded: $expanded) {
+                Text(entry.body)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(entry.isError ? theme.danger : theme.mutedForeground)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                    .textSelection(.enabled)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: entry.isError ? "xmark.octagon.fill" : "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(entry.isError ? theme.danger : theme.success)
+                    Text(entry.title.isEmpty ? (entry.toolName ?? "Result") : entry.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(entry.isError ? theme.danger : theme.foreground)
+                        .fixedSize()
+                    if let firstLine = firstNonEmptyLine(entry.body) {
+                        Text(firstLine)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(theme.mutedForeground)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                entry.isError
+                    ? theme.danger.opacity(theme.isDark ? 0.12 : 0.08)
+                    : theme.nestedCardBackground,
+                in: RoundedRectangle(cornerRadius: 10)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(
+                        entry.isError ? theme.danger.opacity(0.35) : theme.border.opacity(0.35),
+                        lineWidth: 1
+                    )
+            )
+
         case .editDiff:
             Button(action: onOpenDiff) {
+                let rawPath = entry.filePath ?? entry.title
+                let basename = (rawPath as NSString).lastPathComponent
                 HStack {
                     Image(systemName: "doc.text.magnifyingglass")
                         .foregroundStyle(theme.success)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.filePath ?? entry.title)
+                        Text(basename.isEmpty ? rawPath : basename)
                             .font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(theme.foreground)
-                        Text("Tap to inspect inline diff")
-                            .font(.caption2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(rawPath == basename ? "Tap to inspect inline diff" : rawPath)
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(theme.mutedForeground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Spacer()
                     Image(systemName: "chevron.right")
@@ -894,5 +1000,30 @@ private struct TranscriptEntryCard: View {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 4)
         }
+    }
+
+    private func toolIconName(for tool: String?) -> String {
+        switch tool?.lowercased() {
+        case "run_command", "bash", "shell":
+            return "terminal"
+        case "read_file", "read":
+            return "doc.text"
+        case "edit_file", "edit", "multiedit", "write_file", "write":
+            return "pencil"
+        case "update_steps":
+            return "checklist"
+        case "search_web":
+            return "globe"
+        case "invoke_subagent":
+            return "person.2"
+        default:
+            return "wrench.and.screwdriver"
+        }
+    }
+
+    private func firstNonEmptyLine(_ text: String) -> String? {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
     }
 }

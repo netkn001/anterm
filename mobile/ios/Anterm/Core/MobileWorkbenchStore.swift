@@ -380,6 +380,11 @@ final class MobileWorkbenchStore: ObservableObject {
         if let currentId = activePane?.id,
            let updated = tabs.flatMap(\.panes).first(where: { $0.id == currentId }) {
             activePane = updated
+            if updated.hasTranscript && transcriptSession == nil && hostSession != nil {
+                Task { [weak self] in
+                    await self?.ensureTranscriptAttached(for: updated)
+                }
+            }
         }
     }
 
@@ -504,6 +509,22 @@ final class MobileWorkbenchStore: ObservableObject {
             } else {
                 errorBanner = "Could not attach pane #\(pane.id): \(error.localizedDescription)"
             }
+        }
+    }
+
+    func ensureTranscriptAttached(for pane: MobilePaneItem) async {
+        guard transcriptSession == nil,
+              activePane?.id == pane.id,
+              let hostSession else { return }
+        let opened = try? await Task.detached(priority: .userInitiated) {
+            try hostSession.openTranscript(paneId: pane.id, sinceSeq: 0)
+        }.value
+        guard let opened else { return }
+        if activePane?.id == pane.id && transcriptSession == nil {
+            self.transcriptSession = opened
+            startPollingLoop()
+        } else {
+            opened.close()
         }
     }
 

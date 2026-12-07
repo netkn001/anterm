@@ -104,22 +104,19 @@ pub(crate) fn approval_bytes(
 
 pub(crate) fn parse_cli_agent(name: &str) -> Option<anterm_protocol::cli_agent::CLIAgent> {
     use anterm_protocol::cli_agent::CLIAgent;
-    match name.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => Some(CLIAgent::Claude),
-        "codex" => Some(CLIAgent::Codex),
-        "gemini" => Some(CLIAgent::Gemini),
-        "opencode" => Some(CLIAgent::OpenCode),
-        "copilot" => Some(CLIAgent::Copilot),
-        "cursor" => Some(CLIAgent::Cursor),
-        "amp" => Some(CLIAgent::Amp),
-        "goose" => Some(CLIAgent::Goose),
-        "droid" => Some(CLIAgent::Droid),
-        "grok" => Some(CLIAgent::Grok),
-        "pi" => Some(CLIAgent::Pi),
-        "qwen" => Some(CLIAgent::Qwen),
-        "kimi" => Some(CLIAgent::Kimi),
-        "crush" => Some(CLIAgent::Crush),
-        _ => None,
+    let needle = name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(agent) = CLIAgent::from_slug(&needle) {
+        return Some(agent);
+    }
+    match needle.as_str() {
+        "claude-code" => Some(CLIAgent::Claude),
+        "agy" => Some(CLIAgent::Antigravity),
+        _ => CLIAgent::ALL
+            .into_iter()
+            .find(|agent| format!("{agent:?}").to_ascii_lowercase() == needle),
     }
 }
 

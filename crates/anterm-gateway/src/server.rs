@@ -119,23 +119,50 @@ impl GatewayBackend for LocalDaemonBackend {
     fn pane_transcript(&self, pane_id: u64) -> Option<PaneTranscriptSource> {
         let hello = anterm_core::daemon::control::ControlHello::host_rpc("", "anterm-gateway");
         let client = anterm_core::client::ControlClient::connect(&hello).ok()?;
-        let states = match client
-            .request(anterm_core::daemon::control::ControlRequest::AgentStates)
-            .ok()?
+
+        let mut agent = None;
+        let mut session_id = None;
+        let mut explicit_path = None;
+
+        if let Ok(anterm_core::daemon::control::ReplyOk::AgentStates(states)) =
+            client.request(anterm_core::daemon::control::ControlRequest::AgentStates)
+            && let Some(found) = states.into_iter().find(|s| s.pane_id == pane_id)
         {
-            anterm_core::daemon::control::ReplyOk::AgentStates(states) => states,
-            _ => return None,
-        };
-        let found = states.into_iter().find(|s| s.pane_id == pane_id)?;
-        let path = match (found.agent, found.state.session_id.as_deref()) {
-            (Some(agent), Some(sid)) => {
-                discover_transcript_path(agent, sid, found.state.transcript_path.as_deref())
+            agent = found.agent;
+            session_id = found.state.session_id;
+            explicit_path = found.state.transcript_path;
+        }
+
+        // Fall back to the persisted Machine tree when `AgentStates` hasn't observed a
+        // fresh hook event yet (for example right after an app/daemon restart or when an
+        // `agy --conversation <id>` session was restored from `machine.json`).
+        if (agent.is_none() || session_id.is_none())
+            && let Ok(anterm_core::daemon::control::ReplyOk::MachineTree(machine)) =
+                client.request(anterm_core::daemon::control::ControlRequest::MachineGet)
+            && let Some(rec) = machine.panes.into_iter().find(|p| p.id == pane_id)
+            && let Some(facts) = rec.agent
+        {
+            if agent.is_none() {
+                agent = Some(facts.agent);
             }
-            _ => found.state.transcript_path.clone(),
+            if session_id.is_none() {
+                session_id = facts
+                    .session_id
+                    .or_else(|| facts.launch_argv.as_deref().and_then(extract_conversation_arg));
+            }
+        }
+
+        if agent.is_none() && explicit_path.is_none() {
+            return None;
+        }
+
+        let path = match (agent, session_id.as_deref()) {
+            (Some(a), Some(sid)) => discover_transcript_path(a, sid, explicit_path.as_deref()),
+            _ => explicit_path,
         };
         Some(PaneTranscriptSource {
-            agent: found.agent,
-            session_id: found.state.session_id,
+            agent,
+            session_id,
             path,
         })
     }
@@ -172,6 +199,27 @@ impl GatewayBackend for LocalDaemonBackend {
     ) -> Option<tokio::sync::watch::Receiver<Option<HostThemeSnapshot>>> {
         Some(anterm_core::machine::subscribe_host_theme())
     }
+}
+
+/// Extract the conversation/session id from an agent's `launch_argv` when a CLI
+/// was resumed via `--conversation <id>` (e.g. `agy --conversation <uuid>`).
+fn extract_conversation_arg(argv: &[String]) -> Option<String> {
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--conversation=")
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_string());
+        }
+        if arg == "--conversation"
+            && let Some(next) = iter.next()
+            && !next.trim().is_empty()
+            && !next.starts_with('-')
+        {
+            return Some(next.trim().to_string());
+        }
+    }
+    None
 }
 
 /// Running host-side `iroh` QUIC gateway.

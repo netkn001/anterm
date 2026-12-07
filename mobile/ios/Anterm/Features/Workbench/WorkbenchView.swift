@@ -133,10 +133,11 @@ struct WorkbenchView: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(theme.accent)
-                Text("Follow Desktop: \(pane.title)")
+                Text("Follow Desktop: \(abbreviateHomePath(pane.title))")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(theme.foreground)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
@@ -326,8 +327,10 @@ struct WorkbenchView: View {
                             .padding(.vertical, 3)
                             .background(theme.warning.opacity(0.2), in: Capsule())
                             .foregroundStyle(theme.warning)
-                        Text(pane.title)
+                        Text(abbreviateHomePath(pane.title))
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Spacer()
                         Button("Inspect") {
                             selectedPaneForNav = pane
@@ -434,109 +437,196 @@ struct WorkbenchView: View {
                 )
             } else {
                 ForEach(store.filteredTabs) { tab in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(tab.title)
-                                .font(.subheadline.weight(.semibold))
-                            if tab.panes.count > 1 {
-                                Text("⊞ \(tab.panes.count)")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(theme.mutedForeground)
-                            }
-                            if tab.desktopFocused {
-                                Text("Desktop Active")
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        theme.accent.opacity(theme.isDark ? 0.2 : 0.14),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(theme.accent)
-                            }
-                            if tab.hibernated {
-                                Text("Sleeping")
-                                    .font(.caption2)
-                                    .foregroundStyle(theme.mutedForeground)
-                            }
-                            Spacer()
-                            if let tag = tab.tag {
-                                Text(tag)
-                                    .font(.caption2)
-                                    .foregroundStyle(theme.mutedForeground)
-                            }
-                        }
-
-                        ForEach(tab.panes) { pane in
-                            Button {
-                                selectedPaneForNav = pane
-                            } label: {
-                                HStack(spacing: 10) {
-                                    statusDot(for: pane.agentStatus)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pane.title)
-                                            .font(.subheadline)
-                                            .foregroundStyle(theme.foreground)
-                                        if let cwd = pane.cwd {
-                                            Text(cwd)
-                                                .font(.system(.caption2, design: .monospaced))
-                                                .foregroundStyle(theme.mutedForeground)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if !pane.listeningPorts.isEmpty {
-                                        Text(":\(pane.listeningPorts[0])")
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(
-                                                theme.success.opacity(theme.isDark ? 0.16 : 0.12),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(theme.success)
-                                    }
-                                    if let agent = pane.agentName {
-                                        Text(agent)
-                                            .font(.caption2.weight(.medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(theme.subtleSurface, in: Capsule())
-                                            .foregroundStyle(theme.foreground)
-                                    }
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2)
-                                        .foregroundStyle(theme.mutedForeground.opacity(0.7))
-                                }
-                                .padding(10)
-                                .background(
-                                    theme.nestedCardBackground,
-                                    in: RoundedRectangle(cornerRadius: 10)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(theme.border.opacity(0.4), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(14)
-                    .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .stroke(theme.border.opacity(0.45), lineWidth: 1)
-                    )
-                    .contextMenu {
-                        Button {
-                            Task { await store.handoffFocusOnDesktop(tabId: tab.id) }
-                        } label: {
-                            Label("Focus This Tab on Desktop", systemImage: "macwindow")
-                        }
-                    }
+                    tabCard(for: tab)
                 }
             }
         }
+    }
+
+    private func tabCard(for tab: MobileTabItem) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(abbreviateHomePath(tab.title))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.foreground)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if tab.panes.count > 1 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.split.2x1")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("\(tab.panes.count)")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(theme.mutedForeground)
+                }
+                if tab.desktopFocused {
+                    Text("Active")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            theme.accent.opacity(theme.isDark ? 0.22 : 0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(theme.accent)
+                }
+                if tab.hibernated {
+                    Text("Sleeping")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.subtleSurface, in: Capsule())
+                        .foregroundStyle(theme.mutedForeground)
+                }
+                Spacer(minLength: 6)
+                if let tag = tab.tag {
+                    Text(tag)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(theme.subtleSurface, in: Capsule())
+                        .foregroundStyle(theme.mutedForeground)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minHeight: 38)
+            .background(theme.cardBackground)
+
+            if !tab.panes.isEmpty {
+                Rectangle()
+                    .fill(theme.divider.opacity(theme.isDark ? 0.85 : 0.7))
+                    .frame(height: 0.5)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(tab.panes.enumerated()), id: \.element.id) { index, pane in
+                        paneRow(for: pane)
+                        if index < tab.panes.count - 1 {
+                            Rectangle()
+                                .fill(theme.divider.opacity(theme.isDark ? 0.7 : 0.55))
+                                .frame(height: 0.5)
+                                .padding(.leading, 32)
+                        }
+                    }
+                }
+                .background(theme.nestedCardBackground)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    tab.desktopFocused
+                        ? theme.accent.opacity(theme.isDark ? 0.45 : 0.38)
+                        : theme.border.opacity(0.45),
+                    lineWidth: tab.desktopFocused ? 1.2 : 1
+                )
+        )
+        .contextMenu {
+            Button {
+                Task { await store.handoffFocusOnDesktop(tabId: tab.id) }
+            } label: {
+                Label("Focus This Tab on Desktop", systemImage: "macwindow")
+            }
+        }
+    }
+
+    private func paneRow(for pane: MobilePaneItem) -> some View {
+        let displayTitle = abbreviateHomePath(pane.title)
+        let subtitleCwd: String? = pane.cwd.flatMap { rawCwd in
+            let abbreviated = abbreviateHomePath(rawCwd)
+            return normalizedComparablePath(abbreviated) == normalizedComparablePath(displayTitle)
+                ? nil
+                : abbreviated
+        }
+        let hasMetadataRow =
+            subtitleCwd != nil || pane.agentName != nil || !pane.listeningPorts.isEmpty
+
+        return Button {
+            selectedPaneForNav = pane
+        } label: {
+            HStack(spacing: 10) {
+                statusDot(for: pane.agentStatus)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(displayTitle)
+                        .font(.subheadline)
+                        .foregroundStyle(theme.foreground)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if hasMetadataRow {
+                        HStack(spacing: 6) {
+                            if let agent = pane.agentName {
+                                Text(agent)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(theme.subtleSurface, in: Capsule())
+                                    .foregroundStyle(theme.foreground)
+                                    .fixedSize()
+                            }
+                            if let firstPort = pane.listeningPorts.first {
+                                Text(":\(String(firstPort))")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        theme.success.opacity(theme.isDark ? 0.16 : 0.12),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(theme.success)
+                                    .fixedSize()
+                            }
+                            if let cwd = subtitleCwd {
+                                Text(cwd)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(theme.mutedForeground)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.mutedForeground.opacity(0.55))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PaneRowButtonStyle(pressedBackground: theme.subtleSurface.opacity(0.55)))
+    }
+
+    private func abbreviateHomePath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["/Users/", "/home/"] {
+            if trimmed.hasPrefix(prefix) {
+                let rest = trimmed.dropFirst(prefix.count)
+                if let slashIdx = rest.firstIndex(of: "/") {
+                    let username = rest[..<slashIdx]
+                    if !username.isEmpty && username != "Shared" {
+                        let tail = rest[slashIdx...]
+                        return tail == "/" ? "~" : "~\(tail)"
+                    }
+                } else if !rest.isEmpty && rest != "Shared" {
+                    return "~"
+                }
+            }
+        }
+        return trimmed
+    }
+
+    private func normalizedComparablePath(_ raw: String) -> String {
+        var path = abbreviateHomePath(raw)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
     }
 
     private func statusDot(for status: FfiAgentStatus) -> some View {
@@ -547,5 +637,15 @@ struct WorkbenchView: View {
         case .idle: theme.success.opacity(0.85)
         }
         return Circle().fill(color).frame(width: 8, height: 8)
+    }
+}
+
+private struct PaneRowButtonStyle: ButtonStyle {
+    let pressedBackground: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? pressedBackground : Color.clear)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

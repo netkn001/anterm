@@ -1376,8 +1376,12 @@ fn build_workspace_snapshot(
                 .or_else(|| rec.and_then(|r| r.cwd.clone()));
 
             let title = rec
-                .and_then(|r| r.osc_title.clone().filter(|t| !t.trim().is_empty()))
-                .or_else(|| rec.map(|r| r.title.clone()).filter(|t| !t.trim().is_empty()))
+                .and_then(|r| {
+                    r.osc_title
+                        .as_deref()
+                        .and_then(|t| clean_pane_title(t, host_name))
+                })
+                .or_else(|| rec.and_then(|r| clean_pane_title(&r.title, host_name)))
                 .unwrap_or_else(|| format!("Pane #{pid}"));
 
             let summary = FfiPaneSummary {
@@ -1439,6 +1443,44 @@ fn build_workspace_snapshot(
     }
 }
 
+/// Normalize a raw pane title (`osc_title` or fallback `title`) for mobile UI:
+/// - Strips leading coding-agent spinner/status marks (e.g. `◐ `, `✳ `)
+/// - Strips leading `user@host:` prefixes (e.g. `futsing@Mac-mini:/path` -> `/path`)
+///   using the same shared helper as desktop (`anterm_core::tab_view::strip_host_prefix`)
+/// - Also strips a bare `<host_name>:` prefix when followed by a path (`/` or `~`)
+///   so non-`user@` shell titles do not repeat the connected host's name.
+fn clean_pane_title(raw: &str, host_name: &str) -> Option<String> {
+    let without_mark = anterm_core::tab_view::strip_status_mark(raw.trim());
+    let without_user_host = anterm_core::tab_view::strip_host_prefix(without_mark).trim();
+    let cleaned = strip_matching_host_prefix(without_user_host, host_name).trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn strip_matching_host_prefix<'a>(raw: &'a str, host_name: &str) -> &'a str {
+    let host = host_name.trim();
+    if host.is_empty() {
+        return raw;
+    }
+    let Some((head, tail)) = raw.split_once(':') else {
+        return raw;
+    };
+    let head_trimmed = head.trim();
+    if head_trimmed.len() <= 1 {
+        return raw;
+    }
+    let host_short = host.strip_suffix(".local").unwrap_or(host);
+    let head_short = head_trimmed.strip_suffix(".local").unwrap_or(head_trimmed);
+    if !head_short.eq_ignore_ascii_case(host_short) {
+        return raw;
+    }
+    let rest = tail.trim_start();
+    if rest.starts_with('/') || rest.starts_with('~') {
+        rest
+    } else {
+        raw
+    }
+}
+
 fn parse_porcelain_files(porcelain: &str) -> Vec<FfiGitChangedFile> {
     let mut out = Vec::new();
     for line in porcelain.lines() {
@@ -1461,4 +1503,100 @@ fn parse_porcelain_files(porcelain: &str) -> Vec<FfiGitChangedFile> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anterm_core::machine::{PaneNode, Tab, TabId};
+
+    #[test]
+    fn clean_pane_title_strips_user_at_host_and_matching_hostname() {
+        assert_eq!(
+            clean_pane_title(
+                "futsing@futsingdeMac-mini:/Volumes/ext/developments/anterm",
+                "futsingdeMac-mini",
+            ),
+            Some("/Volumes/ext/developments/anterm".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title("user@host: ~/work", "other-host"),
+            Some("~/work".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title("ann@BOX:C:/src", "BOX"),
+            Some("C:/src".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title(
+                "futsingdeMac-mini:/Volumes/ext/developments/anterm",
+                "futsingdeMac-mini",
+            ),
+            Some("/Volumes/ext/developments/anterm".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title("futsingdeMac-mini.local: ~/work", "futsingdeMac-mini"),
+            Some("~/work".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title("✳ user@host:~/work", "host"),
+            Some("~/work".to_string()),
+        );
+        assert_eq!(
+            clean_pane_title("deploy@10.0.0.5:2222", "host"),
+            Some("deploy@10.0.0.5:2222".to_string()),
+        );
+        assert_eq!(clean_pane_title("C:/src", "C"), Some("C:/src".to_string()));
+        assert_eq!(clean_pane_title("user@host:   ", "host"), None);
+        assert_eq!(
+            clean_pane_title("agy --dangerously-skip-permissions", "host"),
+            Some("agy --dangerously-skip-permissions".to_string()),
+        );
+    }
+
+    #[test]
+    fn build_workspace_snapshot_strips_hostname_from_pane_and_fallback_tab_titles() {
+        let mut p1 = PaneRecord::new(1);
+        p1.osc_title = Some("futsing@futsingdeMac-mini:/Volumes/ext/developments/anterm".into());
+        p1.cwd = Some("/Volumes/ext/developments/anterm".into());
+
+        let mut p2 = PaneRecord::new(2);
+        p2.osc_title = Some("futsing@futsingdeMac-mini:".into());
+        p2.title = "zsh".into();
+
+        let mut machine = Machine::default();
+        machine.tabs = vec![
+            Tab {
+                id: TabId::new(),
+                name: Some("anterm".into()),
+                tags: Vec::new(),
+                root: PaneNode::Leaf { pane: 1 },
+                hibernated: false,
+            },
+            Tab {
+                id: TabId::new(),
+                name: None,
+                tags: Vec::new(),
+                root: PaneNode::Leaf { pane: 2 },
+                hibernated: false,
+            },
+        ];
+        machine.panes = vec![p1, p2];
+
+        let snap = build_workspace_snapshot(
+            "futsingdeMac-mini",
+            machine,
+            Vec::new(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        assert_eq!(snap.tabs[0].title, "anterm");
+        assert_eq!(
+            snap.tabs[0].panes[0].title,
+            "/Volumes/ext/developments/anterm"
+        );
+        // Empty after stripping `user@host:` falls back to `rec.title` ("zsh").
+        assert_eq!(snap.tabs[1].title, "zsh");
+        assert_eq!(snap.tabs[1].panes[0].title, "zsh");
+    }
 }
