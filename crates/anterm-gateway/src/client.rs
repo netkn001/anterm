@@ -22,7 +22,10 @@ use anterm_protocol::gateway::{
 use anterm_protocol::pane::{ClientMsg, DaemonMsg, MAX_FRAME};
 use anterm_protocol::transcript::TranscriptBatch;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
+};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::wire;
@@ -34,7 +37,9 @@ pub struct GatewayClient {
 
 impl GatewayClient {
     /// Bind a client endpoint. Pass `relay_url: None` + `lan_only: true` for
-    /// zero-relay LAN/direct operation, or provide a custom `iroh-relay` HTTPS URL.
+    /// zero-relay LAN/direct operation, or provide a custom `iroh-relay` HTTPS URL
+    /// (optionally appending `?quic_port=<1..=65535|off>` to override the UDP
+    /// QUIC address discovery port).
     pub async fn bind(
         secret_key: SecretKey,
         relay_url: Option<&str>,
@@ -503,15 +508,107 @@ async fn read_control_frame(recv: &mut RecvStream) -> anyhow::Result<ControlServ
     Ok(msg)
 }
 
+/// Parse a relay URL string into an [`iroh::RelayConfig`], supporting an optional
+/// `quic_port` (or `quic-port`) query parameter to override the relay's UDP QUIC
+/// Address Discovery (QAD) port (default `7842`).
+///
+/// Examples:
+/// - `https://relay.example.com` → default QUIC port (`7842`)
+/// - `https://relay.example.com?quic_port=40810` → custom UDP port `40810`
+/// - `https://relay.example.com?quic_port=off` → disable QUIC address discovery
+///
+/// The `quic_port` parameter is stripped from the resulting [`RelayUrl`] so the
+/// canonical relay URL matches `RelayMap` keys and WebSocket `/relay` requests.
+pub fn parse_relay_config(raw: &str) -> anyhow::Result<RelayConfig> {
+    let trimmed = raw.trim();
+    let parsed = RelayUrl::from_str(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid relay URL '{trimmed}': {e}"))?;
+
+    let full = parsed.as_str();
+    let (before_frag, frag) = match full.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (full, None),
+    };
+    let (base, query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+
+    // `None` = not specified (keep iroh default 7842);
+    // `Some(Some(port))` = explicit UDP port;
+    // `Some(None)` = explicitly disabled (`off`/`none`/`disabled`).
+    let mut quic_override: Option<Option<u16>> = None;
+    let mut kept_query: Vec<&str> = Vec::new();
+
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k.eq_ignore_ascii_case("quic_port") || k.eq_ignore_ascii_case("quic-port") {
+                let val = v.trim();
+                if val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                    || val.eq_ignore_ascii_case("disabled")
+                {
+                    quic_override = Some(None);
+                } else {
+                    let port = val
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "invalid relay quic_port '{val}' in '{trimmed}' (expected 1..=65535 or 'off')"
+                            )
+                        })?;
+                    quic_override = Some(Some(port));
+                }
+            } else {
+                kept_query.push(pair);
+            }
+        }
+    }
+
+    let clean_url = if quic_override.is_some() {
+        let mut rebuilt = String::from(base);
+        if !kept_query.is_empty() {
+            rebuilt.push('?');
+            rebuilt.push_str(&kept_query.join("&"));
+        }
+        if let Some(f) = frag {
+            rebuilt.push('#');
+            rebuilt.push_str(f);
+        }
+        RelayUrl::from_str(&rebuilt)
+            .map_err(|e| anyhow::anyhow!("invalid relay URL '{rebuilt}': {e}"))?
+    } else {
+        parsed
+    };
+
+    let mut cfg = RelayConfig::from(clean_url);
+    if let Some(quic_opt) = quic_override {
+        match quic_opt {
+            Some(port) => {
+                if let Some(quic) = cfg.quic.as_mut() {
+                    quic.port = port;
+                }
+            }
+            None => {
+                cfg.quic = None;
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
 pub(crate) fn resolve_relay_mode(relay_url: Option<&str>, lan_only: bool) -> anyhow::Result<RelayMode> {
     if lan_only {
         return Ok(RelayMode::Disabled);
     }
     match relay_url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(url) => {
-            let parsed = RelayUrl::from_str(url)
-                .map_err(|e| anyhow::anyhow!("invalid relay URL '{url}': {e}"))?;
-            Ok(RelayMode::Custom(RelayMap::from(parsed)))
+            let cfg = parse_relay_config(url)?;
+            Ok(RelayMode::Custom(RelayMap::from(cfg)))
         }
         None => Ok(RelayMode::Disabled),
     }
@@ -530,10 +627,97 @@ pub(crate) fn build_endpoint_addr(
             addrs.push(TransportAddr::Ip(sock));
         }
     }
-    if let Some(url) = relay_url.map(str::trim).filter(|u| !u.is_empty())
-        && let Ok(parsed) = RelayUrl::from_str(url)
-    {
-        addrs.push(TransportAddr::Relay(parsed));
+    if let Some(url) = relay_url.map(str::trim).filter(|u| !u.is_empty()) {
+        let cfg = parse_relay_config(url)?;
+        addrs.push(TransportAddr::Relay(cfg.url));
     }
     Ok(EndpointAddr::from_parts(id, addrs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
+
+    #[test]
+    fn parse_relay_config_defaults_to_standard_quic_port() {
+        let cfg = parse_relay_config("https://relay.example.com").expect("valid default relay");
+        assert_eq!(cfg.url.as_str(), "https://relay.example.com/");
+        assert_eq!(cfg.quic.map(|q| q.port), Some(DEFAULT_RELAY_QUIC_PORT));
+    }
+
+    #[test]
+    fn parse_relay_config_extracts_custom_quic_port_and_strips_param() {
+        let cfg = parse_relay_config("https://relay.example.com?quic_port=40810")
+            .expect("valid custom quic port");
+        assert_eq!(cfg.url.as_str(), "https://relay.example.com/");
+        assert_eq!(cfg.quic.map(|q| q.port), Some(40810));
+
+        let hyphen = parse_relay_config("https://relay.example.com/?QUIC-PORT=40811")
+            .expect("hyphen/case alias");
+        assert_eq!(hyphen.url.as_str(), "https://relay.example.com/");
+        assert_eq!(hyphen.quic.map(|q| q.port), Some(40811));
+    }
+
+    #[test]
+    fn parse_relay_config_preserves_path_other_query_params_and_fragment() {
+        let cfg = parse_relay_config(
+            "https://relay.example.com:8443/prefix?v=1&quic_port=40810&token=abc#sec",
+        )
+        .expect("valid url with extra params");
+        assert_eq!(
+            cfg.url.as_str(),
+            "https://relay.example.com:8443/prefix/?v=1&token=abc#sec"
+        );
+        assert_eq!(cfg.quic.map(|q| q.port), Some(40810));
+    }
+
+    #[test]
+    fn parse_relay_config_supports_disabling_quic_discovery() {
+        for flag in ["off", "NONE", "disabled"] {
+            let url = format!("https://relay.example.com?quic_port={flag}");
+            let cfg = parse_relay_config(&url).expect("valid disable flag");
+            assert_eq!(cfg.url.as_str(), "https://relay.example.com/");
+            assert!(cfg.quic.is_none());
+        }
+    }
+
+    #[test]
+    fn parse_relay_config_rejects_invalid_quic_ports() {
+        for bad in [
+            "https://relay.example.com?quic_port=0",
+            "https://relay.example.com?quic_port=70000",
+            "https://relay.example.com?quic_port=abc",
+            "https://relay.example.com?quic_port=",
+        ] {
+            let err = parse_relay_config(bad).expect_err("must reject invalid quic_port");
+            assert!(
+                err.to_string().contains("quic_port"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_relay_mode_and_endpoint_addr_share_clean_relay_url() {
+        let raw = "https://relay.example.com?quic_port=40810";
+        assert!(matches!(
+            resolve_relay_mode(Some(raw), true).expect("lan_only"),
+            RelayMode::Disabled
+        ));
+
+        let mode = resolve_relay_mode(Some(raw), false).expect("custom relay");
+        let map = mode.relay_map();
+        let expected_url = RelayUrl::from_str("https://relay.example.com/").expect("url");
+        let relay_cfg = map.get(&expected_url).expect("relay map keyed by clean url");
+        assert_eq!(relay_cfg.quic.as_ref().map(|q| q.port), Some(40810));
+
+        let node_id = SecretKey::generate().public().to_string();
+        let addr = build_endpoint_addr(&node_id, &[], Some(raw)).expect("endpoint addr");
+        assert!(
+            addr.addrs
+                .contains(&TransportAddr::Relay(expected_url.clone())),
+            "EndpointAddr relay must match RelayMap key verbatim"
+        );
+    }
 }

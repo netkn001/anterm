@@ -23,7 +23,9 @@ pub use anterm_protocol::gateway::{
     PaneStreamOpen, PortTunnelOpen, PortTunnelReply, PushEndpoint, StreamKind, ThemeStreamMsg,
     ThemeStreamOpen, TranscriptStreamOpen,
 };
-pub use client::{GatewayClient, GatewayConnection, GatewayControlClient, GatewayThemeStream};
+pub use client::{
+    GatewayClient, GatewayConnection, GatewayControlClient, GatewayThemeStream, parse_relay_config,
+};
 #[cfg(feature = "host")]
 pub use runtime::{
     GatewayRuntime, GatewayRuntimeStatus, is_desktop_recently_active, record_desktop_activity,

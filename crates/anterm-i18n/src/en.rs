@@ -219,7 +219,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsMobileLanOnly => "LAN only",
         L10nKey::SettingsMobileLanOnlyDesc => "Disable public relay fallback and accept direct local-network connections only.",
         L10nKey::SettingsMobileRelayUrl => "Relay server URL",
-        L10nKey::SettingsMobileRelayUrlDesc => "Optional self-hosted iroh-relay URL used when direct P2P cannot punch through NAT.",
+        L10nKey::SettingsMobileRelayUrlDesc => "Optional self-hosted iroh-relay URL (append ?quic_port=PORT for custom UDP QUIC discovery port).",
         L10nKey::SettingsMobilePreventSleep => "Prevent sleep while connected",
         L10nKey::SettingsMobilePreventSleepDesc => "Keep this computer awake while an active mobile session is attached.",
         L10nKey::SettingsMobileSilenceWhenActive => "Silence mobile push when active here",

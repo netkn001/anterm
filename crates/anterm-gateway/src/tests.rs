@@ -300,3 +300,88 @@ async fn end_to_end_iroh_pairing_transcript_port_tunnel_and_revocation() {
     phone.close().await;
     server.shutdown().await;
 }
+
+/// Opt-in live relay round-trip verification:
+/// `ANTERM_TEST_RELAY_URL="https://relay.example.com?quic_port=40810" cargo test -p anterm-gateway live_relay_pairing_and_connect -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "requires ANTERM_TEST_RELAY_URL pointing to a reachable iroh-relay"]
+async fn live_relay_pairing_and_connect() {
+    let relay_url = std::env::var("ANTERM_TEST_RELAY_URL")
+        .expect("set ANTERM_TEST_RELAY_URL to run live relay verification");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = GatewayStore::open(dir.path().to_path_buf());
+    store
+        .update_config(|c| {
+            c.enabled = true;
+            c.lan_only = false;
+            c.relay_url = Some(relay_url.clone());
+        })
+        .expect("save config");
+
+    let (theme_tx, _theme_rx) =
+        tokio::sync::watch::channel(Some(sample_theme("github_dark", true, 0x0d1117)));
+    let backend = Arc::new(MockBackend {
+        transcript_path: Mutex::new(None),
+        preview_ports: Mutex::new(HashSet::new()),
+        theme_tx,
+    });
+
+    let server = GatewayServer::start(store, backend)
+        .await
+        .expect("gateway server start");
+
+    // Force pure-relay path (strip LAN direct addresses so traffic MUST traverse the relay).
+    let mut bundle = server
+        .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+        .expect("issue bundle");
+    assert_eq!(bundle.relay_url.as_deref(), Some(relay_url.as_str()));
+    bundle.lan_addrs.clear();
+
+    // Give the host endpoint a brief moment to establish its home relay + QAD report.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    let phone_key = SecretKey::generate();
+    let phone = GatewayClient::bind(phone_key, Some(&relay_url), false)
+        .await
+        .expect("phone bind");
+
+    let reply = phone
+        .pair(
+            &bundle,
+            PairRequest {
+                secret_b64: bundle.secret_b64.clone(),
+                device_name: "Relay Verification Client".into(),
+                platform: "test".into(),
+                app_version: "0.4.0".into(),
+                requested_role: MobileRole::Interactive,
+            },
+        )
+        .await
+        .expect("relay pairing must succeed");
+    assert!(reply.ok, "pair failed: {:?}", reply.error);
+
+    let conn = phone
+        .connect(&bundle.node_id, &[], Some(&relay_url))
+        .await
+        .expect("relay reconnect must succeed");
+    let mut theme_stream = conn
+        .open_theme(ThemeStreamOpen::default())
+        .await
+        .expect("open theme stream over relay");
+    let initial = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        theme_stream.next_update(),
+    )
+    .await
+    .expect("theme update timed out")
+    .expect("theme update recv");
+    assert_eq!(
+        initial.theme.as_ref().map(|t| t.id.as_str()),
+        Some("github_dark")
+    );
+
+    conn.close();
+    phone.close().await;
+    server.shutdown().await;
+}

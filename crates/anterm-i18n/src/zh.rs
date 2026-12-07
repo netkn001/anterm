@@ -198,7 +198,7 @@ pub fn translate_zh(key: L10nKey) -> &'static str {
         L10nKey::SettingsMobileLanOnly => "仅局域网直连",
         L10nKey::SettingsMobileLanOnlyDesc => "禁用公网中继回退，仅接受同一局域网内的直连。",
         L10nKey::SettingsMobileRelayUrl => "中继服务器地址",
-        L10nKey::SettingsMobileRelayUrlDesc => "可选的自建 iroh-relay 地址，用于 P2P 无法穿透 NAT 时的加密中继。",
+        L10nKey::SettingsMobileRelayUrlDesc => "可选的自建 iroh-relay 地址（支持 ?quic_port=端口 自定义 UDP QUIC 探测端口），用于跨网加密中继。",
         L10nKey::SettingsMobilePreventSleep => "移动端连接时防休眠",
         L10nKey::SettingsMobilePreventSleepDesc => "当有手机端保持连接时，阻止此电脑自动休眠。",
         L10nKey::SettingsMobileSilenceWhenActive => "桌面活跃时静默推送",
