@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- **Real-time mobile desktop theme sync**: stream active desktop themes (built-in, custom YAML/Ghostty/iTerm, gradients, and Follow-System light/dark) over `anterm-gateway` so the iOS companion follows PC theme changes live and launches directly into the cached host theme.
+- **Antigravity (`agy`) mobile transcript & block Markdown UI**: added `agy` transcript discovery and full JSONL parsing (prompts, thinking, tool calls/results, inline edit/write diffs, task checklists, background tasks) with reset detection, native SwiftUI block/inline Markdown rendering, layered tool/diff cards, redesigned uniform tab cards, and TUI navigation keys in Reflow/Terminal modes.
+- **Custom relay UDP QUIC discovery port (`?quic_port=`)**: `anterm-gateway` now supports overriding or disabling the `iroh-relay` UDP QUIC address discovery port via `?quic_port=<1..=65535|off>` (or `quic-port`) on the relay URL while keeping canonical URLs aligned across `RelayMap` and `EndpointAddr`.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
