@@ -33,6 +33,82 @@ struct MobilePaneItem: Identifiable, Hashable {
     var listeningPorts: [UInt16]
 }
 
+/// Pair of an active AI coding-agent pane and its owning desktop tab, surfaced
+/// at the top of the mobile workbench as the primary focal point.
+struct MobileAgentSession: Identifiable, Hashable {
+    var id: UInt64 { pane.id }
+    let tab: MobileTabItem
+    let pane: MobilePaneItem
+}
+
+/// One sidebar-style section of workspaces grouped by primary tag (or `nil`
+/// for untagged tabs, always placed last to match the desktop sidebar).
+struct MobileWorkspaceSection: Identifiable {
+    var id: String { tag ?? "__untagged__" }
+    let tag: String?
+    let tabs: [MobileTabItem]
+}
+
+enum MobileDisplayFormat {
+    static func agentDisplayName(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity", "agy": "Antigravity"
+        case "claude", "claude-code": "Claude"
+        case "codex": "Codex"
+        case "gemini": "Gemini"
+        case "opencode": "OpenCode"
+        case "copilot": "Copilot"
+        case "cursor": "Cursor"
+        case "codebuddy": "CodeBuddy"
+        case "traecode", "traecli": "Trae"
+        case "ohmypi", "omp": "Oh My Pi"
+        case "qodercli": "Qoder"
+        case "qoderclicn": "Qoder CN"
+        default: raw.capitalized
+        }
+    }
+
+    static func abbreviateHome(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["/Users/", "/home/"] {
+            if trimmed.hasPrefix(prefix) {
+                let rest = trimmed.dropFirst(prefix.count)
+                if let slashIdx = rest.firstIndex(of: "/") {
+                    let username = rest[..<slashIdx]
+                    if !username.isEmpty && username != "Shared" {
+                        let tail = rest[slashIdx...]
+                        return tail == "/" ? "~" : "~\(tail)"
+                    }
+                } else if !rest.isEmpty && rest != "Shared" {
+                    return "~"
+                }
+            }
+        }
+        return trimmed
+    }
+
+    static func shortLeaf(_ raw: String) -> String {
+        let abbreviated = abbreviateHome(raw)
+        if abbreviated == "~" || abbreviated == "/" {
+            return abbreviated
+        }
+        let cleaned = abbreviated.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+        if let last = cleaned.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last,
+           !last.isEmpty {
+            return String(last)
+        }
+        return abbreviated
+    }
+
+    static func normalizedComparablePath(_ raw: String) -> String {
+        var path = abbreviateHome(raw)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+}
+
 @MainActor
 final class MobileWorkbenchStore: ObservableObject {
     @Published var pairedHosts: [FfiPairedHost] = []
@@ -109,24 +185,99 @@ final class MobileWorkbenchStore: ObservableObject {
         tabs.flatMap(\.panes).filter { $0.agentStatus == .waiting }
     }
 
+    /// All live AI coding-agent panes sorted by urgency:
+    /// waiting approval -> actively working -> desktop focused -> ready/idle.
+    var agentSessions: [MobileAgentSession] {
+        let pairs: [MobileAgentSession] = tabs.flatMap { tab in
+            tab.panes
+                .filter { $0.agentName != nil }
+                .map { MobileAgentSession(tab: tab, pane: $0) }
+        }
+        return pairs.sorted { lhs, rhs in
+            let lRank = agentPriorityRank(lhs)
+            let rRank = agentPriorityRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+            return lhs.pane.id < rhs.pane.id
+        }
+    }
+
+    private func agentPriorityRank(_ session: MobileAgentSession) -> Int {
+        switch session.pane.agentStatus {
+        case .waiting: return 0
+        case .error: return 1
+        case .working: return session.tab.desktopFocused ? 2 : 3
+        case .idle: return session.tab.desktopFocused ? 4 : 5
+        }
+    }
+
+    /// Tags in desktop catalog order (preserving the order delivered by the snapshot).
     var availableTags: [String] {
-        let raw = tabs.compactMap(\.tag)
-        return Array(Set(raw)).sorted()
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for tab in tabs {
+            if let tag = tab.tag, seen.insert(tag).inserted {
+                ordered.append(tag)
+            }
+        }
+        return ordered
     }
 
     var filteredTabs: [MobileTabItem] {
-        guard let selectedTag else { return tabs }
-        return tabs.filter { $0.tag == selectedTag }
+        if let selectedTag {
+            return tabs.filter { $0.tag == selectedTag }
+        }
+        // Keep tagged tabs first in PC catalog order and always put untagged tabs last.
+        let tagged = tabs.filter { $0.tag != nil }
+        let untagged = tabs.filter { $0.tag == nil }
+        return tagged + untagged
     }
 
-    /// Returns the desktop's currently focused pane for explicit Handoff ("Follow Desktop Tab").
-    var desktopFocusedPane: MobilePaneItem? {
-        if let activeId = desktopActiveTabId,
-           let tab = tabs.first(where: { $0.id == activeId }),
-           let pane = tab.panes.first {
-            return pane
+    /// Tabs grouped into PC-matching tag sections with untagged tabs trailing at the end.
+    var workspaceSections: [MobileWorkspaceSection] {
+        if let selectedTag {
+            let matched = tabs.filter { $0.tag == selectedTag }
+            return matched.isEmpty ? [] : [MobileWorkspaceSection(tag: selectedTag, tabs: matched)]
         }
-        return tabs.first(where: { $0.desktopFocused })?.panes.first
+
+        var sections: [MobileWorkspaceSection] = []
+        for tag in availableTags {
+            let group = tabs.filter { $0.tag == tag }
+            if !group.isEmpty {
+                sections.append(MobileWorkspaceSection(tag: tag, tabs: group))
+            }
+        }
+        let untagged = tabs.filter { $0.tag == nil }
+        if !untagged.isEmpty {
+            sections.append(MobileWorkspaceSection(tag: nil, tabs: untagged))
+        }
+        return sections
+    }
+
+    var desktopFocusedTab: MobileTabItem? {
+        if let activeId = desktopActiveTabId,
+           let tab = tabs.first(where: { $0.id == activeId }) {
+            return tab
+        }
+        return tabs.first(where: { $0.desktopFocused })
+    }
+
+    func tab(forPaneId paneId: UInt64) -> MobileTabItem? {
+        tabs.first(where: { tab in tab.panes.contains(where: { $0.id == paneId }) })
+    }
+
+    /// Best default pane when tapping a workspace tab directly: prefers waiting,
+    /// working, or any coding agent pane over plain background shells.
+    func primaryPane(for tab: MobileTabItem) -> MobilePaneItem? {
+        tab.panes.first(where: { $0.agentStatus == .waiting })
+            ?? tab.panes.first(where: { $0.agentStatus == .working })
+            ?? tab.panes.first(where: { $0.agentName != nil })
+            ?? tab.panes.first
+    }
+
+    /// Returns the desktop's currently focused primary pane (prefers agent over empty shell).
+    var desktopFocusedPane: MobilePaneItem? {
+        guard let tab = desktopFocusedTab else { return nil }
+        return primaryPane(for: tab)
     }
 
     func parsePairingPreview(_ uri: String) -> FfiPairingInfo? {

@@ -27,6 +27,47 @@ struct ActivePaneView: View {
         store.activePane ?? pane
     }
 
+    private var parentTab: MobileTabItem? {
+        store.tab(forPaneId: livePane.id)
+    }
+
+    private var headerPrimaryTitle: String {
+        if let tabTitle = parentTab?.title, !tabTitle.isEmpty {
+            return MobileDisplayFormat.abbreviateHome(tabTitle)
+        }
+        return MobileDisplayFormat.abbreviateHome(livePane.title)
+    }
+
+    private var headerSubtitle: String? {
+        if let agent = livePane.agentName {
+            let name = MobileDisplayFormat.agentDisplayName(agent)
+            switch livePane.agentStatus {
+            case .waiting: return "\(name) · Waiting"
+            case .working: return "\(name) · Working"
+            case .error: return "\(name) · Error"
+            case .idle: return name
+            }
+        }
+        if let cwd = livePane.cwd {
+            let abbr = MobileDisplayFormat.abbreviateHome(cwd)
+            if MobileDisplayFormat.normalizedComparablePath(abbr)
+                != MobileDisplayFormat.normalizedComparablePath(headerPrimaryTitle) {
+                return abbr
+            }
+        }
+        return nil
+    }
+
+    private var headerStatusDotColor: Color? {
+        guard livePane.agentName != nil else { return nil }
+        return switch livePane.agentStatus {
+        case .waiting: theme.warning
+        case .working: theme.accent
+        case .error: theme.danger
+        case .idle: nil
+        }
+    }
+
     private var theme: MobileTheme {
         store.theme
     }
@@ -92,14 +133,41 @@ struct ActivePaneView: View {
             }
 
             composerBar
-            adaptiveKeyboardAccessoryBar
+
+            if store.renderLayer != .transcript {
+                adaptiveKeyboardAccessoryBar
+            } else if composerFocused {
+                agentKeyboardAccessoryBar
+            }
         }
         .foregroundStyle(theme.foreground)
         .background(theme.canvasBackground.ignoresSafeArea())
         .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
-        .navigationTitle(livePane.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    Text(headerPrimaryTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.foreground)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitle = headerSubtitle {
+                        HStack(spacing: 4) {
+                            if let dot = headerStatusDotColor {
+                                Circle()
+                                    .fill(dot)
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(theme.mutedForeground)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if livePane.cwd != nil {
                     Button {
@@ -288,7 +356,7 @@ struct ActivePaneView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(theme.barBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -299,11 +367,16 @@ struct ActivePaneView: View {
 
     // MARK: - Layer 1: Native Agent Transcript Stream (0% PC PTY impact)
 
+    private var groupedTranscriptBlocks: [TranscriptDisplayBlock] {
+        TranscriptDisplayBlock.group(store.transcriptEntries)
+    }
+
     private var transcriptStreamView: some View {
-        ScrollViewReader { proxy in
+        let blocks = groupedTranscriptBlocks
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if store.transcriptEntries.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if blocks.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "sparkles")
                                 .font(.title2)
@@ -318,16 +391,30 @@ struct ActivePaneView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 48)
                     } else {
-                        ForEach(store.transcriptEntries, id: \.seq) { entry in
-                            TranscriptEntryCard(entry: entry, theme: theme) {
-                                selectedDiffEntry = entry
-                                showTranscriptDiffSheet = true
+                        ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
+                            switch block {
+                            case .single(let entry):
+                                TranscriptEntryCard(entry: entry, theme: theme) {
+                                    selectedDiffEntry = entry
+                                    showTranscriptDiffSheet = true
+                                }
+                            case .activityGroup(let entries):
+                                let isLiveTail = idx == blocks.count - 1 && livePane.agentStatus == .working
+                                TranscriptActivityGroupCard(
+                                    entries: entries,
+                                    isLiveWorking: isLiveTail,
+                                    theme: theme
+                                )
                             }
-                            .id(entry.seq)
                         }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("transcript-bottom")
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -340,9 +427,9 @@ struct ActivePaneView: View {
                 }
             }
             .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
-                if let lastSeq {
+                if lastSeq != nil {
                     withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(lastSeq, anchor: .bottom)
+                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
                     }
                 }
             }
@@ -726,6 +813,28 @@ struct ActivePaneView: View {
         }
     }
 
+    private var agentKeyboardAccessoryBar: some View {
+        HStack(spacing: 8) {
+            keyChip("/") { promptDraft.append("/") }
+            keyChip("@") { promptDraft.append("@") }
+            Spacer()
+            Button {
+                dismissKeyboard()
+            } label: {
+                Image(systemName: "keyboard.chevron.compact.down")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(theme.mutedForeground)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Keyboard")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(theme.accessoryBarBackground)
+    }
+
     private var adaptiveKeyboardAccessoryBar: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -814,6 +923,168 @@ struct ActivePaneView: View {
     }
 }
 
+private enum TranscriptDisplayBlock: Identifiable {
+    case single(FfiTranscriptEntry)
+    case activityGroup([FfiTranscriptEntry])
+
+    var id: UInt64 {
+        switch self {
+        case .single(let entry):
+            return entry.seq
+        case .activityGroup(let entries):
+            return entries.first?.seq ?? 0
+        }
+    }
+
+    /// Groups consecutive intermediate entries (`thinking`, `toolCall`, `toolResult`)
+    /// into a single collapsible activity bar so user messages, AI replies, and
+    /// inline file diffs remain the unmistakable visual focus.
+    static func group(_ entries: [FfiTranscriptEntry]) -> [TranscriptDisplayBlock] {
+        var result: [TranscriptDisplayBlock] = []
+        var buffer: [FfiTranscriptEntry] = []
+
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                result.append(.activityGroup(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+
+        for entry in entries {
+            switch entry.kind {
+            case .thinking, .toolCall, .toolResult:
+                buffer.append(entry)
+            case .userPrompt, .assistantMarkdown, .editDiff, .systemNotice:
+                flushBuffer()
+                result.append(.single(entry))
+            }
+        }
+        flushBuffer()
+        return result
+    }
+}
+
+private struct TranscriptActivityGroupCard: View {
+    let entries: [FfiTranscriptEntry]
+    let isLiveWorking: Bool
+    let theme: MobileTheme
+
+    @State private var expanded: Bool = false
+
+    private var toolCalls: [FfiTranscriptEntry] {
+        entries.filter { $0.kind == .toolCall }
+    }
+
+    private var errorCount: Int {
+        entries.filter { $0.isError }.count
+    }
+
+    private var summaryTitle: String {
+        if isLiveWorking {
+            if let latestTool = toolCalls.last, !latestTool.title.isEmpty {
+                let countLabel = toolCalls.count > 1 ? " (\(toolCalls.count) steps)" : ""
+                return "\(latestTool.title)\(countLabel)"
+            }
+            return "Thinking…"
+        }
+        if toolCalls.isEmpty {
+            return entries.count == 1 ? "Thought process" : "Thought process (\(entries.count))"
+        }
+        let stepWord = toolCalls.count == 1 ? "1 step" : "\(toolCalls.count) steps"
+        var uniqueTools: [String] = []
+        for call in toolCalls {
+            let raw = call.toolName ?? call.title
+            let clean = friendlyToolLabel(raw)
+            if !clean.isEmpty && !uniqueTools.contains(clean) {
+                uniqueTools.append(clean)
+            }
+            if uniqueTools.count == 2 { break }
+        }
+        if uniqueTools.isEmpty {
+            return stepWord
+        }
+        return "\(stepWord) · \(uniqueTools.joined(separator: ", "))"
+    }
+
+    private func friendlyToolLabel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "run_command", "bash", "shell": "command"
+        case "read_file", "read": "read"
+        case "edit_file", "edit", "multiedit": "edit"
+        case "write_file", "write": "write"
+        case "update_steps": "plan"
+        case "search_web": "search"
+        case "invoke_subagent": "subagent"
+        default: raw
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if isLiveWorking {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if errorCount > 0 {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(theme.danger)
+                    } else {
+                        Image(systemName: toolCalls.isEmpty ? "brain" : "bolt.fill")
+                            .font(.caption2)
+                            .foregroundStyle(theme.mutedForeground)
+                    }
+
+                    Text(summaryTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(isLiveWorking ? theme.foreground : theme.mutedForeground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if errorCount > 0 {
+                        Text("\(errorCount) err")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(theme.danger)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(theme.danger.opacity(theme.isDark ? 0.2 : 0.12), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.mutedForeground.opacity(0.65))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    errorCount > 0
+                        ? theme.danger.opacity(theme.isDark ? 0.10 : 0.06)
+                        : theme.subtleSurface.opacity(theme.isDark ? 0.65 : 0.65),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(entries, id: \.seq) { item in
+                        TranscriptEntryCard(entry: item, theme: theme, onOpenDiff: {})
+                    }
+                }
+                .padding(.leading, 8)
+            }
+        }
+    }
+}
+
 private struct TranscriptEntryCard: View {
     let entry: FfiTranscriptEntry
     let theme: MobileTheme
@@ -850,11 +1121,14 @@ private struct TranscriptEntryCard: View {
                 MarkdownContentView(markdown: entry.body, theme: theme)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+            .padding(13)
+            .background(
+                theme.isDark ? theme.cardBackground : theme.elevatedSurface,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(theme.border.opacity(0.45), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(theme.border.opacity(0.42), lineWidth: 1)
             )
 
         case .thinking:

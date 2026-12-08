@@ -1336,15 +1336,45 @@ fn build_workspace_snapshot(
         agent_states.into_iter().map(|a| (a.pane_id, a)).collect();
 
     let active_tab_id = machine.active_tab.map(|t| t.to_string());
-    let mut tabs = Vec::with_capacity(machine.tabs.len());
     let mut waiting_panes = Vec::new();
 
-    for tab in machine.tabs {
+    // Order tabs identically to desktop's left sidebar (`sidebar_tag_sections`):
+    // each tab is assigned its primary valid tag (first id in `tab.tags` present
+    // in `machine.tags`), grouped in `machine.tags.tags` catalog order, followed
+    // by all untagged tabs at the end.
+    let primary_tags: Vec<Option<anterm_protocol::tag::TagId>> = machine
+        .tabs
+        .iter()
+        .map(|tab| {
+            tab.tags
+                .iter()
+                .copied()
+                .find(|tid| machine.tags.get(*tid).is_some())
+        })
+        .collect();
+
+    let mut ordered_indices = Vec::with_capacity(machine.tabs.len());
+    for def in &machine.tags.tags {
+        for (i, primary) in primary_tags.iter().enumerate() {
+            if *primary == Some(def.id) {
+                ordered_indices.push(i);
+            }
+        }
+    }
+    for (i, primary) in primary_tags.iter().enumerate() {
+        if primary.is_none() {
+            ordered_indices.push(i);
+        }
+    }
+
+    let mut tabs = Vec::with_capacity(machine.tabs.len());
+    let raw_tabs = machine.tabs;
+
+    for idx in ordered_indices {
+        let tab = &raw_tabs[idx];
         let tab_id_str = tab.id.to_string();
-        let tag_label = tab
-            .tags
-            .first()
-            .and_then(|tid| machine.tags.get(*tid))
+        let tag_label = primary_tags[idx]
+            .and_then(|tid| machine.tags.get(tid))
             .map(|def| def.name.clone());
         let pane_ids = tab.root.pane_ids();
         let mut pane_summaries = Vec::with_capacity(pane_ids.len());
@@ -1404,6 +1434,7 @@ fn build_workspace_snapshot(
 
         let tab_title = tab
             .name
+            .clone()
             .filter(|n| !n.trim().is_empty())
             .or_else(|| pane_summaries.first().map(|p| p.title.clone()))
             .unwrap_or_else(|| "Terminal".to_string());
@@ -1598,5 +1629,75 @@ mod tests {
         // Empty after stripping `user@host:` falls back to `rec.title` ("zsh").
         assert_eq!(snap.tabs[1].title, "zsh");
         assert_eq!(snap.tabs[1].panes[0].title, "zsh");
+    }
+
+    #[test]
+    fn build_workspace_snapshot_groups_tabs_by_pc_tag_catalog_order_with_untagged_last() {
+        use anterm_protocol::tag::{SidebarTags, TagColor};
+
+        let mut catalog = SidebarTags::default();
+        let tag_anterm = catalog.create("anterm", TagColor::Teal).unwrap();
+        let tag_antium = catalog.create("antium", TagColor::Purple).unwrap();
+
+        let mut machine = Machine::default();
+        machine.tags = catalog;
+        machine.tabs = vec![
+            Tab {
+                id: TabId::new(),
+                name: Some("anterm".into()),
+                tags: vec![tag_anterm],
+                root: PaneNode::Leaf { pane: 1 },
+                hibernated: false,
+            },
+            Tab {
+                id: TabId::new(),
+                name: Some("downloads".into()),
+                tags: Vec::new(),
+                root: PaneNode::Leaf { pane: 2 },
+                hibernated: false,
+            },
+            Tab {
+                id: TabId::new(),
+                name: Some("antium".into()),
+                tags: vec![tag_antium],
+                root: PaneNode::Leaf { pane: 3 },
+                hibernated: false,
+            },
+            Tab {
+                id: TabId::new(),
+                name: Some("antesk".into()),
+                tags: vec![tag_antium],
+                root: PaneNode::Leaf { pane: 4 },
+                hibernated: false,
+            },
+            Tab {
+                id: TabId::new(),
+                name: Some("yb".into()),
+                tags: Vec::new(),
+                root: PaneNode::Leaf { pane: 5 },
+                hibernated: false,
+            },
+        ];
+
+        let snap = build_workspace_snapshot(
+            "mac",
+            machine,
+            Vec::new(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let titles: Vec<&str> = snap.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["anterm", "antium", "antesk", "downloads", "yb"]);
+        let tags: Vec<Option<&str>> = snap.tabs.iter().map(|t| t.tag.as_deref()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                Some("anterm"),
+                Some("antium"),
+                Some("antium"),
+                None,
+                None,
+            ]
+        );
     }
 }
