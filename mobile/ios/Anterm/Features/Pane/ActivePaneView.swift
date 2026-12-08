@@ -22,6 +22,25 @@ struct ActivePaneView: View {
     @State private var showRepoDiffSheet: Bool = false
     @State private var showFileBrowserSheet: Bool = false
     @State private var reflowFollowBottom: Bool = true
+    @State private var reflowNeedsInitialScroll: Bool = true
+    @State private var reflowViewportHeight: CGFloat = 0
+    @State private var reflowContentHeight: CGFloat = 0
+    @State private var reflowIsUserScrolling: Bool = false
+    @State private var reflowScrollTask: Task<Void, Never>?
+
+    @State private var transcriptFollowBottom: Bool = true
+    @State private var transcriptViewportHeight: CGFloat = 0
+    @State private var transcriptContentHeight: CGFloat = 0
+    @State private var transcriptIsUserScrolling: Bool = false
+    @State private var transcriptScrollTask: Task<Void, Never>?
+
+    private var reflowContentOverflows: Bool {
+        reflowViewportHeight > 0 && reflowContentHeight > reflowViewportHeight + 2
+    }
+
+    private var transcriptContentOverflows: Bool {
+        transcriptViewportHeight > 0 && transcriptContentHeight > transcriptViewportHeight + 2
+    }
 
     private var livePane: MobilePaneItem {
         store.activePane ?? pane
@@ -415,24 +434,99 @@ struct ActivePaneView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
+                .background(
+                    GeometryReader { contentGeo in
+                        Color.clear
+                            .onAppear {
+                                if !usesNativeScrollGeometry {
+                                    transcriptContentHeight = contentGeo.size.height
+                                }
+                            }
+                            .onChange(of: contentGeo.size.height) { _, newHeight in
+                                if !usesNativeScrollGeometry {
+                                    transcriptContentHeight = newHeight
+                                    if !transcriptIsUserScrolling
+                                        && transcriptFollowBottom
+                                        && transcriptContentOverflows {
+                                        scrollTranscriptToBottom(proxy, animated: false)
+                                    }
+                                }
+                            }
+                    }
+                )
             }
-            .defaultScrollAnchor(.bottom)
+            .trackScrollOverflow(
+                onMetricsChange: { metrics in
+                    transcriptViewportHeight = metrics.containerHeight
+                    transcriptContentHeight = metrics.contentHeight
+                    if transcriptIsUserScrolling {
+                        transcriptFollowBottom = metrics.isNearBottom
+                    } else if !metrics.overflows {
+                        transcriptFollowBottom = true
+                    } else if transcriptFollowBottom && !metrics.isNearBottom {
+                        scrollTranscriptToBottom(proxy, animated: false, force: true)
+                    }
+                },
+                onUserScrollingChange: { isUserScrolling in
+                    transcriptIsUserScrolling = isUserScrolling
+                    if isUserScrolling {
+                        transcriptScrollTask?.cancel()
+                    }
+                },
+                onFallbackViewportHeightChange: { height in
+                    transcriptViewportHeight = height
+                }
+            )
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture {
                 if composerFocused { dismissKeyboard() }
             }
+            .onAppear {
+                transcriptFollowBottom = true
+                if transcriptContentOverflows {
+                    scrollTranscriptToBottom(proxy, animated: false)
+                }
+            }
+            .onDisappear {
+                transcriptScrollTask?.cancel()
+                transcriptScrollTask = nil
+            }
             .onChange(of: store.renderLayer) { _, nextLayer in
                 if nextLayer == .transcript {
+                    transcriptFollowBottom = true
                     Task { await store.ensureTranscriptAttached(for: livePane) }
                 }
             }
             .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
-                if lastSeq != nil {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
+                if lastSeq != nil, !transcriptIsUserScrolling, transcriptFollowBottom, transcriptContentOverflows {
+                    scrollTranscriptToBottom(proxy, animated: true)
                 }
             }
+        }
+    }
+
+    private func scrollTranscriptToBottom(_ proxy: ScrollViewProxy, animated: Bool, force: Bool = false) {
+        guard force || transcriptContentOverflows else { return }
+        let perform = {
+            if animated {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+            }
+        }
+        perform()
+        transcriptScrollTask?.cancel()
+        transcriptScrollTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled,
+                  transcriptFollowBottom,
+                  !transcriptIsUserScrolling,
+                  transcriptContentOverflows else {
+                return
+            }
+            proxy.scrollTo("transcript-bottom", anchor: .bottom)
         }
     }
 
@@ -463,45 +557,109 @@ struct ActivePaneView: View {
                             .frame(height: 1)
                             .id("reflow-bottom")
                             .onAppear {
-                                reflowFollowBottom = true
+                                if !usesNativeScrollGeometry {
+                                    reflowFollowBottom = true
+                                    reflowNeedsInitialScroll = false
+                                }
                             }
                             .onDisappear {
-                                reflowFollowBottom = false
+                                if !usesNativeScrollGeometry && !reflowNeedsInitialScroll && reflowContentOverflows {
+                                    reflowFollowBottom = false
+                                }
                             }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
+                    .background(
+                        GeometryReader { contentGeo in
+                            Color.clear
+                                .onAppear {
+                                    if !usesNativeScrollGeometry {
+                                        reflowContentHeight = contentGeo.size.height
+                                    }
+                                }
+                                .onChange(of: contentGeo.size.height) { _, newHeight in
+                                    if !usesNativeScrollGeometry {
+                                        reflowContentHeight = newHeight
+                                        if (reflowFollowBottom || reflowNeedsInitialScroll)
+                                            && reflowContentOverflows {
+                                            reflowNeedsInitialScroll = false
+                                            scrollReflowToBottom(proxy, animated: false, force: true)
+                                        }
+                                    }
+                                }
+                        }
+                    )
                 }
-                .defaultScrollAnchor(.bottom)
+                .trackScrollOverflow(
+                    onMetricsChange: { metrics in
+                        reflowViewportHeight = metrics.containerHeight
+                        reflowContentHeight = metrics.contentHeight
+                        if reflowIsUserScrolling {
+                            reflowFollowBottom = metrics.isNearBottom
+                            if !metrics.isNearBottom {
+                                reflowNeedsInitialScroll = false
+                            }
+                        } else if !metrics.overflows {
+                            reflowFollowBottom = true
+                            reflowNeedsInitialScroll = false
+                        } else if (reflowNeedsInitialScroll || reflowFollowBottom) && !metrics.isNearBottom {
+                            reflowNeedsInitialScroll = false
+                            scrollReflowToBottom(proxy, animated: false, force: true)
+                        }
+                    },
+                    onUserScrollingChange: { isUserScrolling in
+                        reflowIsUserScrolling = isUserScrolling
+                        if isUserScrolling {
+                            reflowScrollTask?.cancel()
+                        }
+                    },
+                    onFallbackViewportHeightChange: { height in
+                        reflowViewportHeight = height
+                    }
+                )
                 .scrollDismissesKeyboard(.interactively)
                 .onTapGesture {
                     if composerFocused { dismissKeyboard() }
                 }
                 .onAppear {
                     reflowFollowBottom = true
-                    scrollReflowToBottom(proxy, animated: false)
+                    reflowNeedsInitialScroll = true
+                    if reflowContentOverflows {
+                        reflowNeedsInitialScroll = false
+                        scrollReflowToBottom(proxy, animated: false, force: true)
+                    }
+                }
+                .onDisappear {
+                    reflowScrollTask?.cancel()
+                    reflowScrollTask = nil
                 }
                 .onChange(of: store.renderLayer) { _, layer in
                     if layer == .reflow {
                         reflowFollowBottom = true
-                        scrollReflowToBottom(proxy, animated: false)
+                        reflowNeedsInitialScroll = true
+                        if reflowContentOverflows {
+                            reflowNeedsInitialScroll = false
+                            scrollReflowToBottom(proxy, animated: false, force: true)
+                        }
                     }
                 }
                 .onChange(of: store.reflowRevision) { _, _ in
-                    if reflowFollowBottom {
+                    if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
                         scrollReflowToBottom(proxy, animated: false)
                     }
                 }
                 .onChange(of: store.reflowLines.count) { _, _ in
-                    if reflowFollowBottom {
+                    if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
                         scrollReflowToBottom(proxy, animated: false)
                     }
                 }
 
-                if !reflowFollowBottom && !store.reflowLines.isEmpty {
+                if !reflowFollowBottom && reflowContentOverflows && !store.reflowLines.isEmpty {
                     Button {
                         reflowFollowBottom = true
-                        scrollReflowToBottom(proxy, animated: true)
+                        reflowNeedsInitialScroll = false
+                        scrollReflowToBottom(proxy, animated: true, force: true)
                     } label: {
                         Label("Latest", systemImage: "arrow.down")
                             .font(.caption.weight(.semibold))
@@ -520,7 +678,15 @@ struct ActivePaneView: View {
         }
     }
 
-    private func scrollReflowToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+    private var usesNativeScrollGeometry: Bool {
+        if #available(iOS 18.0, *) {
+            return true
+        }
+        return false
+    }
+
+    private func scrollReflowToBottom(_ proxy: ScrollViewProxy, animated: Bool, force: Bool = false) {
+        guard force || reflowContentOverflows else { return }
         let perform = {
             if animated {
                 withAnimation(.easeOut(duration: 0.18)) {
@@ -531,9 +697,15 @@ struct ActivePaneView: View {
             }
         }
         perform()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 35_000_000)
-            guard reflowFollowBottom else { return }
+        reflowScrollTask?.cancel()
+        reflowScrollTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled,
+                  reflowFollowBottom,
+                  !reflowIsUserScrolling,
+                  reflowContentOverflows else {
+                return
+            }
             proxy.scrollTo("reflow-bottom", anchor: .bottom)
         }
     }
@@ -1299,5 +1471,59 @@ private struct TranscriptEntryCard: View {
         text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
+    }
+}
+
+private struct ScrollOverflowMetrics: Equatable {
+    var contentHeight: CGFloat
+    var containerHeight: CGFloat
+    var isNearBottom: Bool
+
+    var overflows: Bool {
+        containerHeight > 0 && contentHeight > containerHeight + 2
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func trackScrollOverflow(
+        onMetricsChange: @escaping (ScrollOverflowMetrics) -> Void,
+        onUserScrollingChange: @escaping (Bool) -> Void,
+        onFallbackViewportHeightChange: @escaping (CGFloat) -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            self
+                .onScrollGeometryChange(for: ScrollOverflowMetrics.self) { geo in
+                    let contentHeight = geo.contentSize.height.rounded()
+                    let containerHeight = geo.containerSize.height.rounded()
+                    let overflows = containerHeight > 0 && contentHeight > containerHeight + 2
+                    let distanceFromBottom = max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    return ScrollOverflowMetrics(
+                        contentHeight: contentHeight,
+                        containerHeight: containerHeight,
+                        isNearBottom: !overflows || distanceFromBottom <= 36
+                    )
+                } action: { _, metrics in
+                    onMetricsChange(metrics)
+                }
+                .onScrollPhaseChange { _, newPhase in
+                    let userDriven = newPhase == .tracking
+                        || newPhase == .interacting
+                        || newPhase == .decelerating
+                    onUserScrollingChange(userDriven)
+                }
+        } else {
+            self.background(
+                GeometryReader { viewportGeo in
+                    Color.clear
+                        .onAppear {
+                            onFallbackViewportHeightChange(viewportGeo.size.height)
+                        }
+                        .onChange(of: viewportGeo.size.height) { _, newHeight in
+                            onFallbackViewportHeightChange(newHeight)
+                        }
+                }
+            )
+        }
     }
 }
