@@ -127,7 +127,7 @@ final class MobileWorkbenchStore: ObservableObject {
     @Published var isRefreshingWorkspace: Bool = false
 
     @Published var activePane: MobilePaneItem?
-    @Published var renderLayer: PaneRenderLayer = .transcript
+    @Published var renderLayer: PaneRenderLayer = .reflow
     @Published var transcriptEntries: [FfiTranscriptEntry] = []
     @Published var reflowLines: [FfiReflowLine] = []
     @Published var reflowRevision: UInt64 = 0
@@ -616,7 +616,7 @@ final class MobileWorkbenchStore: ObservableObject {
 
         closeActivePane()
         activePane = pane
-        renderLayer = preserveLayer ? savedLayer : (pane.hasTranscript ? .transcript : .reflow)
+        renderLayer = preserveLayer ? savedLayer : .reflow
         if preserveLayer {
             reflowLines = savedReflow
             metalFrameBytes = savedMetal

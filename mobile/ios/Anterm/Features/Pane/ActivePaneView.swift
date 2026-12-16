@@ -671,6 +671,7 @@ struct ActivePaneView: View {
             }
             .onAppear {
                 transcriptFollowBottom = true
+                Task { await store.ensureTranscriptAttached(for: livePane) }
                 if transcriptContentOverflows {
                     scrollTranscriptToBottom(proxy, animated: false)
                 }
