@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+### Changed
+
+- **GPUI Kit 1.0.0 & official GPUI 0.3.0 upgrade**: upgraded the workspace UI runtime from `gpui-kit 0.10.0` (`gpui-pre` snapshots) to stable `gpui-kit 1.0.0` backed by official standalone `gpui 0.3.0` / `gpui_platform 0.3.0`, updated dev-profile optimization packages (`gpui`, `gpui_platform`, `gpui-macros`, `harfrust`), and deduplicated workspace `resvg`/`usvg 0.49` and `notify 9` dependency trees.
+- **Async window lifecycle & `driver` feature**: migrated desktop window and Settings window creation to `gpui_kit::open_window` with async completion delivery for cold-start/tray actions and duplicate-open protection, and added an opt-in `driver` Cargo feature on `anterm-app` for `gpui_kit::driver` visual verification.
+- **Hot-path rendering optimizations**: gated `CodeEditorWorkspace` input observers so idle 500ms cursor blink no longer redraws the entire workspace, cached rendered Markdown preview text between edits, cached flattened Git SCM change lists and virtual-list item sizes across scroll/commit frames, lazily formatted search hit tooltips, and removed duplicate per-row string allocations.
+
+### Added
+
+- **GPUI Kit 1.0 UI, editor & accessibility improvements**: enabled split-pane focused active-line highlighting (`active_line_only_when_focused`), atomic directional multi-selections for Helix (`set_selections`), Markdown preview selection containment (`contain_text_selection`), native destructive menu styling (`PopupMenuItem::danger()`), button pressed/hover-foreground polish, toggle `aria_toggled` states, and missing menu/icon-button accessibility names.
+
+### Fixed
+
+- **IME composition & context-menu click-through**: added `is_composing()` guards across the code editor (Helix, Escape, open-file picker), Agent Composer, and Command Palette so CJK IME preedit is never swallowed; enabled `.occlude(true)` on all 13 context menus so outside dismiss clicks no longer pass through to terminals or controls beneath.
+- **Button variant background overrides**: removed redundant `.bg(...)` overrides on custom `Button` variants in `anterm-ui-kit` that previously masked hover, active, and disabled states.
+
 ## [0.5.1] - 2026-12-16
 
 ### Added
@@ -80,7 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/netkn001/anterm/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/netkn001/anterm/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/netkn001/anterm/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/netkn001/anterm/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/netkn001/anterm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/netkn001/anterm/compare/v0.1.0...v0.2.0
