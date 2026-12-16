@@ -4,6 +4,7 @@ struct WorkbenchView: View {
     @EnvironmentObject private var store: MobileWorkbenchStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedPaneForNav: MobilePaneItem?
+    @State private var expandedTabIds: Set<String> = []
     @State private var hostBeingRenamed: FfiPairedHost?
     @State private var renameDraft: String = ""
 
@@ -17,7 +18,7 @@ struct WorkbenchView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: isCompactHeight ? 12 : 18) {
+            VStack(alignment: .leading, spacing: isCompactHeight ? 14 : 24) {
                 if let err = store.errorBanner {
                     errorBannerView(err)
                 }
@@ -44,7 +45,7 @@ struct WorkbenchView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, isCompactHeight ? 6 : (store.activeHost == nil ? 16 : 10))
+            .padding(.top, isCompactHeight ? 10 : 18)
             .padding(.bottom, isCompactHeight ? 16 : 32)
         }
         .refreshable {
@@ -71,13 +72,16 @@ struct WorkbenchView: View {
                     .disabled(store.isRefreshingWorkspace)
                     .accessibilityLabel("Refresh Workspace")
                 }
-                Button {
-                    store.showPairingSheet = true
-                } label: {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.subheadline.weight(.medium))
+
+                if store.activeHost != nil || !store.pairedHosts.isEmpty {
+                    Button {
+                        store.showPairingSheet = true
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .accessibilityLabel("Pair Desktop")
                 }
-                .accessibilityLabel("Pair Desktop")
             }
         }
         .sheet(isPresented: $store.showPairingSheet) {
@@ -353,30 +357,6 @@ struct WorkbenchView: View {
                             pairedHostCard(host)
                         }
                     }
-
-                    Button {
-                        store.showPairingSheet = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Pair Another Computer")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(theme.accent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(
-                            theme.accent.opacity(theme.isDark ? 0.14 : 0.09),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(theme.accent.opacity(0.28), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
                 }
             }
         }
@@ -467,11 +447,12 @@ struct WorkbenchView: View {
     // MARK: - Hero Section: Active Coding Agents (Balanced Medium Scale)
 
     private var activeAgentsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             sectionHeader(
-                title: store.waitingPanes.isEmpty ? "AGENTS" : "NEEDS ATTENTION",
+                title: store.waitingPanes.isEmpty ? "Agents" : "Needs Attention",
                 count: store.agentSessions.count,
-                accentColor: store.waitingPanes.isEmpty ? nil : theme.warning
+                accentColor: store.waitingPanes.isEmpty ? nil : theme.warning,
+                prominent: true
             )
 
             ForEach(store.agentSessions) { session in
@@ -498,6 +479,7 @@ struct WorkbenchView: View {
         case .error: "Error"
         case .idle: "Ready"
         }
+        let devPort = MobileDisplayFormat.previewablePort(from: pane.listeningPorts)
 
         let cardFill: Color = isWaiting
             ? theme.warning.opacity(theme.isDark ? 0.13 : 0.09)
@@ -505,83 +487,70 @@ struct WorkbenchView: View {
         let borderColor: Color = isWaiting
             ? theme.warning.opacity(0.45)
             : (isWorking || tab.desktopFocused
-                ? theme.accent.opacity(theme.isDark ? 0.42 : 0.32)
-                : theme.border.opacity(0.4))
+                ? theme.accent.opacity(theme.isDark ? 0.42 : 0.34)
+                : theme.border.opacity(0.45))
 
         return VStack(alignment: .leading, spacing: 10) {
             Button {
                 selectedPaneForNav = pane
             } label: {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 13) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(statusTint.opacity(theme.isDark ? 0.22 : 0.14))
-                                .frame(width: 34, height: 34)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(statusTint.opacity(theme.isDark ? 0.20 : 0.13))
+                                .frame(width: 42, height: 42)
                             Image(systemName: isWaiting ? "bell.badge.fill" : "sparkles")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(statusTint)
                         }
 
-                        VStack(alignment: .leading, spacing: 1.5) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             Text(MobileDisplayFormat.abbreviateHome(tab.title))
                                 .font(.headline.weight(.semibold))
                                 .foregroundStyle(theme.foreground)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text(agentLabel)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(theme.mutedForeground)
-                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(agentLabel)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(theme.mutedForeground)
+                                    .lineLimit(1)
+                                if let devPort {
+                                    Text(":\(String(devPort))")
+                                        .font(.system(.caption2, design: .monospaced).weight(.medium))
+                                        .foregroundStyle(theme.success)
+                                }
+                            }
                         }
 
                         Spacer(minLength: 6)
 
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Circle()
                                 .fill(statusTint)
                                 .frame(width: 6, height: 6)
                             Text(statusText)
                                 .font(.caption.weight(.semibold))
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(statusTint.opacity(theme.isDark ? 0.2 : 0.13), in: Capsule())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(statusTint.opacity(theme.isDark ? 0.20 : 0.12), in: Capsule())
                         .foregroundStyle(statusTint)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.mutedForeground.opacity(0.45))
                     }
 
                     if let detail = pane.agentDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !detail.isEmpty {
                         Text(detail)
                             .font(.footnote)
-                            .foregroundStyle(theme.foreground.opacity(0.86))
+                            .foregroundStyle(theme.foreground.opacity(0.84))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-                    }
-
-                    HStack(spacing: 8) {
-                        if let cwd = pane.cwd {
-                            Text(MobileDisplayFormat.abbreviateHome(cwd))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(theme.mutedForeground)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer(minLength: 6)
-                        if let firstPort = pane.listeningPorts.first {
-                            Text(":\(String(firstPort))")
-                                .font(.system(.caption, design: .monospaced).weight(.medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    theme.success.opacity(theme.isDark ? 0.18 : 0.12),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(theme.success)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.mutedForeground.opacity(0.5))
+                            .padding(.leading, 55)
                     }
                 }
                 .contentShape(Rectangle())
@@ -612,69 +581,68 @@ struct WorkbenchView: View {
                 }
             }
         }
-        .padding(isCompactHeight ? 11 : 14)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .padding(.horizontal, 15)
+        .padding(.vertical, isCompactHeight ? 11 : 14)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(borderColor, lineWidth: isWaiting || isWorking ? 1.2 : 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(borderColor, lineWidth: isWaiting || isWorking ? 1.1 : 1)
         )
         .shadow(
-            color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.45),
-            radius: 6,
+            color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.42),
+            radius: 7,
             y: 2
         )
     }
 
     private func desktopFocusHeroSection(tab: MobileTabItem, pane: MobilePaneItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            sectionHeader(title: "ON DESKTOP", count: nil, accentColor: nil)
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader(title: "On Desktop", count: nil, accentColor: nil, prominent: true)
 
             Button {
                 selectedPaneForNav = pane
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 13) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(theme.accent.opacity(theme.isDark ? 0.2 : 0.13))
-                            .frame(width: 34, height: 34)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(theme.accent.opacity(theme.isDark ? 0.20 : 0.13))
+                            .frame(width: 42, height: 42)
                         Image(systemName: "macwindow")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(theme.accent)
                     }
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 2.5) {
                         Text(MobileDisplayFormat.abbreviateHome(tab.title))
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(theme.foreground)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if let cwd = pane.cwd {
-                            Text(MobileDisplayFormat.abbreviateHome(cwd))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(theme.mutedForeground)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                        Text(workspaceSubtitle(for: tab, displayTitle: MobileDisplayFormat.abbreviateHome(tab.title)))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(theme.mutedForeground)
+                            .lineLimit(1)
                     }
                     Spacer()
                     Text("Open")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(theme.accent)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.accent.opacity(0.75))
+                        .foregroundStyle(theme.onAccent)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(theme.accent, in: Capsule())
                 }
-                .padding(14)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 14)
                 .background(
                     theme.isDark ? theme.cardBackground : theme.elevatedSurface,
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .stroke(theme.accent.opacity(theme.isDark ? 0.4 : 0.3), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(theme.accent.opacity(theme.isDark ? 0.38 : 0.30), lineWidth: 1)
                 )
                 .shadow(
-                    color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.4),
-                    radius: 6,
+                    color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.42),
+                    radius: 7,
                     y: 2
                 )
             }
@@ -682,20 +650,19 @@ struct WorkbenchView: View {
         }
     }
 
-    // MARK: - Workspaces Section (Matches PC Sidebar Tag Grouping, Untagged Last)
+    // MARK: - Workspaces Section (Floating Cards Matching Launch Screen Craft)
 
     private var workspacesSection: some View {
-        let sections = store.workspaceSections
-        let showGroupLabels = store.selectedTag == nil && !store.availableTags.isEmpty
+        let displayedTabs = store.filteredTabs
 
-        return VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(title: "WORKSPACES", count: store.filteredTabs.count, accentColor: nil)
+        return VStack(alignment: .leading, spacing: 11) {
+            sectionHeader(title: "Workspaces", count: displayedTabs.count, accentColor: nil, prominent: true)
 
             if !store.availableTags.isEmpty {
                 tagFilterBar
             }
 
-            if sections.isEmpty {
+            if displayedTabs.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "rectangle.stack")
                         .font(.title2)
@@ -705,56 +672,24 @@ struct WorkbenchView: View {
                         .foregroundStyle(theme.mutedForeground)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
+                .padding(.vertical, 30)
                 .background(
                     theme.isDark ? theme.cardBackground : theme.elevatedSurface,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(theme.border.opacity(0.4), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(theme.border.opacity(0.45), lineWidth: 1)
+                )
+                .shadow(
+                    color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.40),
+                    radius: 7,
+                    y: 2
                 )
             } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(sections) { section in
-                        VStack(alignment: .leading, spacing: 6) {
-                            if showGroupLabels {
-                                HStack(spacing: 5) {
-                                    if let tag = section.tag {
-                                        Image(systemName: "tag.fill")
-                                            .font(.system(size: 9))
-                                            .foregroundStyle(theme.mutedForeground.opacity(0.8))
-                                        Text(tag)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(theme.mutedForeground)
-                                    } else {
-                                        Text("Other")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(theme.mutedForeground.opacity(0.85))
-                                    }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 4)
-                            }
-
-                            VStack(spacing: 0) {
-                                ForEach(Array(section.tabs.enumerated()), id: \.element.id) { index, tab in
-                                    workspaceRow(for: tab, hideRedundantTag: showGroupLabels)
-                                    if index < section.tabs.count - 1 {
-                                        Rectangle()
-                                            .fill(theme.divider.opacity(theme.isDark ? 0.8 : 0.65))
-                                            .frame(height: 0.5)
-                                            .padding(.leading, 14)
-                                    }
-                                }
-                            }
-                            .background(theme.isDark ? theme.cardBackground : theme.elevatedSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(theme.border.opacity(0.42), lineWidth: 1)
-                            )
-                        }
+                VStack(spacing: isCompactHeight ? 8 : 10) {
+                    ForEach(displayedTabs) { tab in
+                        workspaceRow(for: tab)
                     }
                 }
             }
@@ -765,14 +700,19 @@ struct WorkbenchView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 tagPill(label: "All", active: store.selectedTag == nil) {
-                    store.selectedTag = nil
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.selectedTag = nil
+                    }
                 }
                 ForEach(store.availableTags, id: \.self) { tag in
                     tagPill(label: tag, active: store.selectedTag == tag) {
-                        store.selectedTag = tag
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.selectedTag = tag
+                        }
                     }
                 }
             }
+            .padding(.vertical, 1)
         }
     }
 
@@ -780,110 +720,230 @@ struct WorkbenchView: View {
         Button(action: action) {
             Text(label)
                 .font(.footnote.weight(active ? .semibold : .medium))
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 13)
                 .padding(.vertical, 6)
                 .background(
-                    active ? theme.accent : theme.subtleSurface.opacity(theme.isDark ? 0.8 : 0.78),
+                    active
+                        ? theme.accent
+                        : (theme.isDark ? theme.cardBackground : theme.elevatedSurface.opacity(0.92)),
                     in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            active ? Color.clear : theme.border.opacity(0.42),
+                            lineWidth: 0.8
+                        )
                 )
                 .foregroundStyle(active ? theme.onAccent : theme.mutedForeground)
         }
         .buttonStyle(.plain)
     }
 
-    private func workspaceRow(for tab: MobileTabItem, hideRedundantTag: Bool) -> some View {
+    private func workspaceSubtitle(for tab: MobileTabItem, displayTitle: String) -> String {
+        if let agentPane = tab.panes.first(where: { $0.agentStatus == .waiting })
+            ?? tab.panes.first(where: { $0.agentStatus == .working })
+            ?? tab.panes.first(where: { $0.agentName != nil }),
+           let rawAgent = agentPane.agentName {
+            let name = MobileDisplayFormat.agentDisplayName(rawAgent)
+            let state: String = switch agentPane.agentStatus {
+            case .waiting: "Waiting"
+            case .working: "Working"
+            case .error: "Error"
+            case .idle: "Ready"
+            }
+            if tab.panes.count > 1 {
+                return "\(name) · \(state) · \(tab.panes.count) panes"
+            }
+            return "\(name) · \(state)"
+        }
+        if tab.hibernated {
+            return "Hibernated"
+        }
+        if tab.panes.count > 1 {
+            var uniqueLeaves: [String] = []
+            for pane in tab.panes {
+                let leaf = MobileDisplayFormat.shortLeaf(pane.cwd ?? pane.title)
+                if !leaf.isEmpty && !uniqueLeaves.contains(where: { $0.caseInsensitiveCompare(leaf) == .orderedSame }) {
+                    uniqueLeaves.append(leaf)
+                }
+            }
+            if uniqueLeaves.count == 1 && uniqueLeaves[0].caseInsensitiveCompare(displayTitle) == .orderedSame {
+                return "\(tab.panes.count) terminals"
+            }
+            let preview = uniqueLeaves.prefix(3).joined(separator: ", ")
+            return preview.isEmpty ? "\(tab.panes.count) terminals" : "\(tab.panes.count) panes · \(preview)"
+        }
+        if let single = tab.panes.first {
+            let leaf = MobileDisplayFormat.shortLeaf(single.cwd ?? single.title)
+            if !leaf.isEmpty && leaf.caseInsensitiveCompare(displayTitle) != .orderedSame {
+                return leaf
+            }
+        }
+        return tab.desktopFocused ? "Active on desktop" : "Terminal"
+    }
+
+    private func workspaceRow(for tab: MobileTabItem) -> some View {
         let displayTabTitle = MobileDisplayFormat.abbreviateHome(tab.title)
         let primary = store.primaryPane(for: tab)
-        let showTag: String? = hideRedundantTag
-            ? nil
-            : tab.tag.flatMap { tag in
-                tag.caseInsensitiveCompare(displayTabTitle) == .orderedSame ? nil : tag
-            }
-        let showPaneChips = tab.panes.count > 1 || tab.panes.contains(where: { $0.agentName != nil })
+        let hasAgent = tab.panes.contains(where: { $0.agentName != nil })
+        let agentStatusDot: Color? = {
+            if tab.panes.contains(where: { $0.agentStatus == .waiting }) { return theme.warning }
+            if tab.panes.contains(where: { $0.agentStatus == .error }) { return theme.danger }
+            if tab.panes.contains(where: { $0.agentStatus == .working }) { return theme.accent }
+            return nil
+        }()
+        let iconTint: Color = agentStatusDot
+            ?? (tab.desktopFocused ? theme.accent : theme.accent.opacity(theme.isDark ? 0.85 : 0.78))
+        let iconFill: Color = (agentStatusDot != nil || tab.desktopFocused)
+            ? iconTint.opacity(theme.isDark ? 0.20 : 0.13)
+            : theme.accent.opacity(theme.isDark ? 0.12 : 0.08)
+        let borderColor: Color = tab.desktopFocused
+            ? theme.accent.opacity(theme.isDark ? 0.40 : 0.30)
+            : theme.border.opacity(0.45)
+        let hasMultiplePanes = tab.panes.count > 1
+        let isExpanded = hasMultiplePanes && expandedTabIds.contains(tab.id)
 
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                if let primary {
-                    selectedPaneForNav = primary
-                }
-            } label: {
-                HStack(spacing: 9) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(tab.desktopFocused ? theme.accent : Color.clear)
-                        .frame(width: 3, height: 19)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(displayTabTitle)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(theme.foreground)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            if tab.hibernated {
-                                Image(systemName: "moon.zzz.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(theme.mutedForeground)
-                            }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Button {
+                    if let primary {
+                        selectedPaneForNav = primary
+                    }
+                } label: {
+                    HStack(spacing: 13) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(iconFill)
+                                .frame(width: 38, height: 38)
+                            Image(systemName: hasAgent ? "sparkles" : "terminal")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(iconTint)
                         }
 
-                        if !showPaneChips,
-                           let singleCwd = tab.panes.first?.cwd {
-                            let abbr = MobileDisplayFormat.abbreviateHome(singleCwd)
-                            if MobileDisplayFormat.normalizedComparablePath(abbr)
-                                != MobileDisplayFormat.normalizedComparablePath(displayTabTitle) {
-                                Text(abbr)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(theme.mutedForeground)
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            HStack(spacing: 6) {
+                                Text(displayTabTitle)
+                                    .font(.headline.weight(.semibold))
+                                    .foregroundStyle(theme.foreground)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+
+                                if let dot = agentStatusDot {
+                                    Circle()
+                                        .fill(dot)
+                                        .frame(width: 6.5, height: 6.5)
+                                }
+
+                                if tab.hibernated {
+                                    Image(systemName: "moon.zzz.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(theme.mutedForeground.opacity(0.8))
+                                }
+                            }
+
+                            Text(workspaceSubtitle(for: tab, displayTitle: displayTabTitle))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(theme.mutedForeground)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 6)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if hasMultiplePanes {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            if isExpanded {
+                                expandedTabIds.remove(tab.id)
+                            } else {
+                                expandedTabIds.insert(tab.id)
                             }
                         }
-                    }
-
-                    Spacer(minLength: 6)
-
-                    if let showTag {
-                        Text(showTag)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(theme.mutedForeground)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(theme.subtleSurface.opacity(0.8), in: Capsule())
-                    }
-
-                    if tab.panes.count > 1 {
-                        HStack(spacing: 3) {
+                    } label: {
+                        HStack(spacing: 3.5) {
                             Image(systemName: "square.split.2x1")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: 10.5, weight: .medium))
                             Text("\(tab.panes.count)")
-                                .font(.caption.weight(.medium).monospacedDigit())
+                                .font(.caption.weight(.semibold).monospacedDigit())
                         }
-                        .foregroundStyle(theme.mutedForeground.opacity(0.85))
+                        .foregroundStyle(isExpanded ? theme.onAccent : theme.accent)
+                        .padding(.horizontal, 9.5)
+                        .padding(.vertical, 5)
+                        .background(
+                            isExpanded
+                                ? theme.accent
+                                : theme.accent.opacity(theme.isDark ? 0.18 : 0.11),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse Panes" : "Show \(tab.panes.count) Panes")
+                }
 
+                Button {
+                    if let primary {
+                        selectedPaneForNav = primary
+                    }
+                } label: {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(theme.mutedForeground.opacity(0.45))
+                        .frame(width: 14, height: 28)
+                        .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
-            if showPaneChips {
+            if isExpanded {
+                let disambiguatedLabels = paneDisplayLabels(for: tab.panes)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(tab.panes) { pane in
-                            paneChip(for: pane)
+                    HStack(spacing: 7) {
+                        ForEach(Array(tab.panes.enumerated()), id: \.element.id) { idx, pane in
+                            paneChip(for: pane, label: disambiguatedLabels[idx])
                         }
                     }
-                    .padding(.leading, 12)
+                    .padding(.leading, 51)
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, isCompactHeight ? 8 : 11)
+        .padding(.horizontal, 15)
+        .padding(.vertical, isCompactHeight ? 10 : 13)
+        .background(
+            theme.isDark ? theme.cardBackground : theme.elevatedSurface,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(borderColor, lineWidth: 1)
+        )
+        .shadow(
+            color: theme.isDark ? Color.clear : theme.shadowColor.opacity(0.42),
+            radius: 7,
+            y: 2
+        )
         .contextMenu {
+            if hasMultiplePanes {
+                let labels = paneDisplayLabels(for: tab.panes)
+                ForEach(Array(tab.panes.enumerated()), id: \.element.id) { idx, pane in
+                    Button {
+                        selectedPaneForNav = pane
+                    } label: {
+                        Label(
+                            labels[idx],
+                            systemImage: pane.agentName != nil ? "sparkles" : "terminal"
+                        )
+                    }
+                }
+                Divider()
+            }
             Button {
                 Task { await store.handoffFocusOnDesktop(tabId: tab.id) }
             } label: {
@@ -892,15 +952,30 @@ struct WorkbenchView: View {
         }
     }
 
-    private func paneChip(for pane: MobilePaneItem) -> some View {
-        let isAgent = pane.agentName != nil
-        let label: String = {
+    private func paneDisplayLabels(for panes: [MobilePaneItem]) -> [String] {
+        let baseLabels: [String] = panes.map { pane in
             if let agent = pane.agentName {
                 return MobileDisplayFormat.agentDisplayName(agent)
             }
             let base = pane.cwd ?? pane.title
             return MobileDisplayFormat.shortLeaf(base)
-        }()
+        }
+        var counts: [String: Int] = [:]
+        for label in baseLabels {
+            counts[label, default: 0] += 1
+        }
+        var seen: [String: Int] = [:]
+        return baseLabels.map { label in
+            guard (counts[label] ?? 0) > 1 else { return label }
+            let next = (seen[label] ?? 0) + 1
+            seen[label] = next
+            return "\(label) #\(next)"
+        }
+    }
+
+    private func paneChip(for pane: MobilePaneItem, label: String) -> some View {
+        let isAgent = pane.agentName != nil
+        let devPort = MobileDisplayFormat.previewablePort(from: pane.listeningPorts)
         let activeStatusColor: Color? = switch pane.agentStatus {
         case .waiting: theme.warning
         case .working: theme.accent
@@ -911,14 +986,14 @@ struct WorkbenchView: View {
         return Button {
             selectedPaneForNav = pane
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 5.5) {
                 if let dotColor = activeStatusColor {
                     Circle()
                         .fill(dotColor)
-                        .frame(width: 6.5, height: 6.5)
+                        .frame(width: 6, height: 6)
                 } else {
                     Image(systemName: isAgent ? "sparkles" : "terminal")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(isAgent ? theme.accent : theme.mutedForeground)
                 }
 
@@ -927,37 +1002,60 @@ struct WorkbenchView: View {
                     .foregroundStyle(isAgent ? theme.accent : theme.foreground.opacity(0.88))
                     .lineLimit(1)
 
-                if let firstPort = pane.listeningPorts.first {
-                    Text(":\(String(firstPort))")
-                        .font(.system(.caption, design: .monospaced))
+                if let devPort {
+                    Text(":\(String(devPort))")
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(theme.success)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
             .background(
                 isAgent
                     ? theme.accent.opacity(theme.isDark ? 0.18 : 0.12)
-                    : theme.subtleSurface.opacity(theme.isDark ? 0.82 : 0.76),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    : theme.subtleSurface.opacity(theme.isDark ? 0.80 : 0.72),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
-    private func sectionHeader(title: String, count: Int?, accentColor: Color?) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .tracking(0.6)
-                .foregroundStyle(accentColor ?? theme.mutedForeground)
-            Spacer()
-            if let count {
-                Text("\(count)")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(theme.mutedForeground)
+    private func sectionHeader(
+        title: String,
+        count: Int?,
+        accentColor: Color?,
+        prominent: Bool = false
+    ) -> some View {
+        Group {
+            if prominent {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(title)
+                        .font(isCompactHeight ? .headline.weight(.bold) : .title3.weight(.bold))
+                        .foregroundStyle(accentColor ?? theme.foreground)
+                    if let count {
+                        Text("\(count)")
+                            .font(.subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle((accentColor ?? theme.mutedForeground).opacity(0.75))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 2)
+            } else {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .tracking(0.6)
+                        .foregroundStyle(accentColor ?? theme.mutedForeground)
+                    Spacer()
+                    if let count {
+                        Text("\(count)")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(theme.mutedForeground)
+                    }
+                }
+                .padding(.horizontal, 4)
             }
         }
-        .padding(.horizontal, 4)
     }
 }

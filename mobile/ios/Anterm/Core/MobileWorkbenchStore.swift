@@ -107,6 +107,18 @@ enum MobileDisplayFormat {
         }
         return path
     }
+
+    /// Returns the most relevant user-facing web/dev port for badges, ignoring
+    /// IANA ephemeral/IPC ports (>= 49152) such as internal agent sockets.
+    static func previewablePort(from ports: [UInt16]) -> UInt16? {
+        let candidates = ports.filter { $0 > 0 && $0 < 49152 }
+        guard !candidates.isEmpty else { return nil }
+        let preferred: [UInt16] = [3000, 5173, 5174, 8080, 8000, 4000, 4200, 8888, 9000]
+        if let match = preferred.first(where: { candidates.contains($0) }) {
+            return match
+        }
+        return candidates.first
+    }
 }
 
 @MainActor
