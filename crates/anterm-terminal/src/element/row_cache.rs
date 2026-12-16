@@ -162,8 +162,9 @@ impl CachedRow {
                     if let Some(edge) = powerline_solid_edge(cell_bounds, *shape, scale, fg.a) {
                         window.paint_quad(fill(edge, *fg));
                     }
-                    let path = powerline_path(cell_bounds, *shape);
-                    window.paint_path(path, *fg);
+                    if let Some(path) = powerline_path(cell_bounds, *shape) {
+                        window.paint_path(path, *fg);
+                    }
                 }
                 CachedGlyphOp::BoxDraw { col, c, fg } => {
                     let cell_bounds = geom.cell_rect(row, *col, 1);
@@ -180,8 +181,8 @@ impl CachedRow {
                                     c.a *= alpha;
                                     window.paint_quad(fill(r, c));
                                 }
-                                crate::render::boxdraw::Ink::Path(p) => {
-                                    window.paint_path(p, *fg);
+                                crate::render::boxdraw::Ink::Path { path, .. } => {
+                                    window.paint_path(path, *fg);
                                 }
                             }
                         }

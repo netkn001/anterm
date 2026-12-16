@@ -410,6 +410,7 @@ impl AntermApp {
             active_tag_filter: None,
             pane_area: Rc::new(Cell::new(None)),
             settings_window: None,
+            settings_open_task: None,
             ssh_prompt,
             close_prompt_open: false,
             quit_prompt_open: false,

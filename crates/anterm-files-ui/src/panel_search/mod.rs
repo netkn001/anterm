@@ -359,6 +359,7 @@ impl PanelSearchView {
                 .ghost()
                 .xsmall()
                 .selected(on)
+                .toggled(on)
                 .when(!on, |b| b.text_color(muted))
                 .accessibility_label(t(tip))
                 .tooltip(t(tip))
@@ -626,10 +627,6 @@ impl PanelSearchView {
         let text =
             StyledText::new(SharedString::from(hit.text.clone())).with_highlights(highlights);
         let (path, line, column) = (hit.path.clone(), hit.line, hit.column);
-        let tip = t_fmt(
-            L10nKey::PanelSearchLineTooltip,
-            &[("line", &line.to_string()), ("column", &column.to_string())],
-        );
         div()
             .id(("panel-search-hit", file * 1_000_000 + n))
             .flex_none()
@@ -655,7 +652,11 @@ impl PanelSearchView {
                     .child(text),
             )
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                let tip = t_fmt(
+                    L10nKey::PanelSearchLineTooltip,
+                    &[("line", &line.to_string()), ("column", &column.to_string())],
+                );
+                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
             })
             .on_mouse_down(
                 MouseButton::Left,

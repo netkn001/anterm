@@ -514,15 +514,14 @@ fn dispatch(action: TrayAction, cx: &mut App) {
     .or_else(|| WindowRegistry::primary(cx));
 
     let Some(target) = target else {
-        crate::ui::workspace::windows::open_at(cx, None);
-        match WindowRegistry::primary(cx) {
+        crate::ui::workspace::windows::open_at_then(cx, None, move |restored, cx| match restored {
             Some(restored) => deliver(action, restored, cx),
             None if matches!(action, TrayAction::Quit) => {
                 log::warn!("no window to confirm the quit in; stopping the server anyway");
                 quit_stop_daemon_now(cx);
             }
             None => {}
-        }
+        });
         return;
     };
     deliver(action, target, cx);

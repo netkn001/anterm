@@ -127,7 +127,7 @@ tokio = { version = "1", features = [
 # watcher per expanded directory, coalesced into 100ms batches. Same crate and
 # version the GUI already used for the file tree, so the server watches a remote
 # tree exactly the way the client watched a local one.
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 
 # `smol::channel` carries watch batches out of the coalescing thread. Only the
 # channel is used — the executor stays in the GUI — but taking it from `smol`

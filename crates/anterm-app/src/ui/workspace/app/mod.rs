@@ -790,6 +790,8 @@ pub struct AntermApp {
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Handle to the autonomous Settings window when open.
     pub(crate) settings_window: Option<crate::ui::chrome::settings::window::SettingsWindowHandle>,
+    /// In-flight async task opening the Settings window (dropping cancels a superseded request).
+    pub(super) settings_open_task: Option<gpui::Task<()>>,
     pub(crate) ssh_prompt: Entity<crate::ui::remote::ssh_prompt::SshPromptModal>,
     close_prompt_open: bool,
     quit_prompt_open: bool,

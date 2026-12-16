@@ -840,7 +840,11 @@ impl TerminalView {
                 if !this.prompt.helix_mode || !this.composer_state.focused {
                     return;
                 }
-                if this.composer_state.active.as_ref().is_some_and(|c| c.picker.is_some())
+                if this
+                    .composer_state
+                    .active
+                    .as_ref()
+                    .is_some_and(|c| c.picker.is_some() || c.input.read(cx).is_composing())
                     || this.composer_menu(cx).is_some()
                 {
                     return;

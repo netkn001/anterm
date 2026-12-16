@@ -984,6 +984,7 @@ impl CodeEditorWorkspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
+                    .tooltip(t(L10nKey::Close))
                     .on_click({
                         let app = app.clone();
                         move |_, window, cx| {

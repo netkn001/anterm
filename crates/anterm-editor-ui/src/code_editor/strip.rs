@@ -239,6 +239,14 @@ impl CodeEditorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .editor
+            .strip_picker
+            .as_ref()
+            .is_some_and(|p| p.input.read(cx).is_composing())
+        {
+            return;
+        }
         let (rows, _) = self.editor_strip_matches(cap, cx);
         let Some(p) = self.editor.strip_picker.as_mut() else {
             return;

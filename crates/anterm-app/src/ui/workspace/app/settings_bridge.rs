@@ -142,38 +142,41 @@ impl AntermApp {
         then: Option<SettingsWindowAction>,
     ) {
         let owner = window.window_handle();
-        let app = cx.entity();
-        cx.defer(move |cx| {
-            let options = crate::ui::chrome::settings::window::window_options(cx);
-            let mut view_weak = None;
-            let opened = cx.open_window(options, |window, cx| {
-                let host = build_settings_host(&app, Some(owner));
-                let view = cx.new(|cx| {
-                    let release = cx.observe_release_in(&app, window, |_, _, window, _| {
+        let app_in_builder = cx.entity();
+        let options = crate::ui::chrome::settings::window::window_options(cx);
+        let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+            let host = build_settings_host(&app_in_builder, Some(owner));
+            let view = cx.new(|cx| {
+                let release =
+                    cx.observe_release_in(&app_in_builder, window, |_, _, window, _| {
                         window.remove_window();
                     });
-                    SettingsWindow::new(Some(host), Some(release), window, cx)
-                });
-                if let Some(then) = then {
-                    view.update(cx, |this, cx| then(this, window, cx));
-                }
-                view_weak = Some(view.downgrade());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                SettingsWindow::new(Some(host), Some(release), window, cx)
             });
-            match (opened, view_weak) {
-                (Ok(handle), Some(view)) => app.update(cx, |this, cx| {
-                    this.settings_window = Some(SettingsWindowHandle {
-                        window: handle.into(),
-                        view,
-                    });
-                    cx.notify();
-                }),
-                (Err(e), _) => {
-                    log::error!("failed to open the settings window: {e}");
-                }
-                _ => {}
+            if let Some(then) = then {
+                view.update(cx, |this, cx| then(this, window, cx));
             }
+            view
         });
+
+        self.settings_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_task.await;
+            let _ = this.update(cx, move |this, cx| {
+                this.settings_open_task = None;
+                match opened {
+                    Ok((handle, view)) => {
+                        this.settings_window = Some(SettingsWindowHandle {
+                            window: handle,
+                            view: view.downgrade(),
+                        });
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        log::error!("failed to open the settings window: {e}");
+                    }
+                }
+            });
+        }));
     }
 
     pub(crate) fn forget_settings_window(&mut self, cx: &mut Context<Self>) {

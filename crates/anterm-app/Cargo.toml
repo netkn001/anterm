@@ -12,6 +12,12 @@ publish = false
 name = "anterm-app"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enable GPUI Kit 1.0 in-process window driver for debug visual verification
+# (`GPUI_KIT_DRIVER=stdin cargo run -p anterm-app --features driver`).
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 # Headless core & domain crates.
 anterm-core = { path = "../anterm-core", features = ["gssapi", "remote-install", "history-db"] }
@@ -39,8 +45,8 @@ tempfile = "3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 image = "0.25"
-notify = "8"
-resvg = { version = "0.47", default-features = false }
+notify = "9"
+resvg = { version = "0.49", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.24"

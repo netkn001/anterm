@@ -201,10 +201,11 @@ impl CodeEditorWorkspace {
                 t(L10nKey::EditorGoToLineAction),
                 Box::new(anterm_ui_kit::actions::EditorGoToLine),
             )
-            .menu_with_disabled(
-                t(L10nKey::EditorGitRevertChange),
-                Box::new(anterm_ui_kit::actions::EditorRevertChange),
-                !this.editor_gutter_can_revert(id, cx),
+            .item(
+                PopupMenuItem::new(t(L10nKey::EditorGitRevertChange))
+                    .action(Box::new(anterm_ui_kit::actions::EditorRevertChange))
+                    .disabled(!this.editor_gutter_can_revert(id, cx))
+                    .danger(),
             )
             .menu(
                 t(L10nKey::EditorGoToMatchingBracket),

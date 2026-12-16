@@ -1,6 +1,6 @@
 # Anterm Architecture Guide
 
-Anterm is a GPU-rendered terminal workbench (shells, persistent sessions, native SSH/SFTP, coding agents, code editor, Git/SCM, diff viewer) written in pure Rust on [GPUI Kit](https://gpui-kit.com) (`gpui-kit 0.10.0`) and licensed under the [MIT License](../LICENSE).
+Anterm is a GPU-rendered terminal workbench (shells, persistent sessions, native SSH/SFTP, coding agents, code editor, Git/SCM, diff viewer) written in pure Rust on [GPUI Kit](https://gpui-kit.com) (`gpui-kit 1.0.0`, backed by official standalone `gpui 0.3.0`) and licensed under the [MIT License](../LICENSE).
 
 > **Related Docs**: [Contributing Guide](../CONTRIBUTING.md) · [Configuration & CLI Reference](CONFIGURATION.md) · [Keybindings Reference](KEYBINDINGS.md) · [Third-Party Notices](../THIRD_PARTY_NOTICES.md)
 

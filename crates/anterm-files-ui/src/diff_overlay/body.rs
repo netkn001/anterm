@@ -420,6 +420,7 @@ fn copy_menu(
                 }
             }))
         })
+        .occlude(true)
         .into_any_element()
 }
 

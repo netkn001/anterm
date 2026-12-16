@@ -25,8 +25,6 @@ anterm-protocol = { path = "../anterm-protocol" }
 anterm-core = { path = "../anterm-core", default-features = false }
 anterm-client-core = { path = "../anterm-client-core" }
 anterm-gateway = { path = "../anterm-gateway", default-features = false }
-anterm-editor = { path = "../anterm-editor" }
-anterm-i18n = { path = "../anterm-i18n" }
 
 anyhow.workspace = true
 iroh = "1.5"

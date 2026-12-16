@@ -103,6 +103,17 @@ impl CodeEditorWorkspace {
                     if ev.keystroke.key != "escape" {
                         return;
                     }
+                    if this
+                        .editor
+                        .bar
+                        .as_ref()
+                        .is_some_and(|bar| bar.input.read(cx).is_composing())
+                        || this
+                            .active_buffer()
+                            .is_some_and(|f| f.input.read(cx).is_composing())
+                    {
+                        return;
+                    }
                     if this.editor_gutter_close_peek(cx) {
                         cx.stop_propagation();
                         return;
@@ -141,7 +152,8 @@ impl CodeEditorWorkspace {
         match id.and_then(|id| self.buffer(id)) {
             None => self.render_editor_empty(cx).into_any_element(),
             Some(f) if f.preview => {
-                let markdown = f.input.read(cx).text().to_string();
+                use gpui_kit::base::ElementExt as _;
+                let markdown = f.preview_markdown(cx);
                 let scroll = f.preview_scroll.clone();
                 let minor = f.helix.minor.filter(|_| helix_on && is_focused_slot);
                 // The bar's wrapper takes its height from `flex_1`, so it needs
@@ -175,7 +187,8 @@ impl CodeEditorWorkspace {
                                     markdown,
                                 )
                                 .style(anterm_ui_kit::theme::markdown_style(cx)),
-                            ),
+                            )
+                            .contain_text_selection(("editor-md-preview-select", slot)),
                         &scroll,
                     ))
                     .when_some(minor, |this, m| {
@@ -211,6 +224,7 @@ impl CodeEditorWorkspace {
                     .context_menu(move |menu, _window, cx| {
                         Self::editor_body_menu(menu, &app, id, cx)
                     })
+                    .occlude(true)
                     .into_any_element()
             }
         }
@@ -561,6 +575,7 @@ impl CodeEditorWorkspace {
                 let app = cx.entity().downgrade();
                 move |menu, _window, cx| Self::editor_tab_menu(menu, &app, pos, cx)
             })
+            .occlude(true)
             .into_any_element()
     }
 

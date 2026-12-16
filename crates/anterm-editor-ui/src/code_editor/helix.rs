@@ -23,15 +23,30 @@ impl CodeEditorWorkspace {
         let head = f.helix.head;
         let extras = f.helix.extra_selections.clone();
         input.update(cx, |state, cx| {
-            let text = state.text().clone();
-            let len = text.len();
-            let a = anchor.min(len);
-            let h = head.min(len);
-            let pt = text.offset_to_point(h);
-            let line_str = text.slice_line(pt.row).to_string();
-            let col_bytes = pt.column.min(line_str.len());
-            let character = line_str[..col_bytes].chars().count() as u32;
-            state.set_cursor_position(Position::new(pt.row as u32, character), window, cx);
+            let (len, a, h, row, character) = {
+                let text = state.text();
+                let len = text.len();
+                let a = anchor.min(len);
+                let h = head.min(len);
+                let pt = text.offset_to_point(h);
+                let line_slice = text.slice_line(pt.row);
+                let mut col_left = pt.column;
+                let mut character = 0u32;
+                for chunk in line_slice.chunks() {
+                    if col_left == 0 {
+                        break;
+                    }
+                    let take = col_left.min(chunk.len());
+                    let mut end = take;
+                    while end > 0 && !chunk.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    character += chunk[..end].chars().count() as u32;
+                    col_left -= take;
+                }
+                (len, a, h, pt.row as u32, character)
+            };
+            state.set_cursor_position(Position::new(row, character), window, cx);
 
             let primary = a.min(h)..a.max(h);
             if mode == anterm_editor::helix::HelixMode::Insert
@@ -40,11 +55,14 @@ impl CodeEditorWorkspace {
             {
                 return;
             }
-            state.set_selected_range(primary, cx);
+            let mut selections = Vec::with_capacity(1 + extras.len());
+            selections.push((primary, a > h));
             for (ea, eh) in extras {
-                let r = ea.min(len).min(eh.min(len))..ea.min(len).max(eh.min(len));
-                state.add_selection(r, cx);
+                let ea = ea.min(len);
+                let eh = eh.min(len);
+                selections.push((ea.min(eh)..ea.max(eh), ea > eh));
             }
+            state.set_selections(selections, cx);
         });
         cx.notify();
     }
@@ -185,14 +203,13 @@ impl CodeEditorWorkspace {
             return;
         }
 
-        // Only intercept when the active buffer's Input has focus.
-        if !f
-            .input
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx)
+        // Only intercept when the active buffer's Input has focus and is not
+        // mid-IME composition.
         {
-            return;
+            let state = f.input.read(cx);
+            if state.is_composing() || !state.focus_handle(cx).contains_focused(window, cx) {
+                return;
+            }
         }
 
         let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());

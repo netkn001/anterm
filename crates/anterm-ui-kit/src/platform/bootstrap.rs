@@ -161,7 +161,7 @@ pub fn set_dock_icon_for_bare_binary() {
 /// waits for the next one.
 #[cfg(target_os = "macos")]
 pub fn apply_font_thicken(_thicken: bool) {
-    // Upstream `gpui-kit` (`gpui-pre-apple`) computes CoreText glyph dilation
+    // Upstream `gpui-kit` (`gpui_platform_apple`) computes CoreText glyph dilation
     // per color without exposing a process-wide override, and must never mutate
     // `AppleFontSmoothing` in `NSUserDefaults` (#1119).
 }

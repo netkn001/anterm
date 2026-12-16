@@ -5,7 +5,7 @@ use alacritty_terminal::term::{TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     App, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, Hsla, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    HitboxBehavior, HitboxId, Hsla, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, SharedString, Style, TextRun, Window, fill,
     point, px, relative, size,
 };
@@ -872,13 +872,6 @@ impl TerminalElement {
                 v.on_select_end(cx);
             });
         });
-    }
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

@@ -1185,10 +1185,10 @@ impl SftpPanelView {
                     .text_color(muted)
                     .child(size),
             )
-            .context_menu(move |menu, _window, cx| {
-                let danger = cx.theme().danger;
-                Self::row_context_menu(menu, &menu_entry, dir_like, is_symlink, danger, &panel)
+            .context_menu(move |menu, _window, _cx| {
+                Self::row_context_menu(menu, &menu_entry, dir_like, is_symlink, &panel)
             })
+            .occlude(true)
             .into_any_element()
     }
 
@@ -1197,7 +1197,6 @@ impl SftpPanelView {
         entry: &SftpEntry,
         dir_like: bool,
         is_symlink: bool,
-        danger: gpui::Hsla,
         panel: &gpui::WeakEntity<Self>,
     ) -> gpui_kit::component::menu::PopupMenu {
         let mut menu = menu.min_w(px(180.));
@@ -1260,17 +1259,16 @@ impl SftpPanelView {
             .separator();
 
         menu.item(
-            PopupMenuItem::element(move |_window, _cx| {
-                div().text_color(danger).child(t(L10nKey::Delete))
-            })
-            .on_click({
-                let panel = panel.clone();
-                let entry = entry.clone();
-                move |_, window, cx| {
+            PopupMenuItem::new(t(L10nKey::Delete))
+                .danger()
+                .on_click({
+                    let panel = panel.clone();
                     let entry = entry.clone();
-                    let _ = panel.update(cx, |this, cx| this.delete_entry(entry, window, cx));
-                }
-            }),
+                    move |_, window, cx| {
+                        let entry = entry.clone();
+                        let _ = panel.update(cx, |this, cx| this.delete_entry(entry, window, cx));
+                    }
+                }),
         )
     }
 

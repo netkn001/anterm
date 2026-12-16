@@ -440,7 +440,6 @@ impl AntermApp {
                         cx,
                     )
                     .rounded_lg()
-                    .accessibility_label(t(L10nKey::TabTooltipHideSidebar))
                     .tooltip_with_action(
                         t(L10nKey::TabTooltipHideSidebar),
                         &crate::core::actions::ToggleLeftPanel,
@@ -640,9 +639,13 @@ impl AntermApp {
                     .w_full()
                     .px_3()
                     .pt(px(*top_gap))
-                    .child(header.context_menu(move |menu, window, cx| {
-                        tag_pill_menu(menu, tag_id, tag_color, &app, window, cx)
-                    }))
+                    .child(
+                        header
+                            .context_menu(move |menu, window, cx| {
+                                tag_pill_menu(menu, tag_id, tag_color, &app, window, cx)
+                            })
+                            .occlude(true),
+                    )
                     .into_any_element()
             }
             SidebarListItem::SectionDivider { top_gap } => div()
@@ -678,7 +681,8 @@ impl AntermApp {
                                     ),
                                 )
                             }
-                        }),
+                        })
+                        .occlude(true),
                 )
                 .into_any_element(),
             SidebarListItem::TabRow {
@@ -1029,12 +1033,13 @@ impl AntermApp {
                         .into_any_element(),
                 };
 
+                let row_group = SharedString::from(format!("tab-row-{i}"));
                 let row = h_flex()
                     .id(("tab-row", i))
                     .role(gpui::Role::Tab)
                     .aria_label(SharedString::from(title_text.to_string()))
                     .aria_selected(is_active)
-                    .group(SharedString::from(format!("tab-row-{i}")))
+                    .group(row_group.clone())
                     .on_drag(DragTab, {
                         let state = self.reorder.clone();
                         let slots = row_slots.clone();
@@ -1154,9 +1159,7 @@ impl AntermApp {
                                 .bottom_0()
                                 .right(px(6.))
                                 .opacity(0.)
-                                .group_hover(SharedString::from(format!("tab-row-{i}")), |s| {
-                                    s.opacity(1.)
-                                })
+                                .group_hover(row_group, |s| s.opacity(1.))
                                 .child(div().w(px(10.)).h_full().bg(linear_gradient(
                                     90.,
                                     linear_color_stop(fade_from, 0.),
@@ -1181,9 +1184,11 @@ impl AntermApp {
                     });
 
                 let menu_app = cx.entity().downgrade();
-                let menu_row = row.context_menu(move |menu, window, cx| {
-                    AntermApp::tab_context_menu(menu, i, true, &menu_app, window, cx)
-                });
+                let menu_row = row
+                    .context_menu(move |menu, window, cx| {
+                        AntermApp::tab_context_menu(menu, i, true, &menu_app, window, cx)
+                    })
+                    .occlude(true);
                 let inner: AnyElement = match row_preview {
                     Some(pr) if pr.from == slot => {
                         deferred(menu_row.relative().top(pr.held)).into_any_element()
@@ -1375,9 +1380,12 @@ impl AntermApp {
                 }));
 
             let app = cx.entity().downgrade();
-            bar = bar.child(pill.context_menu(move |menu, window, cx| {
-                tag_pill_menu(menu, tag_id, tag_color, &app, window, cx)
-            }));
+            bar = bar.child(
+                pill.context_menu(move |menu, window, cx| {
+                    tag_pill_menu(menu, tag_id, tag_color, &app, window, cx)
+                })
+                .occlude(true),
+            );
         }
 
         Some(bar.into_any_element())
@@ -1736,6 +1744,7 @@ fn tag_pill_menu(
                             };
                             h_flex().items_center().gap_2().child(swatch).child(label)
                         })
+                        .accessibility_label(label)
                         .checked(color == current_color)
                         .on_click(move |_, _window, cx| {
                             let _ = app.update(cx, |this, cx| this.set_tag_color(id, color, cx));
@@ -1747,8 +1756,10 @@ fn tag_pill_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new(t(L10nKey::SidebarDeleteTag)).on_click(move |_, _window, cx| {
-                let _ = delete_app.update(cx, |this, cx| this.delete_tag(id, cx));
-            }),
+            PopupMenuItem::new(t(L10nKey::SidebarDeleteTag))
+                .danger()
+                .on_click(move |_, _window, cx| {
+                    let _ = delete_app.update(cx, |this, cx| this.delete_tag(id, cx));
+                }),
         )
 }

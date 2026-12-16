@@ -277,9 +277,12 @@ pub fn run() {
         crate::ui::remote::local_link::LocalLink::install(cx);
         anterm_gateway::GatewayRuntime::global().sync_default_background();
 
-        crate::ui::workspace::windows::open_at(cx, open_path);
         if config_outcome.failed() {
-            notify_config_load_failed(cx, config_outcome, true);
+            crate::ui::workspace::windows::open_at_then(cx, open_path, move |_, cx| {
+                notify_config_load_failed(cx, config_outcome, true);
+            });
+        } else {
+            crate::ui::workspace::windows::open_at(cx, open_path);
         }
     });
 }

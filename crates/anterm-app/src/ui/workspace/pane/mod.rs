@@ -206,6 +206,7 @@ impl Pane<PaneSlot> {
                                 Button::new(("pane-broadcast-toggle", id.as_u64()))
                                     .ghost()
                                     .small()
+                                    .toggled(is_broadcast_target)
                                     .icon(
                                         Icon::new(gpui_kit::assets::IconName::Radio)
                                             .text_color(icon_color),

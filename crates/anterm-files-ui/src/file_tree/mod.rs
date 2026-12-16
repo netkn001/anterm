@@ -131,6 +131,7 @@ pub struct FileTreeView {
     search_scroll: gpui::ScrollHandle,
     tree_reveal: Option<(PathBuf, u8)>,
     rendered_items: Vec<FlatTreeItem>,
+    rendered_item_sizes: Rc<Vec<Size<Pixels>>>,
     rendered_decor: Decorations,
     pub(super) children: ByHost<PathBuf, Vec<TreeEntry>>,
     pub(super) loads: InFlight<DirKey>,
@@ -204,6 +205,7 @@ impl FileTreeView {
             search_scroll: gpui::ScrollHandle::new(),
             tree_reveal: None,
             rendered_items: Vec::new(),
+            rendered_item_sizes: Rc::new(Vec::new()),
             rendered_decor: Vec::new(),
             watch_host: None,
             children: ByHost::default(),
@@ -1314,7 +1316,7 @@ impl FileTreeView {
                 let path = path.clone();
                 let is_root = row.is_root;
                 let show_hidden = self.show_hidden;
-                move |menu, _window, cx| {
+                move |menu, _window, _cx| {
                     Self::row_context_menu(
                         menu,
                         &path,
@@ -1323,10 +1325,10 @@ impl FileTreeView {
                         show_hidden,
                         paths_are_local,
                         &view,
-                        cx,
                     )
                 }
             })
+            .occlude(true)
             .into_any_element()
     }
 
@@ -1338,9 +1340,7 @@ impl FileTreeView {
         show_hidden: bool,
         paths_are_local: bool,
         view: &gpui::WeakEntity<Self>,
-        cx: &App,
     ) -> PopupMenu {
-        let danger = cx.theme().danger;
         let mut menu = menu.min_w(px(200.));
         let p = path.to_path_buf();
 
@@ -1467,16 +1467,15 @@ impl FileTreeView {
 
         if !is_root {
             menu = menu.separator().item(
-                PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(t(L10nKey::Delete))
-                })
-                .on_click({
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        let p = p.clone();
-                        let _ = view.update(cx, |this, cx| this.delete(p, is_dir, window, cx));
-                    }
-                }),
+                PopupMenuItem::new(t(L10nKey::Delete))
+                    .danger()
+                    .on_click({
+                        let view = view.clone();
+                        move |_, window, cx| {
+                            let p = p.clone();
+                            let _ = view.update(cx, |this, cx| this.delete(p, is_dir, window, cx));
+                        }
+                    }),
             );
         }
         menu
@@ -1611,8 +1610,10 @@ impl Render for FileTreeView {
                 .into_any_element();
         }
 
-        let item_sizes: Rc<Vec<Size<Pixels>>> =
-            Rc::new(vec![size(px(0.), px(TREE_ROW_H)); flat.len()]);
+        if self.rendered_item_sizes.len() != flat.len() {
+            self.rendered_item_sizes = Rc::new(vec![size(px(0.), px(TREE_ROW_H)); flat.len()]);
+        }
+        let item_sizes = self.rendered_item_sizes.clone();
         self.rendered_items = flat;
         self.rendered_decor = decor;
 

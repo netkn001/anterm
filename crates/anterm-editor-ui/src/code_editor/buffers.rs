@@ -417,6 +417,7 @@ impl CodeEditorWorkspace {
                 .language(language)
                 .tab_size(tab_size(indent))
                 .line_number(true)
+                .active_line_only_when_focused(true)
                 .searchable(true)
                 .replaceable(true)
                 .folding(true)
@@ -444,7 +445,32 @@ impl CodeEditorWorkspace {
                 this.editor_nav_apply_edits(id, ev);
             },
         );
-        let observe = cx.observe(&input, |_, _, cx| cx.notify());
+        // Gate notifications on observable state changes so the editor's 500ms
+        // idle cursor blink timer does not redraw the whole CodeEditorWorkspace.
+        let mut last_state = {
+            let s = input.read(cx);
+            (
+                s.cursor(),
+                s.selected_range(),
+                s.text().len(),
+                s.scroll_offset(),
+                s.is_composing(),
+            )
+        };
+        let observe = cx.observe(&input, move |_, input, cx| {
+            let s = input.read(cx);
+            let next = (
+                s.cursor(),
+                s.selected_range(),
+                s.text().len(),
+                s.scroll_offset(),
+                s.is_composing(),
+            );
+            if next != last_state {
+                last_state = next;
+                cx.notify();
+            }
+        });
         self.editor.buffers.push(OpenFile {
             path,
             untitled,
@@ -465,6 +491,7 @@ impl CodeEditorWorkspace {
             preview,
             wrap,
             preview_scroll: gpui::ScrollHandle::new(),
+            preview_markdown: std::cell::RefCell::new(None),
             gutter: git_gutter,
             helix: anterm_editor::helix::HelixState::new(if helix_on {
                 anterm_editor::helix::HelixMode::Normal
@@ -503,6 +530,7 @@ impl CodeEditorWorkspace {
         let dirty = !same_text || f.format != f.saved_format;
         if let Some(f) = self.buffer_mut(id) {
             f.dirty = dirty;
+            f.invalidate_preview_markdown();
         }
         self.lsp_buffer_edited(id, cx);
         self.editor_gutter_note_edit(id, cx);

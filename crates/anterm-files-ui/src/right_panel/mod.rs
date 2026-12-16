@@ -460,7 +460,6 @@ impl RightPanelView {
                         cx,
                     )
                     .rounded_lg()
-                    .accessibility_label(t(L10nKey::TabTooltipHideDetailPanel))
                     .tooltip_with_action(
                         t(L10nKey::TabTooltipHideDetailPanel),
                         &anterm_ui_kit::actions::ToggleRightPanel,

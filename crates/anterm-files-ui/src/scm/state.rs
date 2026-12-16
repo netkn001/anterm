@@ -6,11 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use anterm_core::git::log::{Commit, CommitFile, CommitPage, GraphScope};
-use anterm_core::git::status::{HeadState, RepoPath, StatusEntry};
-use gpui::{Entity, EventEmitter};
+use anterm_core::git::status::{HeadState, RepoPath, StatusEntry, WorkingTreeStatus};
+use gpui::{Entity, EventEmitter, Pixels, Size};
 use gpui_kit::component::VirtualListScrollHandle;
 use gpui_kit::component::input::{InputState, TextareaState};
 
@@ -141,6 +142,21 @@ pub struct ScmPanelView {
     pub detail_scroll: gpui::ScrollHandle,
     pub rendered_items: Vec<ScmListItem>,
     pub rendered_repo: Option<RepoKey>,
+    pub fold_gen: u64,
+    pub groups_cache: Option<ScmGroupsCache>,
+}
+
+/// Cache descriptor for [`ScmPanelView::rendered_items`] so scrolling and
+/// commit-message editing reuse the flattened list and item sizes in O(1).
+pub struct ScmGroupsCache {
+    pub repo: RepoKey,
+    pub status: Weak<WorkingTreeStatus>,
+    pub query: Option<String>,
+    pub tree: bool,
+    pub rem_bits: u32,
+    pub fold_gen: u64,
+    pub locale_marker: &'static str,
+    pub item_sizes: Rc<Vec<Size<Pixels>>>,
 }
 
 impl Default for ScmPanelView {
@@ -187,6 +203,8 @@ impl ScmPanelView {
             detail_scroll: gpui::ScrollHandle::new(),
             rendered_items: Vec::new(),
             rendered_repo: None,
+            fold_gen: 0,
+            groups_cache: None,
         }
     }
 
@@ -258,6 +276,7 @@ impl ScmPanelView {
         if !self.folded_dirs.remove(&entry) {
             self.folded_dirs.insert(entry);
         }
+        self.fold_gen = self.fold_gen.wrapping_add(1);
     }
 
     pub fn set_group_collapsed(&mut self, group: ScmGroup, collapsed: bool) {
@@ -267,6 +286,7 @@ impl ScmPanelView {
         } else {
             self.collapsed.remove(&group);
         }
+        self.fold_gen = self.fold_gen.wrapping_add(1);
     }
 }
 

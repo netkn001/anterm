@@ -1006,6 +1006,7 @@ impl ScmPanelView {
         Button::new("scm-commit-menu")
             .custom(commit_half(ink, cx))
             .icon(Icon::new(IconName::ChevronDown))
+            .accessibility_label(t(L10nKey::ScmCommitButton))
             .with_size(px(COMMIT_GLYPH / anterm_ui_kit::window_chrome::BUTTON_ICON_SCALE))
             .w(px(COMMIT_CHEVRON_W))
             .h_full()
@@ -1197,116 +1198,141 @@ impl ScmPanelView {
         let query = self.scm_filter_query(cx);
         let tree = cx.global::<anterm_ui_kit::config::Config>().scm_changes_tree;
         let rem = window.rem_size();
-        let header_h = rems(GROUP_HEADER_H / 16.).to_pixels(rem) + px(1.);
-        let row_h = rems(ROW_H / 16.).to_pixels(rem) + px(1.);
-        let spacer_h = px(GROUP_GAP - 1.);
-        let note_h = rems(ROW_H / 16.).to_pixels(rem);
+        let rem_bits = rem.as_f32().to_bits();
+        let locale_marker = t(L10nKey::ScmNoMatchingChanges);
 
-        let mut matched = 0usize;
-        let mut items: Vec<ScmListItem> = Vec::new();
-        let mut item_sizes: Vec<Size<Pixels>> = Vec::new();
+        let item_sizes = if let Some(cache) = self.groups_cache.as_ref().filter(|c| {
+            c.repo == *repo
+                && c.status.upgrade().is_some_and(|s| Arc::ptr_eq(&s, status))
+                && c.query == query
+                && c.tree == tree
+                && c.rem_bits == rem_bits
+                && c.fold_gen == self.fold_gen
+                && std::ptr::eq(c.locale_marker, locale_marker)
+        }) {
+            cache.item_sizes.clone()
+        } else {
+            let header_h = rems(GROUP_HEADER_H / 16.).to_pixels(rem) + px(1.);
+            let row_h = rems(ROW_H / 16.).to_pixels(rem) + px(1.);
+            let spacer_h = px(GROUP_GAP - 1.);
+            let note_h = rems(ROW_H / 16.).to_pixels(rem);
 
-        for group in ScmGroup::ORDER {
-            let entries: Vec<&StatusEntry> = status
-                .entries
-                .iter()
-                .filter(|e| in_group(e, group))
-                .filter(|e| {
-                    query
-                        .as_deref()
-                        .is_none_or(|q| path_matches(e.path.as_str(), q))
-                })
-                .collect();
-            if entries.is_empty() {
-                continue;
-            }
-            matched += entries.len();
-            if !items.is_empty() {
-                items.push(ScmListItem::Spacer);
-                item_sizes.push(size(px(0.), spacer_h));
-            }
-            let collapsed = self.group_collapsed(group, entries.len());
-            items.push(ScmListItem::GroupHeader {
-                group,
-                count: entries.len(),
-                collapsed,
-                writable: writable_paths(&entries),
-            });
-            item_sizes.push(size(px(0.), header_h));
+            let mut matched = 0usize;
+            let mut items: Vec<ScmListItem> = Vec::new();
+            let mut sizes: Vec<Size<Pixels>> = Vec::new();
 
-            if !collapsed {
-                if tree {
-                    let filtering = query.is_some();
-                    let folded = &self.folded_dirs;
-                    let rows = tree_rows(entries.iter().map(|e| e.path.as_str()), |key| {
-                        !filtering && folded.contains(&(group, key.to_string()))
-                    });
-                    for row in rows {
-                        match row {
-                            TreeRow::Dir {
-                                key,
-                                label,
-                                depth,
-                                files,
-                                collapsed,
-                            } => {
-                                items.push(ScmListItem::DirRow {
-                                    group,
+            for group in ScmGroup::ORDER {
+                let entries: Vec<&StatusEntry> = status
+                    .entries
+                    .iter()
+                    .filter(|e| in_group(e, group))
+                    .filter(|e| {
+                        query
+                            .as_deref()
+                            .is_none_or(|q| path_matches(e.path.as_str(), q))
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                matched += entries.len();
+                if !items.is_empty() {
+                    items.push(ScmListItem::Spacer);
+                    sizes.push(size(px(0.), spacer_h));
+                }
+                let collapsed = self.group_collapsed(group, entries.len());
+                items.push(ScmListItem::GroupHeader {
+                    group,
+                    count: entries.len(),
+                    collapsed,
+                    writable: writable_paths(&entries),
+                });
+                sizes.push(size(px(0.), header_h));
+
+                if !collapsed {
+                    if tree {
+                        let filtering = query.is_some();
+                        let folded = &self.folded_dirs;
+                        let rows = tree_rows(entries.iter().map(|e| e.path.as_str()), |key| {
+                            !filtering && folded.contains(&(group, key.to_string()))
+                        });
+                        for row in rows {
+                            match row {
+                                TreeRow::Dir {
                                     key,
                                     label,
                                     depth,
                                     files,
                                     collapsed,
-                                    foldable: !filtering,
-                                });
-                                item_sizes.push(size(px(0.), row_h));
-                            }
-                            TreeRow::File { index, depth } => {
-                                items.push(ScmListItem::FileRow {
-                                    group,
-                                    entry: entries[index].clone(),
-                                    depth: Some(depth),
-                                });
-                                item_sizes.push(size(px(0.), row_h));
+                                } => {
+                                    items.push(ScmListItem::DirRow {
+                                        group,
+                                        key,
+                                        label,
+                                        depth,
+                                        files,
+                                        collapsed,
+                                        foldable: !filtering,
+                                    });
+                                    sizes.push(size(px(0.), row_h));
+                                }
+                                TreeRow::File { index, depth } => {
+                                    items.push(ScmListItem::FileRow {
+                                        group,
+                                        entry: entries[index].clone(),
+                                        depth: Some(depth),
+                                    });
+                                    sizes.push(size(px(0.), row_h));
+                                }
                             }
                         }
-                    }
-                } else {
-                    for entry in &entries {
-                        items.push(ScmListItem::FileRow {
-                            group,
-                            entry: (*entry).clone(),
-                            depth: None,
-                        });
-                        item_sizes.push(size(px(0.), row_h));
+                    } else {
+                        for entry in &entries {
+                            items.push(ScmListItem::FileRow {
+                                group,
+                                entry: (*entry).clone(),
+                                depth: None,
+                            });
+                            sizes.push(size(px(0.), row_h));
+                        }
                     }
                 }
             }
-        }
-        if query.is_some() && matched == 0 {
-            items.push(ScmListItem::Note(
-                t(L10nKey::ScmNoMatchingChanges).to_string(),
-            ));
-            item_sizes.push(size(px(0.), note_h));
-        }
-        if status.truncated {
-            items.push(ScmListItem::Note(t_fmt(
-                L10nKey::ScmTooManyChanges,
-                &[
-                    ("shown", &status.entries.len().to_string()),
-                    ("total", &status.total_entries.to_string()),
-                ],
-            )));
-            item_sizes.push(size(px(0.), note_h));
-        }
+            if query.is_some() && matched == 0 {
+                items.push(ScmListItem::Note(locale_marker.to_string()));
+                sizes.push(size(px(0.), note_h));
+            }
+            if status.truncated {
+                items.push(ScmListItem::Note(t_fmt(
+                    L10nKey::ScmTooManyChanges,
+                    &[
+                        ("shown", &status.entries.len().to_string()),
+                        ("total", &status.total_entries.to_string()),
+                    ],
+                )));
+                sizes.push(size(px(0.), note_h));
+            }
 
-        self.rendered_items = items;
-        self.rendered_repo = Some(repo.clone());
+            let item_sizes = Rc::new(sizes);
+            self.rendered_items = items;
+            self.rendered_repo = Some(repo.clone());
+            self.groups_cache = Some(crate::scm::state::ScmGroupsCache {
+                repo: repo.clone(),
+                status: Arc::downgrade(status),
+                query,
+                tree,
+                rem_bits,
+                fold_gen: self.fold_gen,
+                locale_marker,
+                item_sizes: item_sizes.clone(),
+            });
+            item_sizes
+        };
 
         let list = v_virtual_list(
             cx.entity(),
             "panel-scm-groups-list",
-            Rc::new(item_sizes),
+            item_sizes,
             |this, range, _window, cx| {
                 #[cfg(test)]
                 row_probe::record(range.len());
@@ -1667,10 +1693,11 @@ impl ScmPanelView {
                 let view = cx.entity().downgrade();
                 let repo = repo.clone();
                 let entry = entry.clone();
-                move |menu, _window, cx| {
-                    Self::scm_row_context_menu(menu, &view, &repo, group, &entry, cx)
+                move |menu, _window, _cx| {
+                    Self::scm_row_context_menu(menu, &view, &repo, group, &entry)
                 }
             })
+            .occlude(true)
             .child(git_badge(letter, status_color(deco, cx), &mono))
             .child(
                 div()
@@ -1825,9 +1852,7 @@ impl ScmPanelView {
         repo: &RepoKey,
         group: ScmGroup,
         entry: &StatusEntry,
-        cx: &gpui::App,
     ) -> PopupMenu {
-        let danger = cx.theme().danger;
         let rel = entry.path.as_str().to_string();
         let absolute = repo.root.join(&rel);
         let source = group_diff_source(group);
@@ -1915,18 +1940,17 @@ impl ScmPanelView {
 
         if let Some(op) = verb_op(RowVerb::Discard, group, vec![entry.path.clone()]) {
             menu = menu.separator().item(
-                PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(t(L10nKey::ScmDiscard))
-                })
-                .on_click({
-                    let view = view.clone();
-                    let repo = repo.clone();
-                    move |_, window, cx| {
-                        let op = op.clone();
-                        let _ =
-                            view.update(cx, |this, cx| this.scm_op(repo.clone(), op, window, cx));
-                    }
-                }),
+                PopupMenuItem::new(t(L10nKey::ScmDiscard))
+                    .danger()
+                    .on_click({
+                        let view = view.clone();
+                        let repo = repo.clone();
+                        move |_, window, cx| {
+                            let op = op.clone();
+                            let _ = view
+                                .update(cx, |this, cx| this.scm_op(repo.clone(), op, window, cx));
+                        }
+                    }),
             );
         }
         menu

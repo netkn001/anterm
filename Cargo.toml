@@ -52,7 +52,7 @@ license = "MIT"
 # platform bindings, and default assets. `syntect` provides lightweight syntax
 # highlighting (~200+ languages via TextMate grammars, avoiding tens of MB of
 # statically linked tree-sitter parse tables); semantic features come from LSP.
-gpui-kit = { version = "0.10.0", features = ["syntect"] }
+gpui-kit = { version = "1.0.0", features = ["syntect"] }
 
 # Official `alacritty_terminal` from crates.io: VT parsing and live grid mirror for `anterm-app`.
 alacritty_terminal = "0.26.0"
@@ -77,12 +77,13 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package]
 resvg = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
+harfrust = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 smol = { opt-level = 3 }
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui-macros = { opt-level = 3 }
 gpui-pre-macros = { opt-level = 3 }
 # The VT parser + grid run on every PTY byte; at opt-level 0 a `cat bigfile`
 # crawls under `cargo dev`.

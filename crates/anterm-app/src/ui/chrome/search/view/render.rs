@@ -746,6 +746,9 @@ impl Render for SearchView {
                 },
             ))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if this.input.read(cx).is_composing() {
+                    return;
+                }
                 let ks = &ev.keystroke;
                 let no_mods = !ks.modifiers.modified();
                 let on_picker = this.active_picker_scope().is_some();

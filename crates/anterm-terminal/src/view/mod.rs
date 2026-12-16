@@ -2867,23 +2867,39 @@ impl TerminalView {
         let menu = menu
             .min_w(px(240.))
             .action_context(menu_focus.clone())
-            .menu_element_with_disabled(
-                Box::new(CopyText),
-                !has_selection,
-                menu_row_with_hint(t(L10nKey::AppMenuCopy), mac_only("secondary-c")),
+            .item(
+                PopupMenuItem::element(menu_row_with_hint(
+                    t(L10nKey::AppMenuCopy),
+                    mac_only("secondary-c"),
+                ))
+                .accessibility_label(t(L10nKey::AppMenuCopy))
+                .action(Box::new(CopyText))
+                .disabled(!has_selection),
             )
-            .menu_element_with_disabled(
-                Box::new(CutText),
-                !has_selection,
-                menu_row_with_hint(t(L10nKey::AppMenuCut), mac_only("secondary-x")),
+            .item(
+                PopupMenuItem::element(menu_row_with_hint(
+                    t(L10nKey::AppMenuCut),
+                    mac_only("secondary-x"),
+                ))
+                .accessibility_label(t(L10nKey::AppMenuCut))
+                .action(Box::new(CutText))
+                .disabled(!has_selection),
             )
-            .menu_element(
-                Box::new(PasteText),
-                menu_row_with_hint(t(L10nKey::AppMenuPaste), mac_only("secondary-v")),
+            .item(
+                PopupMenuItem::element(menu_row_with_hint(
+                    t(L10nKey::AppMenuPaste),
+                    mac_only("secondary-v"),
+                ))
+                .accessibility_label(t(L10nKey::AppMenuPaste))
+                .action(Box::new(PasteText)),
             )
-            .menu_element(
-                Box::new(SelectAll),
-                menu_row_with_hint(t(L10nKey::AppMenuSelectAll), mac_only("secondary-a")),
+            .item(
+                PopupMenuItem::element(menu_row_with_hint(
+                    t(L10nKey::AppMenuSelectAll),
+                    mac_only("secondary-a"),
+                ))
+                .accessibility_label(t(L10nKey::AppMenuSelectAll))
+                .action(Box::new(SelectAll)),
             )
             .separator()
             .menu(t(L10nKey::AppMenuFind), Box::new(FindInTerminal))
@@ -3094,5 +3110,6 @@ impl Render for TerminalView {
             .context_menu(move |menu, window, cx| {
                 Self::build_context_menu(menu, &menu_view, &menu_focus, has_selection, window, cx)
             })
+            .occlude(true)
     }
 }

@@ -579,11 +579,11 @@ impl ScmPanelView {
                 let view = cx.entity().downgrade();
                 let repo = repo.clone();
                 let oid = oid.clone();
-                move |menu, _window, cx| {
-                    let danger = cx.theme().danger;
-                    ScmPanelView::graph_row_context_menu(menu, &repo, &oid, danger, &view)
+                move |menu, _window, _cx| {
+                    ScmPanelView::graph_row_context_menu(menu, &repo, &oid, &view)
                 }
             })
+            .occlude(true)
             .into_any_element()
     }
 
@@ -845,6 +845,7 @@ impl ScmPanelView {
                         cx,
                     )
                     .rounded(px(4.))
+                    .toggled(filtering)
                     .tooltip(t(L10nKey::ScmGraphFilterPlaceholder))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.graph_toggle_search(window, cx)),
@@ -946,7 +947,6 @@ impl ScmPanelView {
         menu: PopupMenu,
         repo: &RepoKey,
         oid: &str,
-        danger: Hsla,
         view: &gpui::WeakEntity<ScmPanelView>,
     ) -> PopupMenu {
         let op =
@@ -1008,9 +1008,7 @@ impl ScmPanelView {
             let repo = repo.clone();
             let rev = oid.to_string();
             let base = match mode {
-                ResetMode::Hard => PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(label)
-                }),
+                ResetMode::Hard => PopupMenuItem::new(label).danger(),
                 _ => PopupMenuItem::new(label),
             };
             let item = base.on_click(move |_, window, cx| {

@@ -350,8 +350,8 @@ impl RenderOnce for Btn {
                 .h(fs(26.))
                 .px(fs(12.))
                 .when(has_icon, |b| b.pl(fs(9.)).pr(fs(11.)))
-                .bg(tk.btn)
                 .shadow(tk.raised())
+                .active(|s| s.shadow_none())
                 .text_size(self.size.unwrap_or(fs(12.5))),
             BtnKind::Primary => {
                 let (bg, fg, hover_bg) = if resting_primary {
@@ -369,27 +369,25 @@ impl RenderOnce for Btn {
                 .rounded(ButtonRounded::Medium)
                 .h(fs(26.))
                 .px(fs(12.))
-                .bg(bg)
                 .text_size(self.size.unwrap_or(fs(12.5)))
                 .font_weight(FontWeight::MEDIUM)
             }
             BtnKind::Link | BtnKind::Danger => {
-                let fg = if kind == BtnKind::Danger {
-                    tk.danger
-                } else {
-                    tk.k6
-                };
-                btn.custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(cx.theme().transparent)
-                        .foreground(fg)
-                        .hover(tk.k05)
-                        .active(tk.k08),
-                )
-                .rounded(ButtonRounded::Medium)
-                .h(fs(24.))
-                .px(fs(6.))
-                .text_size(self.size.unwrap_or(fs(12.)))
+                let is_danger = kind == BtnKind::Danger;
+                let fg = if is_danger { tk.danger } else { tk.k6 };
+                let mut variant = ButtonCustomVariant::new(cx)
+                    .color(cx.theme().transparent)
+                    .foreground(fg)
+                    .hover(tk.k05)
+                    .active(tk.k08);
+                if !is_danger {
+                    variant = variant.hover_foreground(tk.fg);
+                }
+                btn.custom(variant)
+                    .rounded(ButtonRounded::Medium)
+                    .h(fs(24.))
+                    .px(fs(6.))
+                    .text_size(self.size.unwrap_or(fs(12.)))
             }
         };
 

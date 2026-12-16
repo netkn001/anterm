@@ -256,15 +256,13 @@ pub fn button(
         .on_click(on_click);
 
     if !enabled {
-        return base
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(disabled_bg)
-                    .foreground(theme.muted_foreground)
-                    .hover(disabled_bg)
-                    .active(disabled_bg),
-            )
-            .bg(disabled_bg);
+        return base.custom(
+            ButtonCustomVariant::new(cx)
+                .color(disabled_bg)
+                .foreground(theme.muted_foreground)
+                .hover(disabled_bg)
+                .active(disabled_bg),
+        );
     }
 
     match tone {
@@ -279,7 +277,6 @@ pub fn button(
                     .hover(hover)
                     .active(hover),
             )
-            .bg(fg)
         }
         Tone::Secondary => {
             let fill: Hsla = gpui::rgb(rungs.hover).into();
@@ -291,7 +288,6 @@ pub fn button(
                     .hover(hover)
                     .active(hover),
             )
-            .bg(fill)
         }
     }
 }

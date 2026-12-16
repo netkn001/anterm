@@ -3,7 +3,11 @@ use gpui::{Bounds, Pixels, point, px, size};
 pub enum Ink {
     Rect(Bounds<Pixels>),
     Shade(Bounds<Pixels>, f32),
-    Path(gpui::Path<Pixels>),
+    Path {
+        path: gpui::Path,
+        #[cfg(test)]
+        points: Vec<gpui::Point<Pixels>>,
+    },
 }
 
 pub fn glyph(c: char, bounds: Bounds<Pixels>, scale: f32) -> Option<Vec<Ink>> {
@@ -251,27 +255,39 @@ impl Cell {
         const SEGS: usize = 3;
         const INNER_PTS: usize = 4;
         let step = std::f32::consts::FRAC_PI_2 / SEGS as f32;
-        let mut path: Option<gpui::Path<Pixels>> = None;
+        let mut builder = gpui::PathBuilder::fill();
+        #[cfg(test)]
+        let mut points = Vec::new();
         for i in 0..SEGS {
             let t0 = step * i as f32;
             let t1 = step * (i + 1) as f32;
             let start = at(r + h, t0);
-            let p = match path.as_mut() {
-                Some(p) => {
-                    p.move_to(start);
-                    p
-                }
-                None => path.insert(gpui::Path::new(start)),
-            };
+            let outer_end = at(r + h, t1);
+            let inner_end = at(r - h, t1);
             let ctrl = at((r + h) / (step / 2.).cos(), (t0 + t1) / 2.);
-            p.curve_to(at(r + h, t1), ctrl);
-            p.line_to(at(r - h, t1));
-            for k in (0..INNER_PTS).rev() {
-                p.line_to(at(r - h, t0 + (t1 - t0) * k as f32 / INNER_PTS as f32));
+            builder.move_to(start);
+            builder.curve_to(outer_end, ctrl);
+            builder.line_to(inner_end);
+            #[cfg(test)]
+            {
+                points.push(start);
+                points.push(outer_end);
+                points.push(inner_end);
             }
+            for k in (0..INNER_PTS).rev() {
+                let pt = at(r - h, t0 + (t1 - t0) * k as f32 / INNER_PTS as f32);
+                builder.line_to(pt);
+                #[cfg(test)]
+                points.push(pt);
+            }
+            builder.close();
         }
-        if let Some(p) = path {
-            ink.push(Ink::Path(p));
+        if let Ok(path) = builder.build() {
+            ink.push(Ink::Path {
+                path,
+                #[cfg(test)]
+                points,
+            });
         }
         Some(ink)
     }
@@ -318,16 +334,31 @@ impl Cell {
         let v = self.t * (w * w + hgt * hgt).sqrt() / w;
         let p = |x: f32, y: f32| point(px(x), px(y));
         let quad = |top_x: f32, bot_x: f32| {
-            let mut path = gpui::Path::new(p(top_x, self.y0));
-            path.line_to(p(top_x, self.y0 + v));
-            path.line_to(p(bot_x, self.y1));
-            path.line_to(p(bot_x, self.y1 - v));
-            Ink::Path(path)
+            let verts = [
+                p(top_x, self.y0),
+                p(top_x, self.y0 + v),
+                p(bot_x, self.y1),
+                p(bot_x, self.y1 - v),
+            ];
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(verts[0]);
+            builder.line_to(verts[1]);
+            builder.line_to(verts[2]);
+            builder.line_to(verts[3]);
+            builder.close();
+            builder.build().ok().map(|path| Ink::Path {
+                path,
+                #[cfg(test)]
+                points: verts.to_vec(),
+            })
         };
         Some(match c {
-            '╱' => vec![quad(self.x1, self.x0)],
-            '╲' => vec![quad(self.x0, self.x1)],
-            '╳' => vec![quad(self.x1, self.x0), quad(self.x0, self.x1)],
+            '╱' => quad(self.x1, self.x0).into_iter().collect(),
+            '╲' => quad(self.x0, self.x1).into_iter().collect(),
+            '╳' => quad(self.x1, self.x0)
+                .into_iter()
+                .chain(quad(self.x0, self.x1))
+                .collect(),
             _ => return None,
         })
     }
@@ -482,9 +513,9 @@ mod tests {
                     visit(x, y);
                     visit(x + b.size.width.as_f32(), y + b.size.height.as_f32());
                 }
-                Ink::Path(p) => {
-                    for v in &p.vertices {
-                        visit(v.xy_position.x.as_f32(), v.xy_position.y.as_f32());
+                Ink::Path { points, .. } => {
+                    for pt in points {
+                        visit(pt.x.as_f32(), pt.y.as_f32());
                     }
                 }
             }

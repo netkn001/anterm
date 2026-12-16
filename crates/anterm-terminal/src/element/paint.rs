@@ -498,50 +498,101 @@ impl PowerlineShape {
     }
 }
 
-pub(super) fn powerline_path(bounds: Bounds<Pixels>, shape: PowerlineShape) -> gpui::Path<Pixels> {
+pub(super) fn powerline_path(bounds: Bounds<Pixels>, shape: PowerlineShape) -> Option<gpui::Path> {
+    build_powerline_path(bounds, shape, None)
+}
+
+#[cfg(test)]
+pub(super) fn powerline_path_vertices(
+    bounds: Bounds<Pixels>,
+    shape: PowerlineShape,
+) -> (Option<gpui::Path>, Vec<Point<Pixels>>) {
+    let mut verts = Vec::new();
+    let path = build_powerline_path(bounds, shape, Some(&mut verts));
+    (path, verts)
+}
+
+fn build_powerline_path(
+    bounds: Bounds<Pixels>,
+    shape: PowerlineShape,
+    record_verts: Option<&mut Vec<Point<Pixels>>>,
+) -> Option<gpui::Path> {
     let (x0, y0) = (bounds.origin.x, bounds.origin.y);
     let (x1, y1) = (x0 + bounds.size.width, y0 + bounds.size.height);
     let ymid = y0 + bounds.size.height / 2.;
 
-    let tri = |a: Point<Pixels>, b: Point<Pixels>, c: Point<Pixels>| {
-        let mut p = gpui::Path::new(a);
-        p.line_to(b);
-        p.line_to(c);
-        p
-    };
-    let half_circle = |anchor_x: Pixels, dir: f32| {
-        const SEGS: usize = 12;
-
-        let (rx, ry) = (bounds.size.width.as_f32(), bounds.size.height.as_f32() / 2.);
-
-        let at = |scale: f32, theta: f32| {
-            let x = anchor_x.as_f32() + dir * rx * scale * theta.cos();
-            let y = ymid.as_f32() + ry * scale * theta.sin();
-            point(
-                px(x.clamp(x0.as_f32(), x1.as_f32())),
-                px(y.clamp(y0.as_f32(), y1.as_f32())),
-            )
-        };
-
-        let step = std::f32::consts::PI / SEGS as f32;
-        let mut p = gpui::Path::new(at(1., -std::f32::consts::FRAC_PI_2));
-        for i in 0..SEGS {
-            let t0 = -std::f32::consts::FRAC_PI_2 + step * i as f32;
-            let t1 = t0 + step;
-            let ctrl = at(1. / (step / 2.).cos(), (t0 + t1) / 2.);
-            p.curve_to(at(1., t1), ctrl);
+    let tri = |a: Point<Pixels>,
+               b: Point<Pixels>,
+               c: Point<Pixels>,
+               record_verts: Option<&mut Vec<Point<Pixels>>>| {
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(a);
+        builder.line_to(b);
+        builder.line_to(c);
+        builder.close();
+        if let Some(verts) = record_verts {
+            verts.extend_from_slice(&[a, b, c]);
         }
-        p
+        builder.build().ok()
     };
+    let half_circle =
+        |anchor_x: Pixels, dir: f32, mut record_verts: Option<&mut Vec<Point<Pixels>>>| {
+            const SEGS: usize = 12;
+
+            let (rx, ry) = (bounds.size.width.as_f32(), bounds.size.height.as_f32() / 2.);
+
+            let at = |scale: f32, theta: f32| {
+                let x = anchor_x.as_f32() + dir * rx * scale * theta.cos();
+                let y = ymid.as_f32() + ry * scale * theta.sin();
+                point(
+                    px(x.clamp(x0.as_f32(), x1.as_f32())),
+                    px(y.clamp(y0.as_f32(), y1.as_f32())),
+                )
+            };
+
+            let step = std::f32::consts::PI / SEGS as f32;
+            let start = at(1., -std::f32::consts::FRAC_PI_2);
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(start);
+            if let Some(verts) = record_verts.as_deref_mut() {
+                verts.reserve(SEGS * 2 + 1);
+                verts.push(start);
+            }
+            for i in 0..SEGS {
+                let t0 = -std::f32::consts::FRAC_PI_2 + step * i as f32;
+                let t1 = t0 + step;
+                let ctrl = at(1. / (step / 2.).cos(), (t0 + t1) / 2.);
+                let end = at(1., t1);
+                builder.curve_to(end, ctrl);
+                if let Some(verts) = record_verts.as_deref_mut() {
+                    verts.push(ctrl);
+                    verts.push(end);
+                }
+            }
+            builder.close();
+            builder.build().ok()
+        };
     match shape {
-        PowerlineShape::TriangleRight => tri(point(x0, y0), point(x1, ymid), point(x0, y1)),
-        PowerlineShape::TriangleLeft => tri(point(x1, y0), point(x0, ymid), point(x1, y1)),
-        PowerlineShape::SlantLowerLeft => tri(point(x0, y0), point(x1, y1), point(x0, y1)),
-        PowerlineShape::SlantLowerRight => tri(point(x1, y0), point(x1, y1), point(x0, y1)),
-        PowerlineShape::SlantUpperLeft => tri(point(x0, y0), point(x1, y0), point(x0, y1)),
-        PowerlineShape::SlantUpperRight => tri(point(x0, y0), point(x1, y0), point(x1, y1)),
-        PowerlineShape::HalfCircleRight => half_circle(x0, 1.),
-        PowerlineShape::HalfCircleLeft => half_circle(x1, -1.),
+        PowerlineShape::TriangleRight => {
+            tri(point(x0, y0), point(x1, ymid), point(x0, y1), record_verts)
+        }
+        PowerlineShape::TriangleLeft => {
+            tri(point(x1, y0), point(x0, ymid), point(x1, y1), record_verts)
+        }
+        PowerlineShape::SlantLowerLeft => {
+            tri(point(x0, y0), point(x1, y1), point(x0, y1), record_verts)
+        }
+        PowerlineShape::SlantLowerRight => {
+            tri(point(x1, y0), point(x1, y1), point(x0, y1), record_verts)
+        }
+        PowerlineShape::SlantUpperLeft => {
+            tri(point(x0, y0), point(x1, y0), point(x0, y1), record_verts)
+        }
+        PowerlineShape::SlantUpperRight => {
+            tri(point(x0, y0), point(x1, y0), point(x1, y1), record_verts)
+        }
+        PowerlineShape::HalfCircleRight => half_circle(x0, 1., record_verts),
+        PowerlineShape::HalfCircleLeft => half_circle(x1, -1., record_verts),
     }
 }
 

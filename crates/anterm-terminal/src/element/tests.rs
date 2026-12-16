@@ -9,7 +9,7 @@ use super::colors::{
 use super::paint::{
     MAX_ICON_GROWTH, PowerlineShape, RowSeg, RunStep, char_string, fit_scale,
     for_each_special_underline, has_room_after, icon_fit, icon_offset, ink_covers_segment, is_icon,
-    lends_to_icon, native_cell_residue, paint_run, powerline_path, powerline_solid_edge,
+    lends_to_icon, native_cell_residue, paint_run, powerline_path_vertices, powerline_solid_edge,
     preedit_has_ink, run_drift, seg_budget, segment_has_room_after, segment_row,
 };
 use super::*;
@@ -674,11 +674,11 @@ fn powerline_path_fills_exactly_one_cell() {
         PowerlineShape::SlantUpperLeft,
         PowerlineShape::SlantUpperRight,
     ] {
-        let path = powerline_path(bounds, shape);
-        assert!(!path.vertices.is_empty(), "{shape:?} produced no geometry");
+        let (path, vertices) = powerline_path_vertices(bounds, shape);
+        assert!(path.is_some(), "{shape:?} failed to build a GPUI path");
+        assert!(!vertices.is_empty(), "{shape:?} produced no geometry");
         let (mut min_x, mut max_x) = (px(f32::MAX), px(f32::MIN));
-        for v in &path.vertices {
-            let p = v.xy_position;
+        for p in &vertices {
             assert!(
                 p.x >= x0 && p.x <= x0 + w && p.y >= y0 && p.y <= y0 + h,
                 "{shape:?} vertex at {p:?} escapes the cell"
@@ -694,13 +694,11 @@ fn powerline_path_fills_exactly_one_cell() {
         );
         match shape {
             PowerlineShape::HalfCircleRight => assert!(
-                path.vertices[1].xy_position.x <= x0 + w * 0.4
-                    && path.vertices[path.vertices.len() - 2].xy_position.x <= x0 + w * 0.4,
+                vertices[1].x <= x0 + w * 0.4 && vertices[vertices.len() - 2].x <= x0 + w * 0.4,
                 "right caps should not collapse into a diagonal wedge"
             ),
             PowerlineShape::HalfCircleLeft => assert!(
-                path.vertices[1].xy_position.x >= x0 + w * 0.6
-                    && path.vertices[path.vertices.len() - 2].xy_position.x >= x0 + w * 0.6,
+                vertices[1].x >= x0 + w * 0.6 && vertices[vertices.len() - 2].x >= x0 + w * 0.6,
                 "left caps should not collapse into a diagonal wedge"
             ),
             _ => {}

@@ -689,9 +689,11 @@ impl NewTabMenu {
             let open = label.clone();
             let row = if *label == self.default_shell {
                 let label = label.clone();
+                let a11y_label = label.clone();
                 PopupMenuItem::element(move |_window, cx| {
                     menu_row(label.clone(), t(L10nKey::ShellDefault).into(), cx)
                 })
+                .accessibility_label(a11y_label)
             } else {
                 PopupMenuItem::new(label.clone())
             };
@@ -743,9 +745,11 @@ impl NewTabMenu {
             // and a host saved on its address alone is *named* `user@host:port`
             // — the longest string in the menu, on the row least able to cut
             // it. [`menu_row`] drops the right half when there is no note.
+            let a11y_label = name.clone();
             let row = PopupMenuItem::element(move |_window, cx| {
                 menu_row(name.clone(), endpoint.clone(), cx)
-            });
+            })
+            .accessibility_label(a11y_label);
             menu = menu.item(row.on_click(move |_, window, cx| {
                 let at = SpawnWhere::from_modifiers(window.modifiers());
                 if let Some(app) = app.upgrade() {

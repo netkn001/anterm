@@ -144,13 +144,23 @@ pub fn open(cx: &mut App) {
 /// Reveals the primary window (opening one if none is up) and activates `tab`.
 #[allow(dead_code)]
 pub fn open_at_tab(cx: &mut App, tab: anterm_core::machine::TabId) {
-    let target = WindowRegistry::primary(cx).or_else(|| {
-        open_at(cx, None);
-        WindowRegistry::primary(cx)
-    });
-    let Some((handle, app)) = target else {
-        return;
-    };
+    if let Some((handle, app)) = WindowRegistry::primary(cx) {
+        activate_tab_in(cx, handle, app, tab);
+    } else {
+        open_at_then(cx, None, move |target, cx| {
+            if let Some((handle, app)) = target {
+                activate_tab_in(cx, handle, app, tab);
+            }
+        });
+    }
+}
+
+fn activate_tab_in(
+    cx: &mut App,
+    handle: AnyWindowHandle,
+    app: WeakEntity<AntermApp>,
+    tab: anterm_core::machine::TabId,
+) {
     let _ = handle.update(cx, |_, window, cx| {
         window.activate_window();
         let _ = app.update(cx, |this, cx| {
@@ -160,31 +170,52 @@ pub fn open_at_tab(cx: &mut App, tab: anterm_core::machine::TabId) {
 }
 
 pub fn open_at(cx: &mut App, initial_cwd: Option<std::path::PathBuf>) {
+    open_at_then(cx, initial_cwd, |_, _| {});
+}
+
+/// Opens a new desktop window asynchronously via `gpui_kit::open_window` and
+/// invokes `then` once the window has been registered in [`WindowRegistry`]
+/// (or with `None` if opening failed).
+pub fn open_at_then(
+    cx: &mut App,
+    initial_cwd: Option<std::path::PathBuf>,
+    then: impl FnOnce(Option<(AnyWindowHandle, WeakEntity<AntermApp>)>, &mut App) + 'static,
+) {
     let options = window_options(cx);
-    let mut created: Option<gpui::Entity<AntermApp>> = None;
-    let opened = cx.open_window(options, |window, cx| {
-        let app = cx.new(|cx| match initial_cwd.clone() {
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| match initial_cwd {
             Some(cwd) => AntermApp::new_at(Some(cwd), window, cx),
             None => AntermApp::new(window, cx),
-        });
-        created = Some(app.clone());
-        cx.new(|cx| Root::new(app, window, cx).bg(gpui::transparent_black()))
+        })
     });
 
-    let handle = match opened {
-        Ok(handle) => handle,
-        Err(e) => {
-            log::error!("failed to open window: {e}");
-            return;
-        }
-    };
-    let Some(app) = created else {
-        log::error!("opened a window but its AntermApp was never built; not registering");
-        return;
-    };
+    cx.spawn(async move |cx| {
+        let opened = task.await;
+        let _ = cx.update(move |cx| {
+            let (any_handle, app) = match opened {
+                Ok(pair) => pair,
+                Err(e) => {
+                    log::error!("failed to open window: {e}");
+                    then(None, cx);
+                    return;
+                }
+            };
+            let _ = any_handle.update(cx, |root, _, cx| {
+                if let Ok(root) = root.downcast::<Root>() {
+                    root.update(cx, |root, cx| {
+                        root.style().background = Some(gpui::transparent_black().into());
+                        cx.notify();
+                    });
+                }
+            });
 
-    WindowRegistry::register(cx, handle.into(), app.downgrade());
-    refresh_menu(cx);
+            let weak = app.downgrade();
+            WindowRegistry::register(cx, any_handle, weak.clone());
+            refresh_menu(cx);
+            then(Some((any_handle, weak)), cx);
+        });
+    })
+    .detach();
 }
 
 pub fn open_from_cli(cx: &mut App, path: Option<std::path::PathBuf>) {
@@ -210,15 +241,21 @@ pub fn open_from_cli(cx: &mut App, path: Option<std::path::PathBuf>) {
 /// none is up.
 pub fn run_local_command(cx: &mut App, cwd: std::path::PathBuf, command: String) {
     let Some((handle, app)) = WindowRegistry::primary(cx) else {
-        open_at(cx, Some(cwd.clone()));
-        let Some((handle, app)) = WindowRegistry::primary(cx) else {
-            return;
-        };
-        if crate::ui::remote::tree_sync::park_command_while_pulling(cx, &cwd, &command) {
-            activate_handle(cx, handle);
-        } else {
-            run_command_in_active_terminal(cx, handle, app, command);
-        }
+        let cwd_for_then = cwd.clone();
+        open_at_then(cx, Some(cwd), move |target, cx| {
+            let Some((handle, app)) = target else {
+                return;
+            };
+            if crate::ui::remote::tree_sync::park_command_while_pulling(
+                cx,
+                &cwd_for_then,
+                &command,
+            ) {
+                activate_handle(cx, handle);
+            } else {
+                run_command_in_active_terminal(cx, handle, app, command);
+            }
+        });
         return;
     };
     if crate::ui::remote::tree_sync::park_command_while_pulling(cx, &cwd, &command) {
@@ -270,13 +307,23 @@ fn run_local_command_in(
 
 /// Opens an `ssh://` link in the primary window, opening one if none is up.
 pub fn quick_connect_from_url(cx: &mut App, ssh: anterm_core::ssh_profile::QuickConnect) {
-    let target = WindowRegistry::primary(cx).or_else(|| {
-        open_at(cx, None);
-        WindowRegistry::primary(cx)
-    });
-    let Some((handle, app)) = target else {
-        return;
-    };
+    if let Some((handle, app)) = WindowRegistry::primary(cx) {
+        deliver_quick_connect(cx, handle, app, ssh);
+    } else {
+        open_at_then(cx, None, move |target, cx| {
+            if let Some((handle, app)) = target {
+                deliver_quick_connect(cx, handle, app, ssh);
+            }
+        });
+    }
+}
+
+fn deliver_quick_connect(
+    cx: &mut App,
+    handle: AnyWindowHandle,
+    app: WeakEntity<AntermApp>,
+    ssh: anterm_core::ssh_profile::QuickConnect,
+) {
     if crate::ui::remote::tree_sync::park_ssh_while_pulling(cx, &ssh) {
         activate_handle(cx, handle);
         return;

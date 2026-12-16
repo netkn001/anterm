@@ -199,6 +199,7 @@ pub fn chrome_tile_variant_for(selected: bool, cx: &App) -> ButtonCustomVariant 
             cx.theme().muted_foreground
         })
         .hover(gpui::rgb(cx.global::<crate::presets::Surfaces>().sidebar.hover).into())
+        .hover_foreground(cx.theme().foreground)
         .active(cx.theme().sidebar_accent)
 }
 

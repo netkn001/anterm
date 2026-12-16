@@ -71,10 +71,6 @@ impl AntermApp {
                         cx,
                     )
                     .rounded_lg()
-                    .accessibility_label(match panel_open {
-                        true => t(L10nKey::TabTooltipHideDetailPanel),
-                        false => t(L10nKey::TabTooltipShowDetailPanel),
-                    })
                     .tooltip_with_action(
                         match panel_open {
                             true => t(L10nKey::TabTooltipHideDetailPanel),
@@ -464,7 +460,6 @@ impl AntermApp {
         // come through here were the ones left silent. The chord is worth
         // more here than anywhere else in the row: it is the way back to
         // opening a tab without reading a menu first.
-        .accessibility_label(t(L10nKey::AppMenuNewTab))
         .tooltip_with_action(t(L10nKey::AppMenuNewTab), &crate::core::actions::NewTab, None)
         // Built when the menu opens, not when the strip draws: this
         // closure runs once per press, and again after each dismissal.
@@ -635,19 +630,23 @@ impl AntermApp {
                         let label = name.clone();
                         let item = match crate::ui::workspace::tab_sidebar::tag_color_dot(color, _cx)
                         {
-                            Some(dot) => PopupMenuItem::element(move |_window, _cx| {
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .size(px(8.))
-                                            .rounded_full()
-                                            .bg(dot),
-                                    )
-                                    .child(label.clone())
-                            }),
+                            Some(dot) => {
+                                let a11y_label = label.clone();
+                                PopupMenuItem::element(move |_window, _cx| {
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .size(px(8.))
+                                                .rounded_full()
+                                                .bg(dot),
+                                        )
+                                        .child(label.clone())
+                                })
+                                .accessibility_label(a11y_label)
+                            }
                             None => PopupMenuItem::new(label),
                         };
                         sub = sub.item(item.checked(*attached).on_click(move |_, _window, cx| {
@@ -1008,6 +1007,7 @@ impl AntermApp {
                     .into_any_element(),
             };
 
+            let chip_group = SharedString::from(format!("tab-chip-{i}"));
             let chip = h_flex()
                 .id(("tab-chip", i))
                 .on_drag(DragTab, {
@@ -1031,7 +1031,7 @@ impl AntermApp {
                     }
                 })
                 .occlude()
-                .group(SharedString::from(format!("tab-chip-{i}")))
+                .group(chip_group.clone())
                 .cursor_pointer()
                 .items_center()
                 .justify_between()
@@ -1150,9 +1150,7 @@ impl AntermApp {
                             .top(px(3.))
                             .right(px(6.))
                             .opacity(0.)
-                            .group_hover(SharedString::from(format!("tab-chip-{i}")), |s| {
-                                s.opacity(1.)
-                            })
+                            .group_hover(chip_group, |s| s.opacity(1.))
                             .child(div().w(px(10.)).h(px(MIN_TARGET)).bg(linear_gradient(
                                 90.,
                                 linear_color_stop(fade_from, 0.),
@@ -1184,9 +1182,11 @@ impl AntermApp {
                 });
 
             let menu_app = cx.entity().downgrade();
-            let chip = chip.context_menu(move |menu, window, cx| {
-                Self::tab_context_menu(menu, i, false, &menu_app, window, cx)
-            });
+            let chip = chip
+                .context_menu(move |menu, window, cx| {
+                    Self::tab_context_menu(menu, i, false, &menu_app, window, cx)
+                })
+                .occlude(true);
             chips = chips.child(match &preview {
                 Some(p) if p.from == i => deferred(chip.relative().left(p.held)).into_any_element(),
                 Some(p) => {
@@ -1258,7 +1258,6 @@ impl AntermApp {
                             cx,
                         )
                         .rounded_lg()
-                        .accessibility_label(t(L10nKey::TabTooltipShowSidebar))
                         .tooltip_with_action(
                             t(L10nKey::TabTooltipShowSidebar),
                             &crate::core::actions::ToggleLeftPanel,

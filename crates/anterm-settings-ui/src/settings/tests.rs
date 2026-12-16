@@ -1102,18 +1102,19 @@ mod window_tests {
 
         view.update_in(&mut vcx, |s, window, cx| {
             s.commit_ui_font_family("Courier".into(), window, cx);
+            assert_eq!(cx.global::<Config>().ui_font_family.as_deref(), Some("Courier"));
+            assert_eq!(Theme::global(cx).font_family.as_ref(), "Courier");
         });
-        assert_eq!(
-            vcx.update(|_, cx| Theme::global(cx).font_family.as_ref().to_string()),
-            "Courier"
-        );
         view.update_in(&mut vcx, |s, window, cx| {
             s.commit_ui_font_family(ui_font_default_label().into(), window, cx);
+            assert_eq!(cx.global::<Config>().ui_font_family, None);
+            // Checked before the effect flush runs gpui-component's deferred
+            // `resolve_default_font`: under GPUI's `NoopTextSystem` stub every
+            // family resolves to `FontId(0)`, so the deferred probe can rewrite
+            // `.SystemUIFont` to whichever family happens to sit first in the
+            // stub's `FxHashMap`.
+            assert_eq!(Theme::global(cx).font_family, stock);
         });
-        assert_eq!(
-            vcx.update(|_, cx| Theme::global(cx).font_family.clone()),
-            stock
-        );
 
         // Typing a password in an SSH profile form marks the form dirty.
         view.update_in(&mut vcx, |s, window, cx| {

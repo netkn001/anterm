@@ -125,6 +125,9 @@ pub struct OpenFile {
     /// scrollbar every other scrolling surface in anterm has. The editor itself
     /// gets one from `Input`.
     pub preview_scroll: gpui::ScrollHandle,
+    /// Cached Markdown source string for the preview pane, invalidated on edit
+    /// so scrolling/focus/cursor redraws never copy the whole buffer.
+    pub(super) preview_markdown: std::cell::RefCell<Option<SharedString>>,
     /// Git change markers — see `gutter`.
     pub(super) gutter: gutter::BufferGutter,
     /// Per-buffer Helix modal state (`NOR`, `INS`, `SEL`, minor mode, counts, registers).
@@ -152,6 +155,19 @@ impl OpenFile {
 
     pub(super) fn is_at(&self, host: HostId, path: &Path) -> bool {
         self.untitled.is_none() && self.host.id() == host && self.path == path
+    }
+
+    pub(super) fn preview_markdown(&self, cx: &gpui::App) -> SharedString {
+        if let Some(cached) = self.preview_markdown.borrow().as_ref() {
+            return cached.clone();
+        }
+        let text: SharedString = self.input.read(cx).text().to_string().into();
+        *self.preview_markdown.borrow_mut() = Some(text.clone());
+        text
+    }
+
+    pub(super) fn invalidate_preview_markdown(&self) {
+        self.preview_markdown.borrow_mut().take();
     }
 
     pub(super) fn language(&self) -> &'static str {

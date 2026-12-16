@@ -181,6 +181,7 @@ impl CodeEditorWorkspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
+                    .tooltip(t(L10nKey::Close))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_editor_problems(cx))),
             );
 
