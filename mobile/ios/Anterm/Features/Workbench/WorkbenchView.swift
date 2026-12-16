@@ -2,9 +2,14 @@ import SwiftUI
 
 struct WorkbenchView: View {
     @EnvironmentObject private var store: MobileWorkbenchStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedPaneForNav: MobilePaneItem?
     @State private var hostBeingRenamed: FfiPairedHost?
     @State private var renameDraft: String = ""
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
 
     private var theme: MobileTheme {
         store.theme
@@ -12,7 +17,7 @@ struct WorkbenchView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: isCompactHeight ? 12 : 18) {
                 if let err = store.errorBanner {
                     errorBannerView(err)
                 }
@@ -39,8 +44,8 @@ struct WorkbenchView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, store.activeHost == nil ? 16 : 10)
-            .padding(.bottom, 32)
+            .padding(.top, isCompactHeight ? 6 : (store.activeHost == nil ? 16 : 10))
+            .padding(.bottom, isCompactHeight ? 16 : 32)
         }
         .refreshable {
             await store.refreshWorkspace()
@@ -607,7 +612,7 @@ struct WorkbenchView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(isCompactHeight ? 11 : 14)
         .background(cardFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -877,7 +882,7 @@ struct WorkbenchView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, isCompactHeight ? 8 : 11)
         .contextMenu {
             Button {
                 Task { await store.handoffFocusOnDesktop(tabId: tab.id) }

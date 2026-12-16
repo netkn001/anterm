@@ -755,6 +755,12 @@ final class MobileWorkbenchStore: ObservableObject {
         }
     }
 
+    /// Re-sync an already-active `SizeLease` when rotating or toggling landscape chrome.
+    func updateSizeLeaseIfActive(cols: UInt16, rows: UInt16) {
+        guard hasSizeLease, let paneSession else { return }
+        try? paneSession.takeSizeLease(cols: cols, rows: rows)
+    }
+
     // MARK: - Live Dev Workflows (Git Diff, File Browser, @file Search, Attachment Upload, Preview)
 
     func fetchGitDiff(cwd: String, filePath: String? = nil) async throws -> FfiGitDiffSnapshot {

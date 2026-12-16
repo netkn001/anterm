@@ -14,11 +14,16 @@ struct DiffReviewSheet: View {
 
     @EnvironmentObject private var store: MobileWorkbenchStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var repoDiff: FfiGitDiffSnapshot?
     @State private var selectedFile: String?
     @State private var isLoading: Bool = false
     @State private var loadError: String?
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
 
     private var theme: MobileTheme {
         store.theme
@@ -72,7 +77,7 @@ struct DiffReviewSheet: View {
                             }
                         }
                     }
-                    .padding(14)
+                    .padding(isCompactHeight ? 8 : 14)
                 }
             }
             .foregroundStyle(theme.foreground)
@@ -128,7 +133,7 @@ struct DiffReviewSheet: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, isCompactHeight ? 5 : 8)
         }
         .background(theme.barBackground)
         .overlay(alignment: .bottom) {

@@ -91,10 +91,11 @@ final class TerminalMTKView: MTKView {
 struct MetalTerminalView: UIViewRepresentable {
     let frameBytes: Data
     let theme: MobileTheme
+    var bottomInsetPoints: CGFloat = 0
     var onScroll: ((Int32) -> Void)?
 
     func makeCoordinator() -> MetalTerminalRenderer {
-        MetalTerminalRenderer(theme: theme, onScroll: onScroll)
+        MetalTerminalRenderer(theme: theme, bottomInsetPoints: bottomInsetPoints, onScroll: onScroll)
     }
 
     func makeUIView(context: Context) -> TerminalMTKView {
@@ -135,6 +136,7 @@ struct MetalTerminalView: UIViewRepresentable {
 
         context.coordinator.attach(view: view)
         context.coordinator.applyTheme(theme, view: view)
+        context.coordinator.applyBottomInset(bottomInsetPoints, view: view)
         context.coordinator.applyFrame(frameBytes, view: view)
         return view
     }
@@ -142,6 +144,7 @@ struct MetalTerminalView: UIViewRepresentable {
     func updateUIView(_ uiView: TerminalMTKView, context: Context) {
         context.coordinator.onScroll = onScroll
         context.coordinator.applyTheme(theme, view: uiView)
+        context.coordinator.applyBottomInset(bottomInsetPoints, view: uiView)
         context.coordinator.applyFrame(frameBytes, view: uiView)
     }
 }
@@ -252,6 +255,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private var followBottom: Bool = true
     private var lastDrawableSize: CGSize = .zero
     private var scrollAccumulator: CGFloat = 0
+    private var bottomInsetPoints: CGFloat = 0
 
     // HiDPI Retina glyph atlas (2048x2048 r8Unorm = 4 MB VRAM):
     // 40x80 single-width and 80x80 double-width slots remain razor-sharp even at 3.5x zoom.
@@ -266,12 +270,36 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private lazy var regularFont: CTFont = CTFontCreateWithName("Menlo-Regular" as CFString, 52, nil)
     private lazy var boldFont: CTFont = CTFontCreateWithName("Menlo-Bold" as CFString, 52, nil)
 
-    init(theme: MobileTheme, onScroll: ((Int32) -> Void)?) {
+    init(theme: MobileTheme, bottomInsetPoints: CGFloat = 0, onScroll: ((Int32) -> Void)?) {
         self.appliedTheme = theme
         self.defaultFgRgba = theme.defaultFgRgba
         self.defaultBgRgba = theme.defaultBgRgba
         self.caretRgba = theme.caretRgba
+        self.bottomInsetPoints = bottomInsetPoints
         self.onScroll = onScroll
+    }
+
+    func applyBottomInset(_ inset: CGFloat, view: MTKView) {
+        let clamped = max(0, inset)
+        guard abs(clamped - bottomInsetPoints) > 0.5 else { return }
+        bottomInsetPoints = clamped
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        if zoomScale <= 1.01 && followBottom {
+            panOffset.x = 0
+            panOffset.y = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+        } else {
+            clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+        }
+        view.setNeedsDisplay()
+    }
+
+    private var currentScaleFactor: Float {
+        Float(hostView?.contentScaleFactor ?? UIScreen.main.scale)
+    }
+
+    private func effectiveViewportHeight(drawableH: Float) -> Float {
+        max(1, drawableH - Float(bottomInsetPoints) * max(currentScaleFactor, 1.0))
     }
 
     func applyTheme(_ theme: MobileTheme, view: MTKView) {
@@ -333,7 +361,8 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         let drawableH = Float(view.drawableSize.height)
         let (_, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
         let contentH = cellH * Float(rows) * zoomScale
-        let minY = min(0, drawableH - contentH)
+        let effectiveH = effectiveViewportHeight(drawableH: drawableH)
+        let minY = min(0, effectiveH - contentH)
 
         if zoomScale > 1.01 {
             followBottom = false
@@ -401,12 +430,25 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
 
     /// Always lock `cellH / cellW == cellPxH / cellPxW` (exact 1:2 glyph atlas ratio)
     /// so rotating portrait↔landscape or opening the keyboard never stretches or squashes text.
+    /// When fitting full width overflows vertically in landscape (e.g. 80-col or split panes),
+    /// scale down toward fitting viewport height while keeping a crisp readable floor.
     private func cellDimensions(drawableW: Float, drawableH: Float) -> (cellW: Float, cellH: Float) {
         let aspect = Float(cellPxH) / Float(cellPxW)
-        let rawCellW = drawableW / Float(max(cols, 1))
-        let cellW = min(rawCellW, Float(cellPxW))
-        let cellH = cellW * aspect
-        return (cellW, cellH)
+        let widthCellW = min(drawableW / Float(max(cols, 1)), Float(cellPxW))
+        let widthCellH = widthCellW * aspect
+        let effectiveH = effectiveViewportHeight(drawableH: drawableH)
+        guard effectiveH > 1, rows > 0 else {
+            return (widthCellW, widthCellH)
+        }
+        let contentH = widthCellH * Float(rows)
+        let minReadableCellH = 13.0 * max(currentScaleFactor, 1.0)
+        if contentH > effectiveH && widthCellH > minReadableCellH {
+            let fitHeightCellH = effectiveH / Float(rows)
+            let cellH = min(widthCellH, max(minReadableCellH, fitHeightCellH))
+            let cellW = cellH / aspect
+            return (cellW, cellH)
+        }
+        return (widthCellW, widthCellH)
     }
 
     /// Computes the vertical pan offset that keeps the cursor and latest non-blank row
@@ -415,7 +457,8 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         guard drawableW > 0, drawableH > 0 else { return 0 }
         let (_, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
         let contentH = cellH * Float(rows) * zoomScale
-        let minY = min(0, drawableH - contentH)
+        let effectiveH = effectiveViewportHeight(drawableH: drawableH)
+        let minY = min(0, effectiveH - contentH)
         guard minY < 0 else { return 0 }
 
         var lastActiveRow = min(max(cursorRow, 0), max(rows - 1, 0))
@@ -429,7 +472,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
             }
         }
         let targetBottomPx = Float(lastActiveRow + 1) * cellH * zoomScale + cellH * 0.5
-        return max(minY, min(0, drawableH - targetBottomPx))
+        return max(minY, min(0, effectiveH - targetBottomPx))
     }
 
     private func clampPanOffset(drawableW: Float, drawableH: Float) {
@@ -437,8 +480,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         let (cellW, cellH) = cellDimensions(drawableW: drawableW, drawableH: drawableH)
         let contentW = cellW * Float(cols) * zoomScale
         let contentH = cellH * Float(rows) * zoomScale
+        let effectiveH = effectiveViewportHeight(drawableH: drawableH)
         let minX = min(0, drawableW - contentW)
-        let minY = min(0, drawableH - contentH)
+        let minY = min(0, effectiveH - contentH)
         panOffset.x = min(0, max(minX, panOffset.x))
         panOffset.y = min(0, max(minY, panOffset.y))
     }

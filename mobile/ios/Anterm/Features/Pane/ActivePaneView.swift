@@ -10,6 +10,7 @@ struct ActivePaneView: View {
     let pane: MobilePaneItem
 
     @EnvironmentObject private var store: MobileWorkbenchStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @FocusState private var composerFocused: Bool
     @State private var promptDraft: String = ""
     @State private var attachedHostPaths: [String] = []
@@ -21,6 +22,14 @@ struct ActivePaneView: View {
     @State private var selectedDiffEntry: FfiTranscriptEntry?
     @State private var showRepoDiffSheet: Bool = false
     @State private var showFileBrowserSheet: Bool = false
+    @State private var isLandscapeImmersive: Bool = false
+    @State private var isLandscapeComposerExpanded: Bool = false
+    @State private var showLandscapeKeyStrip: Bool = false
+    @State private var metalViewportSize: CGSize = .zero
+    @State private var lastLeasedCols: UInt16 = 0
+    @State private var lastLeasedRows: UInt16 = 0
+    @State private var leaseResizeTask: Task<Void, Never>?
+
     @State private var reflowFollowBottom: Bool = true
     @State private var reflowNeedsInitialScroll: Bool = true
     @State private var reflowViewportHeight: CGFloat = 0
@@ -33,6 +42,54 @@ struct ActivePaneView: View {
     @State private var transcriptContentHeight: CGFloat = 0
     @State private var transcriptIsUserScrolling: Bool = false
     @State private var transcriptScrollTask: Task<Void, Never>?
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var hasPendingComposerContent: Bool {
+        !promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachedHostPaths.isEmpty
+            || !mentionResults.isEmpty
+            || isUploadingAttachment
+    }
+
+    private var showComposerBar: Bool {
+        !isCompactHeight || composerFocused || isLandscapeComposerExpanded || isUploadingAttachment
+    }
+
+    private var showTerminalKeyStrip: Bool {
+        guard store.renderLayer != .transcript else { return false }
+        return !isCompactHeight || showLandscapeKeyStrip
+    }
+
+    private var showAgentAccessoryBar: Bool {
+        store.renderLayer == .transcript && composerFocused && !isCompactHeight
+    }
+
+    private var hasDockedBottomChrome: Bool {
+        showComposerBar
+            || showTerminalKeyStrip
+            || showAgentAccessoryBar
+            || livePane.agentStatus == .waiting
+    }
+
+    private var hideNavigationBarInLandscape: Bool {
+        isCompactHeight && (isLandscapeImmersive || composerFocused)
+    }
+
+    private var extendContentToBottomEdge: Bool {
+        isCompactHeight && !hasDockedBottomChrome
+    }
+
+    private var showLandscapeFloatingDock: Bool {
+        isCompactHeight && !composerFocused && (!showComposerBar || isLandscapeImmersive)
+    }
+
+    private var bottomScrollClearance: CGFloat {
+        guard showLandscapeFloatingDock else { return 1 }
+        return extendContentToBottomEdge ? 82 : 62
+    }
 
     private var reflowContentOverflows: Bool {
         reflowViewportHeight > 0 && reflowContentHeight > reflowViewportHeight + 2
@@ -93,7 +150,9 @@ struct ActivePaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            layerSwitcherBar
+            if !isCompactHeight {
+                layerSwitcherBar
+            }
 
             if store.isReconnecting || !store.isConnected {
                 HStack(spacing: 8) {
@@ -123,18 +182,27 @@ struct ActivePaneView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.vertical, isCompactHeight ? 4 : 6)
                 .background(theme.warning.opacity(theme.isDark ? 0.14 : 0.10))
             }
 
-            ZStack {
-                switch store.renderLayer {
-                case .transcript:
-                    transcriptStreamView
-                case .reflow:
-                    reflowTerminalView
-                case .metal:
-                    metalLayerView
+            ZStack(alignment: .bottomTrailing) {
+                Group {
+                    switch store.renderLayer {
+                    case .transcript:
+                        transcriptStreamView
+                    case .reflow:
+                        reflowTerminalView
+                    case .metal:
+                        metalLayerView
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: extendContentToBottomEdge ? .bottom : [])
+
+                if showLandscapeFloatingDock {
+                    landscapeFloatingDock
+                        .zIndex(10)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -143,19 +211,21 @@ struct ActivePaneView: View {
                 quickApprovalBar
             }
 
-            if !mentionResults.isEmpty {
+            if showComposerBar && !mentionResults.isEmpty {
                 mentionSuggestionStrip
             }
 
-            if !attachedHostPaths.isEmpty {
+            if showComposerBar && !attachedHostPaths.isEmpty {
                 attachmentChipStrip
             }
 
-            composerBar
+            if showComposerBar {
+                composerBar
+            }
 
-            if store.renderLayer != .transcript {
+            if showTerminalKeyStrip {
                 adaptiveKeyboardAccessoryBar
-            } else if composerFocused {
+            } else if showAgentAccessoryBar {
                 agentKeyboardAccessoryBar
             }
         }
@@ -163,68 +233,159 @@ struct ActivePaneView: View {
         .background(theme.canvasBackground.ignoresSafeArea())
         .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(hideNavigationBarInLandscape ? .hidden : .visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(headerPrimaryTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(theme.foreground)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let subtitle = headerSubtitle {
-                        HStack(spacing: 4) {
-                            if let dot = headerStatusDotColor {
-                                Circle()
-                                    .fill(dot)
-                                    .frame(width: 5.5, height: 5.5)
+            if isCompactHeight {
+                ToolbarItem(placement: .topBarLeading) {
+                    HStack(spacing: 5) {
+                        if let dot = headerStatusDotColor {
+                            Circle()
+                                .fill(dot)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(headerPrimaryTitle)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(theme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: 160, alignment: .leading)
+                }
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        Picker("Mode", selection: $store.renderLayer) {
+                            ForEach(PaneRenderLayer.allCases) { layer in
+                                Text(layer.rawValue).tag(layer)
                             }
-                            Text(subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(theme.mutedForeground)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(width: 216)
+
+                        if store.hasSizeLease {
+                            Text("LEASE")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(theme.warning.opacity(0.22), in: Capsule())
+                                .foregroundStyle(theme.warning)
                         }
                     }
                 }
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if livePane.cwd != nil {
-                    Button {
-                        showRepoDiffSheet = true
-                    } label: {
-                        Image(systemName: "plus.forwardslash.minus")
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.renderLayer == .metal {
+                        Button {
+                            toggleFitPhoneLease()
+                        } label: {
+                            Image(
+                                systemName: store.hasSizeLease
+                                    ? "rectangle.expand.vertical"
+                                    : "rectangle.compress.vertical"
+                            )
+                        }
+                        .tint(store.hasSizeLease ? theme.warning : theme.accent)
+                        .accessibilityLabel(store.hasSizeLease ? "Release Width" : "Fit Phone")
                     }
-                    .accessibilityLabel("Git Diff")
+
+                    if livePane.cwd != nil || !livePane.listeningPorts.isEmpty {
+                        Menu {
+                            if livePane.cwd != nil {
+                                Button {
+                                    showRepoDiffSheet = true
+                                } label: {
+                                    Label("Git Diff", systemImage: "plus.forwardslash.minus")
+                                }
+                                Button {
+                                    showFileBrowserSheet = true
+                                } label: {
+                                    Label("Files", systemImage: "folder")
+                                }
+                            }
+                            if let firstPort = livePane.listeningPorts.first {
+                                Button {
+                                    Task { await store.openWebPreview(port: firstPort) }
+                                } label: {
+                                    Label("Preview :\(String(firstPort))", systemImage: "safari")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .accessibilityLabel("More Tools")
+                    }
 
                     Button {
-                        showFileBrowserSheet = true
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isLandscapeImmersive.toggle()
+                        }
                     } label: {
-                        Image(systemName: "folder")
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
-                    .accessibilityLabel("Files")
+                    .accessibilityLabel("Fullscreen")
                 }
-
-                if let firstPort = livePane.listeningPorts.first {
-                    Button {
-                        Task { await store.openWebPreview(port: firstPort) }
-                    } label: {
-                        Image(systemName: "safari")
+            } else {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text(headerPrimaryTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let subtitle = headerSubtitle {
+                            HStack(spacing: 4) {
+                                if let dot = headerStatusDotColor {
+                                    Circle()
+                                        .fill(dot)
+                                        .frame(width: 5.5, height: 5.5)
+                                }
+                                Text(subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(theme.mutedForeground)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
                     }
-                    .accessibilityLabel("Preview Port \(String(firstPort))")
                 }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if livePane.cwd != nil {
+                        Button {
+                            showRepoDiffSheet = true
+                        } label: {
+                            Image(systemName: "plus.forwardslash.minus")
+                        }
+                        .accessibilityLabel("Git Diff")
 
-                if store.renderLayer == .metal {
-                    Button {
-                        store.toggleSizeLease()
-                    } label: {
-                        Image(
-                            systemName: store.hasSizeLease
-                                ? "arrow.up.left.and.arrow.down.right"
-                                : "rectangle.compress.vertical"
-                        )
+                        Button {
+                            showFileBrowserSheet = true
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .accessibilityLabel("Files")
                     }
-                    .tint(store.hasSizeLease ? theme.warning : theme.accent)
-                    .accessibilityLabel(store.hasSizeLease ? "Release Width" : "Fit Phone")
+
+                    if let firstPort = livePane.listeningPorts.first {
+                        Button {
+                            Task { await store.openWebPreview(port: firstPort) }
+                        } label: {
+                            Image(systemName: "safari")
+                        }
+                        .accessibilityLabel("Preview Port \(String(firstPort))")
+                    }
+
+                    if store.renderLayer == .metal {
+                        Button {
+                            toggleFitPhoneLease()
+                        } label: {
+                            Image(
+                                systemName: store.hasSizeLease
+                                    ? "rectangle.expand.vertical"
+                                    : "rectangle.compress.vertical"
+                            )
+                        }
+                        .tint(store.hasSizeLease ? theme.warning : theme.accent)
+                        .accessibilityLabel(store.hasSizeLease ? "Release Width" : "Fit Phone")
+                    }
                 }
             }
         }
@@ -232,6 +393,8 @@ struct ActivePaneView: View {
             await store.openPane(pane)
         }
         .onDisappear {
+            leaseResizeTask?.cancel()
+            leaseResizeTask = nil
             store.closeActivePane()
         }
         .onChange(of: promptDraft) { _, newValue in
@@ -240,6 +403,25 @@ struct ActivePaneView: View {
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             Task { await handlePhotoSelection(newItem) }
+        }
+        .onChange(of: composerFocused) { _, focused in
+            if !focused && isCompactHeight && !hasPendingComposerContent {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isLandscapeComposerExpanded = false
+                }
+            }
+        }
+        .onChange(of: isCompactHeight) { _, compact in
+            if !compact {
+                isLandscapeImmersive = false
+                isLandscapeComposerExpanded = false
+                showLandscapeKeyStrip = false
+            }
+        }
+        .onChange(of: store.renderLayer) { _, layer in
+            if layer == .transcript {
+                showLandscapeKeyStrip = false
+            }
         }
         .sheet(isPresented: $showTranscriptDiffSheet) {
             if let entry = selectedDiffEntry {
@@ -278,6 +460,9 @@ struct ActivePaneView: View {
                         promptDraft.append(" ")
                     }
                     promptDraft.append(formatted + " ")
+                    if isCompactHeight {
+                        isLandscapeComposerExpanded = true
+                    }
                 }
                 .environmentObject(store)
                 .preferredColorScheme(theme.colorScheme)
@@ -303,6 +488,9 @@ struct ActivePaneView: View {
             promptDraft.append("\n")
         }
         promptDraft.append(snippet)
+        if isCompactHeight {
+            isLandscapeComposerExpanded = true
+        }
     }
 
     private func updateMentionSuggestions(for draft: String) {
@@ -394,7 +582,7 @@ struct ActivePaneView: View {
         let blocks = groupedTranscriptBlocks
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: isCompactHeight ? 8 : 10) {
                     if blocks.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "sparkles")
@@ -408,7 +596,7 @@ struct ActivePaneView: View {
                                 .foregroundStyle(theme.mutedForeground.opacity(0.75))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
+                        .padding(.top, isCompactHeight ? 24 : 48)
                     } else {
                         ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
                             switch block {
@@ -428,12 +616,12 @@ struct ActivePaneView: View {
                         }
 
                         Color.clear
-                            .frame(height: 1)
+                            .frame(height: bottomScrollClearance)
                             .id("transcript-bottom")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, isCompactHeight ? 10 : 14)
+                .padding(.vertical, isCompactHeight ? 6 : 12)
                 .background(
                     GeometryReader { contentGeo in
                         Color.clear
@@ -536,16 +724,16 @@ struct ActivePaneView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
+                    LazyVStack(alignment: .leading, spacing: isCompactHeight ? 2 : 3) {
                         ForEach(store.reflowLines, id: \.rowIndex) { line in
                             if isHorizontalDividerLine(line.text) {
                                 Divider()
                                     .overlay(reflowDividerColor(for: line))
-                                    .padding(.vertical, 4)
+                                    .padding(.vertical, isCompactHeight ? 2 : 4)
                             } else {
                                 Text(reflowAttributedLine(line))
                                     .font(.system(size: 13, weight: .regular, design: .monospaced))
-                                    .lineSpacing(2)
+                                    .lineSpacing(isCompactHeight ? 1 : 2)
                                     .multilineTextAlignment(.leading)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
@@ -554,7 +742,7 @@ struct ActivePaneView: View {
                         }
 
                         Color.clear
-                            .frame(height: 1)
+                            .frame(height: bottomScrollClearance)
                             .id("reflow-bottom")
                             .onAppear {
                                 if !usesNativeScrollGeometry {
@@ -568,8 +756,8 @@ struct ActivePaneView: View {
                                 }
                             }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, isCompactHeight ? 8 : 12)
+                    .padding(.vertical, isCompactHeight ? 4 : 10)
                     .background(
                         GeometryReader { contentGeo in
                             Color.clear
@@ -671,8 +859,8 @@ struct ActivePaneView: View {
                             .shadow(color: theme.shadowColor, radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, 14)
-                    .padding(.bottom, 12)
+                    .padding(.trailing, isCompactHeight ? 14 : 14)
+                    .padding(.bottom, showLandscapeFloatingDock ? (extendContentToBottomEdge ? 84 : 64) : 12)
                 }
             }
         }
@@ -794,7 +982,7 @@ struct ActivePaneView: View {
 
     private var metalLayerView: some View {
         VStack(spacing: 0) {
-            if !store.hasSizeLease {
+            if !store.hasSizeLease && !isCompactHeight {
                 HStack(spacing: 6) {
                     Image(systemName: "eye")
                         .font(.caption2)
@@ -810,14 +998,176 @@ struct ActivePaneView: View {
             MetalTerminalView(
                 frameBytes: store.metalFrameBytes,
                 theme: theme,
+                bottomInsetPoints: extendContentToBottomEdge ? 18 : 0,
                 onScroll: { delta in
                     store.scrollActivePane(delta: delta)
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            handleMetalViewportResize(geo.size)
+                        }
+                        .onChange(of: geo.size) { _, newSize in
+                            handleMetalViewportResize(newSize)
+                        }
+                }
+            )
             .onTapGesture {
                 if composerFocused { dismissKeyboard() }
             }
+        }
+    }
+
+    private func preferredLeaseGridSize(for viewport: CGSize) -> (cols: UInt16, rows: UInt16) {
+        guard viewport.width > 40, viewport.height > 40 else {
+            return isCompactHeight ? (100, 24) : (52, 34)
+        }
+        let usableHeight = max(80, viewport.height - (extendContentToBottomEdge ? 18 : 0))
+        let targetCellW: CGFloat = isCompactHeight ? 7.2 : 7.4
+        let targetCellH: CGFloat = targetCellW * 2.0
+        let cols = Int(floor(viewport.width / targetCellW))
+        let rows = Int(floor(usableHeight / targetCellH))
+        return (
+            UInt16(min(max(cols, 36), 160)),
+            UInt16(min(max(rows, 10), 60))
+        )
+    }
+
+    private func toggleFitPhoneLease() {
+        if store.hasSizeLease {
+            leaseResizeTask?.cancel()
+            leaseResizeTask = nil
+            lastLeasedCols = 0
+            lastLeasedRows = 0
+            store.toggleSizeLease()
+        } else {
+            let target = preferredLeaseGridSize(for: metalViewportSize)
+            lastLeasedCols = target.cols
+            lastLeasedRows = target.rows
+            store.toggleSizeLease(cols: target.cols, rows: target.rows)
+        }
+    }
+
+    private func handleMetalViewportResize(_ size: CGSize) {
+        metalViewportSize = size
+        guard store.hasSizeLease, size.width > 40, size.height > 40 else { return }
+        let target = preferredLeaseGridSize(for: size)
+        guard target.cols != lastLeasedCols || target.rows != lastLeasedRows else { return }
+        leaseResizeTask?.cancel()
+        leaseResizeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, store.hasSizeLease else { return }
+            let latest = preferredLeaseGridSize(for: metalViewportSize)
+            guard latest.cols != lastLeasedCols || latest.rows != lastLeasedRows else { return }
+            lastLeasedCols = latest.cols
+            lastLeasedRows = latest.rows
+            store.updateSizeLeaseIfActive(cols: latest.cols, rows: latest.rows)
+        }
+    }
+
+    // MARK: - Landscape Floating Action Dock
+
+    private var landscapeFloatingDock: some View {
+        HStack(spacing: 4) {
+            if isLandscapeImmersive && store.hasSizeLease {
+                Text("LEASE")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(theme.warning.opacity(0.22), in: Capsule())
+                    .foregroundStyle(theme.warning)
+                    .padding(.leading, 4)
+            }
+
+            if store.renderLayer != .transcript {
+                Button {
+                    triggerKeyHaptic()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showLandscapeKeyStrip.toggle()
+                    }
+                } label: {
+                    Image(systemName: "command")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(showLandscapeKeyStrip ? theme.accent : theme.foreground)
+                        .frame(width: 44, height: 40)
+                        .background(
+                            showLandscapeKeyStrip
+                                ? theme.accent.opacity(theme.isDark ? 0.24 : 0.16)
+                                : Color.clear,
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+                .accessibilityLabel(showLandscapeKeyStrip ? "Hide Keys" : "Show Keys")
+            }
+
+            Button {
+                triggerKeyHaptic()
+                openLandscapeComposer()
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.foreground)
+                        .frame(width: 44, height: 40)
+
+                    if hasPendingComposerContent {
+                        Circle()
+                            .fill(theme.accent)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -7, y: 7)
+                    }
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+            .accessibilityLabel("Compose Input")
+
+            Button {
+                triggerKeyHaptic()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isLandscapeImmersive.toggle()
+                }
+            } label: {
+                Image(
+                    systemName: isLandscapeImmersive
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right"
+                )
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isLandscapeImmersive ? theme.accent : theme.foreground)
+                .frame(width: 44, height: 40)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+            .accessibilityLabel(isLandscapeImmersive ? "Exit Fullscreen" : "Fullscreen")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(
+            theme.elevatedSurface.opacity(theme.isDark ? 0.72 : 0.78),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .stroke(theme.border.opacity(0.70), lineWidth: 0.8)
+        )
+        .contentShape(Capsule())
+        .shadow(color: theme.shadowColor, radius: 8, y: 3)
+        .padding(.trailing, 14)
+        .padding(.bottom, 8)
+    }
+
+    private func openLandscapeComposer() {
+        isLandscapeComposerExpanded = true
+        Task { @MainActor in
+            await Task.yield()
+            composerFocused = true
         }
     }
 
@@ -829,19 +1179,19 @@ struct ActivePaneView: View {
                 store.sendQuickApproval(action: .approveOnce)
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .controlSize(isCompactHeight ? .mini : .small)
 
             Button("Always") {
                 store.sendQuickApproval(action: .approveAlways)
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(isCompactHeight ? .mini : .small)
 
             Button("Deny", role: .destructive) {
                 store.sendQuickApproval(action: .deny)
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(isCompactHeight ? .mini : .small)
 
             Spacer()
 
@@ -849,10 +1199,10 @@ struct ActivePaneView: View {
                 store.sendQuickApproval(action: .interrupt)
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(isCompactHeight ? .mini : .small)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, isCompactHeight ? 5 : 8)
         .background(theme.warning.opacity(theme.isDark ? 0.12 : 0.10))
         .overlay(alignment: .top) {
             Rectangle().fill(theme.warning.opacity(0.28)).frame(height: 0.5)
@@ -870,7 +1220,7 @@ struct ActivePaneView: View {
                             .font(.caption)
                             .foregroundStyle(theme.accent)
                             .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, isCompactHeight ? 3.5 : 5)
                             .background(
                                 theme.accent.opacity(theme.isDark ? 0.18 : 0.13),
                                 in: Capsule()
@@ -880,7 +1230,7 @@ struct ActivePaneView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, isCompactHeight ? 4 : 6)
         }
         .background(theme.barBackground)
     }
@@ -902,27 +1252,27 @@ struct ActivePaneView: View {
                         }
                     }
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, isCompactHeight ? 3 : 4)
                     .background(theme.subtleSurface, in: Capsule())
                     .overlay(Capsule().stroke(theme.border.opacity(0.45), lineWidth: 1))
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .padding(.vertical, isCompactHeight ? 3 : 5)
         }
         .background(theme.barBackground)
     }
 
     private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: isCompactHeight ? 6 : 8) {
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 if isUploadingAttachment {
                     ProgressView()
                         .controlSize(.small)
-                        .frame(width: 28, height: 28)
+                        .frame(width: isCompactHeight ? 24 : 28, height: isCompactHeight ? 24 : 28)
                 } else {
                     Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: isCompactHeight ? 21 : 24))
                         .foregroundStyle(theme.mutedForeground)
                 }
             }
@@ -930,15 +1280,51 @@ struct ActivePaneView: View {
 
             TextField("Message agent or command...", text: $promptDraft, axis: .vertical)
                 .focused($composerFocused)
-                .lineLimit(1...5)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(theme.subtleSurface, in: RoundedRectangle(cornerRadius: 16))
+                .lineLimit(isCompactHeight ? 1...2 : 1...5)
+                .padding(.horizontal, isCompactHeight ? 10 : 12)
+                .padding(.vertical, isCompactHeight ? 5 : 8)
+                .background(theme.subtleSurface, in: RoundedRectangle(cornerRadius: isCompactHeight ? 13 : 16))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16)
+                    RoundedRectangle(cornerRadius: isCompactHeight ? 13 : 16)
                         .stroke(theme.border.opacity(0.5), lineWidth: 1)
                 )
-                .font(.subheadline)
+                .font(isCompactHeight ? .footnote : .subheadline)
+
+            if isCompactHeight {
+                if store.renderLayer == .transcript && composerFocused {
+                    keyChip("/") { promptDraft.append("/") }
+                    keyChip("@") { promptDraft.append("@") }
+                } else if store.renderLayer != .transcript {
+                    Button {
+                        triggerKeyHaptic()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showLandscapeKeyStrip.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "command")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(showLandscapeKeyStrip ? theme.accent : theme.mutedForeground)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                showLandscapeKeyStrip
+                                    ? theme.accent.opacity(theme.isDark ? 0.22 : 0.15)
+                                    : theme.subtleSurface,
+                                in: RoundedRectangle(cornerRadius: 7)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(
+                                        showLandscapeKeyStrip
+                                            ? theme.accent.opacity(0.55)
+                                            : theme.border.opacity(0.45),
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showLandscapeKeyStrip ? "Hide Keys" : "Show Keys")
+                }
+            }
 
             let trimmedDraft = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasDraftContent = !trimmedDraft.isEmpty || !attachedHostPaths.isEmpty
@@ -964,21 +1350,40 @@ struct ActivePaneView: View {
             } label: {
                 if canSendBareReturn {
                     Image(systemName: "return")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: isCompactHeight ? 12 : 13, weight: .bold))
                         .foregroundStyle(theme.onAccent)
-                        .frame(width: 28, height: 28)
+                        .frame(width: isCompactHeight ? 25 : 28, height: isCompactHeight ? 25 : 28)
                         .background(theme.accent, in: Circle())
                 } else {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: isCompactHeight ? 25 : 28))
                 }
             }
             .disabled(!hasDraftContent && !canSendBareReturn)
             .accessibilityLabel(canSendBareReturn ? "Send Enter" : "Send")
+
+            if isCompactHeight {
+                Button {
+                    if composerFocused {
+                        dismissKeyboard()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isLandscapeComposerExpanded = false
+                        }
+                    }
+                } label: {
+                    Image(systemName: composerFocused ? "keyboard.chevron.compact.down" : "chevron.down")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(theme.mutedForeground)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(composerFocused ? "Dismiss Keyboard" : "Collapse Input")
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.horizontal, isCompactHeight ? 10 : 12)
+        .padding(.top, isCompactHeight ? 4 : 8)
+        .padding(.bottom, isCompactHeight ? 4 : 6)
         .background(theme.barBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(theme.divider).frame(height: 0.5)
@@ -1010,7 +1415,7 @@ struct ActivePaneView: View {
     private var adaptiveKeyboardAccessoryBar: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
+                HStack(spacing: isCompactHeight ? 6 : 7) {
                     keyChip("↵", emphasized: true) { store.sendRawText("\r") }
                     keyChip("↑") { store.sendRawText("\u{1B}[A") }
                     keyChip("↓") { store.sendRawText("\u{1B}[B") }
@@ -1026,10 +1431,27 @@ struct ActivePaneView: View {
                 }
                 .padding(.leading, 12)
                 .padding(.trailing, 8)
-                .padding(.vertical, 6)
+                .padding(.vertical, isCompactHeight ? 4 : 6)
             }
 
-            if composerFocused {
+            if isCompactHeight {
+                Divider()
+                    .frame(height: 16)
+                    .overlay(theme.divider)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showLandscapeKeyStrip = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.mutedForeground)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Hide Keys")
+            } else if composerFocused {
                 Divider()
                     .frame(height: 18)
                     .overlay(theme.divider)
@@ -1047,10 +1469,20 @@ struct ActivePaneView: View {
             }
         }
         .background(theme.accessoryBarBackground)
+        .overlay(alignment: .top) {
+            if isCompactHeight && !showComposerBar {
+                Rectangle().fill(theme.divider).frame(height: 0.5)
+            }
+        }
     }
 
     private func dismissKeyboard() {
         composerFocused = false
+        if isCompactHeight && !hasPendingComposerContent {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                isLandscapeComposerExpanded = false
+            }
+        }
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder),
             to: nil,
@@ -1074,8 +1506,8 @@ struct ActivePaneView: View {
         } label: {
             Text(label)
                 .font(.system(.caption, design: .monospaced).weight(emphasized ? .bold : .medium))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .padding(.horizontal, isCompactHeight ? 8 : 9)
+                .padding(.vertical, isCompactHeight ? 3.5 : 5)
                 .background(
                     emphasized
                         ? theme.accent.opacity(theme.isDark ? 0.24 : 0.16)
@@ -1525,5 +1957,19 @@ private extension View {
                 }
             )
         }
+    }
+}
+
+private struct LandscapeDockButtonStyle: ButtonStyle {
+    let highlightColor: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                configuration.isPressed ? highlightColor : Color.clear,
+                in: Capsule()
+            )
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
