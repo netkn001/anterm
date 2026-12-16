@@ -22,9 +22,10 @@ struct ActivePaneView: View {
     @State private var selectedDiffEntry: FfiTranscriptEntry?
     @State private var showRepoDiffSheet: Bool = false
     @State private var showFileBrowserSheet: Bool = false
-    @State private var isLandscapeImmersive: Bool = false
-    @State private var isLandscapeComposerExpanded: Bool = false
-    @State private var showLandscapeKeyStrip: Bool = false
+    @State private var isImmersiveFullscreen: Bool = false
+    @State private var hasInitializedOrientationMode: Bool = false
+    @State private var isComposerExpanded: Bool = false
+    @State private var showKeyStrip: Bool = false
     @State private var metalViewportSize: CGSize = .zero
     @State private var lastLeasedCols: UInt16 = 0
     @State private var lastLeasedRows: UInt16 = 0
@@ -55,12 +56,11 @@ struct ActivePaneView: View {
     }
 
     private var showComposerBar: Bool {
-        !isCompactHeight || composerFocused || isLandscapeComposerExpanded || isUploadingAttachment
+        composerFocused || isComposerExpanded || isUploadingAttachment
     }
 
     private var showTerminalKeyStrip: Bool {
-        guard store.renderLayer != .transcript else { return false }
-        return !isCompactHeight || showLandscapeKeyStrip
+        store.renderLayer != .transcript && showKeyStrip
     }
 
     private var showAgentAccessoryBar: Bool {
@@ -74,21 +74,29 @@ struct ActivePaneView: View {
             || livePane.agentStatus == .waiting
     }
 
-    private var hideNavigationBarInLandscape: Bool {
-        isCompactHeight && (isLandscapeImmersive || composerFocused)
+    private var hideNavigationBar: Bool {
+        isImmersiveFullscreen || (isCompactHeight && composerFocused)
     }
 
     private var extendContentToBottomEdge: Bool {
-        isCompactHeight && !hasDockedBottomChrome
+        !hasDockedBottomChrome
     }
 
-    private var showLandscapeFloatingDock: Bool {
-        isCompactHeight && !composerFocused && (!showComposerBar || isLandscapeImmersive)
+    private var showFloatingDock: Bool {
+        !composerFocused && (!showComposerBar || isImmersiveFullscreen)
+    }
+
+    private var metalBottomSafeInset: CGFloat {
+        guard extendContentToBottomEdge else { return 0 }
+        return isCompactHeight ? 18 : 30
     }
 
     private var bottomScrollClearance: CGFloat {
-        guard showLandscapeFloatingDock else { return 1 }
-        return extendContentToBottomEdge ? 82 : 62
+        guard showFloatingDock else { return 1 }
+        if extendContentToBottomEdge {
+            return isCompactHeight ? 82 : 96
+        }
+        return 62
     }
 
     private var reflowContentOverflows: Bool {
@@ -150,10 +158,6 @@ struct ActivePaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !isCompactHeight {
-                layerSwitcherBar
-            }
-
             if store.isReconnecting || !store.isConnected {
                 HStack(spacing: 8) {
                     if store.isReconnecting {
@@ -200,8 +204,8 @@ struct ActivePaneView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea(.container, edges: extendContentToBottomEdge ? .bottom : [])
 
-                if showLandscapeFloatingDock {
-                    landscapeFloatingDock
+                if showFloatingDock {
+                    floatingActionDock
                         .zIndex(10)
                 }
             }
@@ -233,7 +237,7 @@ struct ActivePaneView: View {
         .background(theme.canvasBackground.ignoresSafeArea())
         .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(hideNavigationBarInLandscape ? .hidden : .visible, for: .navigationBar)
+        .toolbar(hideNavigationBar ? .hidden : .visible, for: .navigationBar)
         .toolbar {
             if isCompactHeight {
                 ToolbarItem(placement: .topBarLeading) {
@@ -288,35 +292,12 @@ struct ActivePaneView: View {
                     }
 
                     if livePane.cwd != nil || !livePane.listeningPorts.isEmpty {
-                        Menu {
-                            if livePane.cwd != nil {
-                                Button {
-                                    showRepoDiffSheet = true
-                                } label: {
-                                    Label("Git Diff", systemImage: "plus.forwardslash.minus")
-                                }
-                                Button {
-                                    showFileBrowserSheet = true
-                                } label: {
-                                    Label("Files", systemImage: "folder")
-                                }
-                            }
-                            if let firstPort = livePane.listeningPorts.first {
-                                Button {
-                                    Task { await store.openWebPreview(port: firstPort) }
-                                } label: {
-                                    Label("Preview :\(String(firstPort))", systemImage: "safari")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .accessibilityLabel("More Tools")
+                        moreToolsMenu
                     }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            isLandscapeImmersive.toggle()
+                            isImmersiveFullscreen = true
                         }
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -348,30 +329,7 @@ struct ActivePaneView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if livePane.cwd != nil {
-                        Button {
-                            showRepoDiffSheet = true
-                        } label: {
-                            Image(systemName: "plus.forwardslash.minus")
-                        }
-                        .accessibilityLabel("Git Diff")
-
-                        Button {
-                            showFileBrowserSheet = true
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .accessibilityLabel("Files")
-                    }
-
-                    if let firstPort = livePane.listeningPorts.first {
-                        Button {
-                            Task { await store.openWebPreview(port: firstPort) }
-                        } label: {
-                            Image(systemName: "safari")
-                        }
-                        .accessibilityLabel("Preview Port \(String(firstPort))")
-                    }
+                    portraitModeSwitcherMenu
 
                     if store.renderLayer == .metal {
                         Button {
@@ -386,7 +344,15 @@ struct ActivePaneView: View {
                         .tint(store.hasSizeLease ? theme.warning : theme.accent)
                         .accessibilityLabel(store.hasSizeLease ? "Release Width" : "Fit Phone")
                     }
+
+                    moreToolsMenu
                 }
+            }
+        }
+        .onAppear {
+            if !hasInitializedOrientationMode {
+                hasInitializedOrientationMode = true
+                isImmersiveFullscreen = isCompactHeight
             }
         }
         .task(id: pane.id) {
@@ -405,22 +371,23 @@ struct ActivePaneView: View {
             Task { await handlePhotoSelection(newItem) }
         }
         .onChange(of: composerFocused) { _, focused in
-            if !focused && isCompactHeight && !hasPendingComposerContent {
+            if !focused && !hasPendingComposerContent {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    isLandscapeComposerExpanded = false
+                    isComposerExpanded = false
                 }
             }
         }
         .onChange(of: isCompactHeight) { _, compact in
-            if !compact {
-                isLandscapeImmersive = false
-                isLandscapeComposerExpanded = false
-                showLandscapeKeyStrip = false
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isImmersiveFullscreen = compact
+            }
+            if !composerFocused && !hasPendingComposerContent {
+                isComposerExpanded = false
             }
         }
         .onChange(of: store.renderLayer) { _, layer in
             if layer == .transcript {
-                showLandscapeKeyStrip = false
+                showKeyStrip = false
             }
         }
         .sheet(isPresented: $showTranscriptDiffSheet) {
@@ -460,9 +427,7 @@ struct ActivePaneView: View {
                         promptDraft.append(" ")
                     }
                     promptDraft.append(formatted + " ")
-                    if isCompactHeight {
-                        isLandscapeComposerExpanded = true
-                    }
+                    isComposerExpanded = true
                 }
                 .environmentObject(store)
                 .preferredColorScheme(theme.colorScheme)
@@ -488,9 +453,7 @@ struct ActivePaneView: View {
             promptDraft.append("\n")
         }
         promptDraft.append(snippet)
-        if isCompactHeight {
-            isLandscapeComposerExpanded = true
-        }
+        isComposerExpanded = true
     }
 
     private func updateMentionSuggestions(for draft: String) {
@@ -544,31 +507,89 @@ struct ActivePaneView: View {
         }
     }
 
-    private var layerSwitcherBar: some View {
-        HStack(spacing: 8) {
-            Picker("Mode", selection: $store.renderLayer) {
-                ForEach(PaneRenderLayer.allCases) { layer in
-                    Text(layer.rawValue).tag(layer)
+    private var portraitModeSwitcherMenu: some View {
+        Menu {
+            ForEach(PaneRenderLayer.allCases) { layer in
+                Button {
+                    store.renderLayer = layer
+                } label: {
+                    if store.renderLayer == layer {
+                        Label(layer.rawValue, systemImage: "checkmark")
+                    } else {
+                        Label(layer.rawValue, systemImage: layerIconName(layer))
+                    }
                 }
             }
-            .pickerStyle(.segmented)
-
-            if store.hasSizeLease {
-                Text("LEASE")
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(theme.warning.opacity(0.22), in: Capsule())
-                    .foregroundStyle(theme.warning)
+        } label: {
+            HStack(spacing: 4) {
+                if store.renderLayer == .metal && store.hasSizeLease {
+                    Circle()
+                        .fill(theme.warning)
+                        .frame(width: 6, height: 6)
+                }
+                Text(store.renderLayer.rawValue)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(theme.mutedForeground)
             }
+            .foregroundStyle(theme.foreground)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                theme.subtleSurface.opacity(theme.isDark ? 0.65 : 0.78),
+                in: Capsule()
+            )
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(theme.barBackground)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(theme.divider)
-                .frame(height: 0.5)
+        .accessibilityLabel("Switch View Mode")
+    }
+
+    private var moreToolsMenu: some View {
+        Menu {
+            if livePane.cwd != nil {
+                Button {
+                    showRepoDiffSheet = true
+                } label: {
+                    Label("Git Diff", systemImage: "plus.forwardslash.minus")
+                }
+                Button {
+                    showFileBrowserSheet = true
+                } label: {
+                    Label("Files", systemImage: "folder")
+                }
+            }
+            if let firstPort = livePane.listeningPorts.first {
+                Button {
+                    Task { await store.openWebPreview(port: firstPort) }
+                } label: {
+                    Label("Preview :\(String(firstPort))", systemImage: "safari")
+                }
+            }
+            if !isCompactHeight {
+                if livePane.cwd != nil || !livePane.listeningPorts.isEmpty {
+                    Divider()
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isImmersiveFullscreen = true
+                    }
+                } label: {
+                    Label("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("More Tools")
+    }
+
+    private func layerIconName(_ layer: PaneRenderLayer) -> String {
+        switch layer {
+        case .transcript: return "sparkles"
+        case .reflow: return "text.alignleft"
+        case .metal: return "terminal"
         }
     }
 
@@ -860,8 +881,8 @@ struct ActivePaneView: View {
                             .shadow(color: theme.shadowColor, radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, isCompactHeight ? 14 : 14)
-                    .padding(.bottom, showLandscapeFloatingDock ? (extendContentToBottomEdge ? 84 : 64) : 12)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, showFloatingDock ? (extendContentToBottomEdge ? (isCompactHeight ? 84 : 98) : 64) : 12)
                 }
             }
         }
@@ -982,43 +1003,28 @@ struct ActivePaneView: View {
     // MARK: - Layer 3: Native Metal GPU Grid (Peek + Opt-in SizeLease)
 
     private var metalLayerView: some View {
-        VStack(spacing: 0) {
-            if !store.hasSizeLease && !isCompactHeight {
-                HStack(spacing: 6) {
-                    Image(systemName: "eye")
-                        .font(.caption2)
-                    Text("Peek mode (pinch to zoom, desktop width untouched).")
-                        .font(.caption2)
-                    Spacer()
-                }
-                .foregroundStyle(theme.mutedForeground)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(theme.barBackground)
+        MetalTerminalView(
+            frameBytes: store.metalFrameBytes,
+            theme: theme,
+            bottomInsetPoints: metalBottomSafeInset,
+            onScroll: { delta in
+                store.scrollActivePane(delta: delta)
             }
-            MetalTerminalView(
-                frameBytes: store.metalFrameBytes,
-                theme: theme,
-                bottomInsetPoints: extendContentToBottomEdge ? 18 : 0,
-                onScroll: { delta in
-                    store.scrollActivePane(delta: delta)
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear {
-                            handleMetalViewportResize(geo.size)
-                        }
-                        .onChange(of: geo.size) { _, newSize in
-                            handleMetalViewportResize(newSize)
-                        }
-                }
-            )
-            .onTapGesture {
-                if composerFocused { dismissKeyboard() }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        handleMetalViewportResize(geo.size)
+                    }
+                    .onChange(of: geo.size) { _, newSize in
+                        handleMetalViewportResize(newSize)
+                    }
             }
+        )
+        .onTapGesture {
+            if composerFocused { dismissKeyboard() }
         }
     }
 
@@ -1026,7 +1032,7 @@ struct ActivePaneView: View {
         guard viewport.width > 40, viewport.height > 40 else {
             return isCompactHeight ? (100, 24) : (52, 34)
         }
-        let usableHeight = max(80, viewport.height - (extendContentToBottomEdge ? 18 : 0))
+        let usableHeight = max(80, viewport.height - metalBottomSafeInset)
         let targetCellW: CGFloat = isCompactHeight ? 7.2 : 7.4
         let targetCellH: CGFloat = targetCellW * 2.0
         let cols = Int(floor(viewport.width / targetCellW))
@@ -1069,11 +1075,11 @@ struct ActivePaneView: View {
         }
     }
 
-    // MARK: - Landscape Floating Action Dock
+    // MARK: - Floating Action Dock (Unified Portrait & Landscape)
 
-    private var landscapeFloatingDock: some View {
+    private var floatingActionDock: some View {
         HStack(spacing: 4) {
-            if isLandscapeImmersive && store.hasSizeLease {
+            if isImmersiveFullscreen && store.hasSizeLease {
                 Text("LEASE")
                     .font(.system(size: 10, weight: .bold))
                     .padding(.horizontal, 7)
@@ -1087,28 +1093,28 @@ struct ActivePaneView: View {
                 Button {
                     triggerKeyHaptic()
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        showLandscapeKeyStrip.toggle()
+                        showKeyStrip.toggle()
                     }
                 } label: {
                     Image(systemName: "command")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(showLandscapeKeyStrip ? theme.accent : theme.foreground)
+                        .foregroundStyle(showKeyStrip ? theme.accent : theme.foreground)
                         .frame(width: 44, height: 40)
                         .background(
-                            showLandscapeKeyStrip
+                            showKeyStrip
                                 ? theme.accent.opacity(theme.isDark ? 0.24 : 0.16)
                                 : Color.clear,
                             in: Capsule()
                         )
                         .contentShape(Capsule())
                 }
-                .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
-                .accessibilityLabel(showLandscapeKeyStrip ? "Hide Keys" : "Show Keys")
+                .buttonStyle(FloatingDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+                .accessibilityLabel(showKeyStrip ? "Hide Keys" : "Show Keys")
             }
 
             Button {
                 triggerKeyHaptic()
-                openLandscapeComposer()
+                openComposerAndFocus()
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "keyboard")
@@ -1125,27 +1131,27 @@ struct ActivePaneView: View {
                 }
                 .contentShape(Capsule())
             }
-            .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+            .buttonStyle(FloatingDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
             .accessibilityLabel("Compose Input")
 
             Button {
                 triggerKeyHaptic()
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    isLandscapeImmersive.toggle()
+                    isImmersiveFullscreen.toggle()
                 }
             } label: {
                 Image(
-                    systemName: isLandscapeImmersive
+                    systemName: isImmersiveFullscreen
                         ? "arrow.down.right.and.arrow.up.left"
                         : "arrow.up.left.and.arrow.down.right"
                 )
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(isLandscapeImmersive ? theme.accent : theme.foreground)
+                .foregroundStyle(isImmersiveFullscreen ? theme.accent : theme.foreground)
                 .frame(width: 44, height: 40)
                 .contentShape(Capsule())
             }
-            .buttonStyle(LandscapeDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
-            .accessibilityLabel(isLandscapeImmersive ? "Exit Fullscreen" : "Fullscreen")
+            .buttonStyle(FloatingDockButtonStyle(highlightColor: theme.foreground.opacity(0.12)))
+            .accessibilityLabel(isImmersiveFullscreen ? "Show Top Bar" : "Hide Top Bar")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
@@ -1164,8 +1170,8 @@ struct ActivePaneView: View {
         .padding(.bottom, 8)
     }
 
-    private func openLandscapeComposer() {
-        isLandscapeComposerExpanded = true
+    private func openComposerAndFocus() {
+        isComposerExpanded = true
         Task { @MainActor in
             await Task.yield()
             composerFocused = true
@@ -1291,40 +1297,39 @@ struct ActivePaneView: View {
                 )
                 .font(isCompactHeight ? .footnote : .subheadline)
 
-            if isCompactHeight {
-                if store.renderLayer == .transcript && composerFocused {
-                    keyChip("/") { promptDraft.append("/") }
-                    keyChip("@") { promptDraft.append("@") }
-                } else if store.renderLayer != .transcript {
-                    Button {
-                        triggerKeyHaptic()
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showLandscapeKeyStrip.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "command")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(showLandscapeKeyStrip ? theme.accent : theme.mutedForeground)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                showLandscapeKeyStrip
-                                    ? theme.accent.opacity(theme.isDark ? 0.22 : 0.15)
-                                    : theme.subtleSurface,
-                                in: RoundedRectangle(cornerRadius: 7)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(
-                                        showLandscapeKeyStrip
-                                            ? theme.accent.opacity(0.55)
-                                            : theme.border.opacity(0.45),
-                                        lineWidth: 1
-                                    )
-                            )
+            if isCompactHeight && store.renderLayer == .transcript && composerFocused {
+                keyChip("/") { promptDraft.append("/") }
+                keyChip("@") { promptDraft.append("@") }
+            } else if store.renderLayer != .transcript {
+                Button {
+                    triggerKeyHaptic()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showKeyStrip.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(showLandscapeKeyStrip ? "Hide Keys" : "Show Keys")
+                } label: {
+                    Image(systemName: "command")
+                        .font(.system(size: isCompactHeight ? 12.5 : 13.5, weight: .semibold))
+                        .foregroundStyle(showKeyStrip ? theme.accent : theme.mutedForeground)
+                        .frame(width: isCompactHeight ? 28 : 30, height: isCompactHeight ? 28 : 30)
+                        .background(
+                            showKeyStrip
+                                ? theme.accent.opacity(theme.isDark ? 0.22 : 0.15)
+                                : theme.subtleSurface,
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(
+                                    showKeyStrip
+                                        ? theme.accent.opacity(0.55)
+                                        : theme.border.opacity(0.45),
+                                    lineWidth: 1
+                                )
+                        )
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showKeyStrip ? "Hide Keys" : "Show Keys")
             }
 
             let trimmedDraft = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1353,30 +1358,31 @@ struct ActivePaneView: View {
                     Image(systemName: "return")
                         .font(.system(size: isCompactHeight ? 12 : 13, weight: .bold))
                         .foregroundStyle(theme.onAccent)
-                        .frame(width: isCompactHeight ? 25 : 28, height: isCompactHeight ? 25 : 28)
+                        .frame(width: isCompactHeight ? 26 : 28, height: isCompactHeight ? 26 : 28)
                         .background(theme.accent, in: Circle())
                 } else {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: isCompactHeight ? 25 : 28))
+                        .font(.system(size: isCompactHeight ? 26 : 28))
                 }
             }
             .disabled(!hasDraftContent && !canSendBareReturn)
             .accessibilityLabel(canSendBareReturn ? "Send Enter" : "Send")
 
-            if isCompactHeight {
+            if !showAgentAccessoryBar {
                 Button {
                     if composerFocused {
                         dismissKeyboard()
                     } else {
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            isLandscapeComposerExpanded = false
+                            isComposerExpanded = false
                         }
                     }
                 } label: {
                     Image(systemName: composerFocused ? "keyboard.chevron.compact.down" : "chevron.down")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(theme.mutedForeground)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(composerFocused ? "Dismiss Keyboard" : "Collapse Input")
@@ -1435,43 +1441,26 @@ struct ActivePaneView: View {
                 .padding(.vertical, isCompactHeight ? 4 : 6)
             }
 
-            if isCompactHeight {
-                Divider()
-                    .frame(height: 16)
-                    .overlay(theme.divider)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showLandscapeKeyStrip = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.mutedForeground)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
+            Divider()
+                .frame(height: 16)
+                .overlay(theme.divider)
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showKeyStrip = false
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide Keys")
-            } else if composerFocused {
-                Divider()
-                    .frame(height: 18)
-                    .overlay(theme.divider)
-                Button {
-                    dismissKeyboard()
-                } label: {
-                    Image(systemName: "keyboard.chevron.compact.down")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(theme.mutedForeground)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Keyboard")
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.mutedForeground)
+                    .frame(width: 36, height: 30)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Hide Keys")
         }
         .background(theme.accessoryBarBackground)
         .overlay(alignment: .top) {
-            if isCompactHeight && !showComposerBar {
+            if !showComposerBar {
                 Rectangle().fill(theme.divider).frame(height: 0.5)
             }
         }
@@ -1479,9 +1468,9 @@ struct ActivePaneView: View {
 
     private func dismissKeyboard() {
         composerFocused = false
-        if isCompactHeight && !hasPendingComposerContent {
+        if !hasPendingComposerContent {
             withAnimation(.easeInOut(duration: 0.16)) {
-                isLandscapeComposerExpanded = false
+                isComposerExpanded = false
             }
         }
         UIApplication.shared.sendAction(
@@ -1961,7 +1950,7 @@ private extension View {
     }
 }
 
-private struct LandscapeDockButtonStyle: ButtonStyle {
+private struct FloatingDockButtonStyle: ButtonStyle {
     let highlightColor: Color
 
     func makeBody(configuration: Configuration) -> some View {
