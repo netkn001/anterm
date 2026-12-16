@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
+### Added
+
+- **iOS workbench hierarchy & tag-grouped ordering**: redesigned the iOS launch screen and connected workbench layout with a navigation-bar host switcher, active coding agent hero section, desktop sidebar tag-catalog ordering, and dual-line `ActivePaneView` headers with collapsible intermediate activity step groups.
+
+### Fixed
+
+- **Native SSH shell exit closes tab/pane**: exiting a remote native SSH shell (`exit` / `Ctrl-D`, including non-zero exit codes or backgrounded processes holding stdout/stderr) now closes the SSH pane/tab immediately instead of stalling or remaining open as disconnected, while keeping reconnect behavior for transport drops and auth/connection failures.
+- **iOS short reflow & transcript scroll alignment**: keep short reflow and transcript views top-aligned without jumping to blank scroll space.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
