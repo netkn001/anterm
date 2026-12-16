@@ -16,7 +16,7 @@ pub use connect::ProcessStream;
 pub use auth::{AUTH_DECLINED, is_auth_declined};
 pub use broker::PromptBroker;
 pub use forward::SshForwardRegistry;
-pub use session::{ChannelCmd, SharedConnection, SshConnection, SshSessionHandle};
+pub use session::{ChannelCmd, SharedConnection, SharedExitCode, SshConnection, SshSessionHandle};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -215,6 +215,7 @@ impl SshManager {
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
         conn_slot: SharedConnection,
+        exit_code: SharedExitCode,
     ) {
         self.runtime.spawn(async move {
             if let Err(reason) = self
@@ -227,6 +228,7 @@ impl SshManager {
                     data_tx.clone(),
                     cmd_rx,
                     &conn_slot,
+                    &exit_code,
                 )
                 .await
             {
@@ -292,6 +294,7 @@ impl SshManager {
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
         conn_slot: &SharedConnection,
+        exit_code: &SharedExitCode,
     ) -> Result<(), String> {
         broker.status(SshPhase::Connecting);
 
@@ -399,7 +402,11 @@ impl SshManager {
             let _ = channel.data(&bytes[..]).await;
         }
 
-        drive_channel(channel, data_tx, cmd_rx, conn).await;
+        let code = drive_channel(channel, data_tx, cmd_rx, conn).await;
+        // Stored before `run_session` returns — and therefore strictly before
+        // `spawn_native_session` drops the final `data_tx` that wakes the
+        // pane reader with EOF and triggers `DeathReporter::report`.
+        *exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
         Ok(())
     }
 

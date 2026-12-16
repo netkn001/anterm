@@ -2190,6 +2190,7 @@ mod unix_tests {
 
     #[test]
     fn child_exit_is_distinguished_from_daemon_disconnect() {
+        anterm_ui_kit::config::pin_test_config_dir();
         let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
         DaemonMsg::Exited { code: Some(0) }
@@ -2206,6 +2207,35 @@ mod unix_tests {
             term.child_exited(),
             "an Exited frame is a genuine child exit"
         );
+        assert_eq!(term.child_exit_code(), Some(0));
+
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        DaemonMsg::Exited { code: Some(1) }
+            .encode(&mut daemon_side)
+            .unwrap();
+        for _ in 0..200 {
+            if term.exited_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(term.child_exited());
+        assert_eq!(term.child_exit_code(), Some(1));
+
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        DaemonMsg::Exited { code: None }
+            .encode(&mut daemon_side)
+            .unwrap();
+        for _ in 0..200 {
+            if term.exited_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(term.child_exited());
+        assert_eq!(term.child_exit_code(), None);
 
         let (client_side, daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
@@ -2221,6 +2251,7 @@ mod unix_tests {
             !term.child_exited(),
             "a disconnect is not a child exit — auto-close must not fire"
         );
+        assert_eq!(term.child_exit_code(), None);
     }
 
     #[test]

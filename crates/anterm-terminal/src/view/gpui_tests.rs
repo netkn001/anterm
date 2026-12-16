@@ -5840,6 +5840,115 @@ fn child_exit_emits_the_close_event_but_disconnect_does_not(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn ssh_exited_cleanly_distinguishes_remote_exit_status_from_disconnects(cx: &mut TestAppContext) {
+    use anterm_core::daemon::protocol::{NativeSshSpec, SshPhase};
+
+    let wait_exited = |window: &gpui::WindowHandle<TerminalView>, cx: &mut TestAppContext| {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            let exited = window
+                .update(cx, |view, _, _| view.terminal.exited)
+                .unwrap();
+            if exited {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the view never noticed the exit");
+    };
+    let make_ssh = |cx: &mut TestAppContext| {
+        let (window, daemon) = harness(cx);
+        let spec: NativeSshSpec =
+            serde_json::from_str(r#"{"host":"10.100.73.54","port":22,"user":"mac","auth_mode":"auto"}"#)
+                .unwrap();
+        window
+            .update(cx, |view, _, _| {
+                view.session.ssh_spec = Some(Box::new(spec));
+            })
+            .unwrap();
+        (window, daemon)
+    };
+
+    // Clean exit (exit 0) and non-zero exit (false; exit / Ctrl-C then exit)
+    // both carry an explicit SSH exit-status and count as clean exits.
+    for code in [0, 1, 130] {
+        let (window, mut daemon) = make_ssh(cx);
+        DaemonMsg::SshStatus {
+            phase: SshPhase::Connected,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        DaemonMsg::Exited { code: Some(code) }
+            .encode(&mut daemon)
+            .unwrap();
+        wait_exited(&window, cx);
+        let (disconnected, clean) = window
+            .update(cx, |view, _, _| {
+                (view.ssh_disconnected(), view.ssh_exited_cleanly())
+            })
+            .unwrap();
+        assert!(disconnected);
+        assert!(clean, "explicit SSH ExitStatus({code}) must close the pane");
+    }
+
+    // Abnormal disconnect (network drop / keepalive / ExitSignal -> code: None)
+    // keeps the pane open for reconnect.
+    let (window, mut daemon) = make_ssh(cx);
+    DaemonMsg::SshStatus {
+        phase: SshPhase::Connected,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::Exited { code: None }
+        .encode(&mut daemon)
+        .unwrap();
+    wait_exited(&window, cx);
+    let (disconnected, clean) = window
+        .update(cx, |view, _, _| {
+            (view.ssh_disconnected(), view.ssh_exited_cleanly())
+        })
+        .unwrap();
+    assert!(disconnected);
+    assert!(
+        !clean,
+        "Exited without an SSH exit-status must stay open as disconnected"
+    );
+
+    // Failed connection stays open even if an exit code somehow arrived.
+    let (window, mut daemon) = make_ssh(cx);
+    DaemonMsg::SshStatus {
+        phase: SshPhase::Failed {
+            reason: "permission denied".into(),
+        },
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::Exited { code: Some(0) }
+        .encode(&mut daemon)
+        .unwrap();
+    wait_exited(&window, cx);
+    let (disconnected, clean) = window
+        .update(cx, |view, _, _| {
+            (view.ssh_disconnected(), view.ssh_exited_cleanly())
+        })
+        .unwrap();
+    assert!(disconnected);
+    assert!(!clean, "SshPhase::Failed must never auto-close the pane");
+
+    // Daemon socket drop (no Exited frame) stays open.
+    let (window, daemon) = make_ssh(cx);
+    drop(daemon);
+    wait_exited(&window, cx);
+    let (disconnected, clean) = window
+        .update(cx, |view, _, _| {
+            (view.ssh_disconnected(), view.ssh_exited_cleanly())
+        })
+        .unwrap();
+    assert!(disconnected);
+    assert!(!clean, "daemon socket drop must not look like a clean exit");
+}
+
+#[gpui::test]
 fn ssh_drop_mid_tui_recovers_at_the_next_prompt(cx: &mut TestAppContext) {
     use alacritty_terminal::vte::ansi::CursorShape;
 

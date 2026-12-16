@@ -738,7 +738,7 @@ impl AntermApp {
         else {
             return;
         };
-        if view.read(cx).ssh_disconnected() {
+        if view.read(cx).ssh_disconnected() && !view.read(cx).ssh_exited_cleanly() {
             cx.notify();
             return;
         }

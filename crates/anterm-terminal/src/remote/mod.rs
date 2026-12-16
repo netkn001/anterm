@@ -109,6 +109,7 @@ struct ReaderSignals {
     awaiting_replay: bool,
     exited: Arc<AtomicBool>,
     child_exited: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
     zle_reading: Arc<AtomicBool>,
     running_command: Arc<Mutex<String>>,
     submitted_commands: Arc<Mutex<Vec<(String, u64)>>>,
@@ -534,6 +535,7 @@ pub struct RemoteTerminal {
     remote_context: Arc<Mutex<Option<RemoteContext>>>,
     exited_flag: Arc<AtomicBool>,
     child_exited: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
     zle_reading: Arc<AtomicBool>,
     /// The line the shell said it is running, from the OSC 133;C mark, still
     /// percent-escaped as the integration sent it. Empty while at a prompt.
@@ -871,6 +873,10 @@ impl RemoteTerminal {
         }
 
         self.exited_flag.store(false, Ordering::SeqCst);
+        self.child_exited.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.exit_code.lock() {
+            *guard = None;
+        }
         self.exited = false;
         {
             use alacritty_terminal::vte::ansi::Handler as _;
@@ -902,6 +908,7 @@ impl RemoteTerminal {
                 awaiting_replay: false,
                 exited: self.exited_flag.clone(),
                 child_exited: self.child_exited.clone(),
+                exit_code: self.exit_code.clone(),
                 zle_reading: self.zle_reading.clone(),
                 running_command: self.running_command.clone(),
                 submitted_commands: self.submitted_commands.clone(),
@@ -1011,6 +1018,7 @@ impl RemoteTerminal {
         let agent_session: Arc<Mutex<AgentSlot>> = Arc::new(Mutex::new(AgentSlot::default()));
         let exited_flag = Arc::new(AtomicBool::new(false));
         let child_exited = Arc::new(AtomicBool::new(false));
+        let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let zle_reading = Arc::new(AtomicBool::new(false));
         let running_command: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let submitted_commands: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1041,6 +1049,7 @@ impl RemoteTerminal {
                 awaiting_replay,
                 exited: exited_flag.clone(),
                 child_exited: child_exited.clone(),
+                exit_code: exit_code.clone(),
                 zle_reading: zle_reading.clone(),
                 running_command: running_command.clone(),
                 submitted_commands: submitted_commands.clone(),
@@ -1079,6 +1088,7 @@ impl RemoteTerminal {
             remote_context,
             exited_flag,
             child_exited,
+            exit_code,
             zle_reading,
             running_command,
             submitted_commands,
@@ -1218,6 +1228,13 @@ impl RemoteTerminal {
 
     pub fn child_exited(&self) -> bool {
         self.child_exited.load(Ordering::SeqCst)
+    }
+
+    /// Exit code reported by `DaemonMsg::Exited { code }`, if the pane's shell
+    /// terminated with an explicit status rather than disconnecting or dying to
+    /// a signal.
+    pub fn child_exit_code(&self) -> Option<i32> {
+        self.exit_code.lock().ok().and_then(|g| *g)
     }
 
     pub(super) fn is_local_conpty(&self) -> bool {

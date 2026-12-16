@@ -705,9 +705,12 @@ impl ReaderLoop {
                 self.proxy.send_event(AlacEvent::Wakeup);
                 true
             }
-            DaemonMsg::Exited { .. } => {
+            DaemonMsg::Exited { code } => {
                 if !self.flush_batch() {
                     return false;
+                }
+                if let Ok(mut guard) = self.signals.exit_code.lock() {
+                    *guard = code;
                 }
                 self.signals.child_exited.store(true, Ordering::SeqCst);
                 // Routine — the child ended — so no log line.

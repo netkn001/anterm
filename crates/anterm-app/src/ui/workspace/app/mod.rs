@@ -1922,10 +1922,12 @@ impl Render for AntermApp {
                     }
                     _ => None,
                 };
-                let profile_id = view
-                    .ssh_spec()
-                    .and_then(|s| s.profile_id.clone())
-                    .and_then(|id| uuid::Uuid::parse_str(&id).ok());
+                let profile_id = view.ssh_spec().and_then(|s| {
+                    crate::ui::remote::ssh_connect::saved_profile_id_of_spec(
+                        &s,
+                        &cx.global::<Config>().ssh_profiles,
+                    )
+                });
                 let weak_app = cx.weak_entity();
                 Some(crate::ui::remote::forwards::render_ssh_status_strip(
                     crate::ui::remote::forwards::SshStatusStripProps {

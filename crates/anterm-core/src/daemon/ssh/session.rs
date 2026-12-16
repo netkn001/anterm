@@ -38,7 +38,22 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long [`drive_channel`] waits after `ChannelMsg::Eof` for the server's
+/// trailing `ExitStatus`, `ExitSignal`, or `Close` when no exit notification
+/// arrived ahead of `EOF`.
+///
+/// OpenSSH sends `SSH_MSG_CHANNEL_EOF`, then `exit-status`, then
+/// `SSH_MSG_CHANNEL_CLOSE` back to back. Breaking immediately on `Eof` drops
+/// the exit status, leaving the client unable to tell an intentional `exit`
+/// or `Ctrl-D` apart from a dropped link. Bounding the wait keeps a peer that
+/// stops after `Eof` from hanging the pane.
+#[cfg(not(test))]
+const EXIT_STATUS_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const EXIT_STATUS_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
 pub type SharedConnection = Arc<Mutex<Weak<SshConnection>>>;
+pub type SharedExitCode = Arc<Mutex<Option<i32>>>;
 
 pub enum ChannelCmd {
     Data(Vec<u8>),
@@ -140,12 +155,21 @@ fn pixels(size: WinSize) -> (u32, u32) {
     )
 }
 
+enum DrainStep {
+    Continue,
+    Done(Option<i32>),
+}
+
 pub async fn drive_channel(
     mut channel: Channel<Msg>,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
     _conn: Arc<SshConnection>,
-) {
+) -> Option<i32> {
+    let mut exit_status: Option<i32> = None;
+    let mut exit_signal_seen = false;
+    let mut eof_seen = false;
+
     loop {
         tokio::select! {
             msg = channel.wait() => match msg {
@@ -159,8 +183,17 @@ pub async fn drive_channel(
                         break;
                     }
                 }
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => {}
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                    exit_status = Some(code as i32);
+                }
+                Some(ChannelMsg::ExitSignal { .. }) => {
+                    exit_signal_seen = true;
+                }
+                Some(ChannelMsg::Eof) => {
+                    eof_seen = true;
+                    break;
+                }
+                Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             cmd = cmd_rx.recv() => match cmd {
@@ -177,12 +210,54 @@ pub async fn drive_channel(
             }
         }
     }
+
+    if eof_seen && exit_status.is_none() && !exit_signal_seen {
+        let deadline = tokio::time::Instant::now() + EXIT_STATUS_DRAIN_TIMEOUT;
+        loop {
+            let step = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    msg = channel.wait() => match msg {
+                        Some(ChannelMsg::Data { data })
+                        | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            if data_tx.send(data.to_vec()).await.is_err() {
+                                DrainStep::Done(None)
+                            } else {
+                                DrainStep::Continue
+                            }
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                            DrainStep::Done(Some(code as i32))
+                        }
+                        Some(ChannelMsg::ExitSignal { .. })
+                        | Some(ChannelMsg::Close)
+                        | None => DrainStep::Done(None),
+                        Some(_) => DrainStep::Continue,
+                    },
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(ChannelCmd::Close) | None => DrainStep::Done(None),
+                        Some(_) => DrainStep::Continue,
+                    },
+                }
+            })
+            .await;
+            match step {
+                Ok(DrainStep::Continue) => continue,
+                Ok(DrainStep::Done(code)) => {
+                    exit_status = code;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     // Every way out closes, not only the pane's own Close. A pane whose
     // reader is gone leaves a shell still running on the far side, and only
     // a CHANNEL_CLOSE from here gives sshd that session back. After a close
     // the server sent first, both of these put nothing on the wire.
     let _ = channel.eof().await;
     let _ = channel.close().await;
+    exit_status
 }
 
 /// A session channel for one command, closed whichever way its holder leaves.
@@ -506,7 +581,7 @@ impl SshConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{Exec, FakeSshd};
+    use super::super::test_support::{Exec, FakeSshd, ShellExit};
     use super::*;
     use std::io::Read;
 
@@ -678,6 +753,74 @@ mod tests {
             ChannelOpenFailure::AdministrativelyProhibited
         )));
         assert!(!refuses_every_session(&russh::Error::Disconnect));
+    }
+
+    async fn run_shell_to_exit(shell_exit: ShellExit) -> (Option<i32>, Vec<u8>) {
+        let sshd = FakeSshd::with_shell_exit(shell_exit).await;
+        let channel = sshd
+            .conn
+            .open_session_channel()
+            .await
+            .expect("open the shell channel");
+        channel.request_shell(true).await.expect("shell request");
+
+        let BridgeEnds {
+            mut reader,
+            writer: _writer,
+            handle: _handle,
+            data_tx,
+            cmd_rx,
+        } = make_bridge();
+
+        let code = drive_channel(channel, data_tx, cmd_rx, sshd.conn.clone()).await;
+        let mut received = Vec::new();
+        while let Some(chunk) = reader.rx.recv().await {
+            received.extend_from_slice(&chunk);
+        }
+        (code, received)
+    }
+
+    #[tokio::test]
+    async fn eof_then_exit_status_then_close_reports_exit_code() {
+        let (code, received) = run_shell_to_exit(ShellExit::EofThenStatusThenClose(0)).await;
+        assert_eq!(code, Some(0));
+        assert_eq!(received, b"$ ");
+
+        let (code, _) = run_shell_to_exit(ShellExit::EofThenStatusThenClose(1)).await;
+        assert_eq!(code, Some(1));
+    }
+
+    #[tokio::test]
+    async fn exit_status_then_eof_then_close_preserves_trailing_output_and_code() {
+        let (code, received) =
+            run_shell_to_exit(ShellExit::StatusThenDataThenEofThenClose(42)).await;
+        assert_eq!(code, Some(42));
+        assert_eq!(received, b"$ bye\n");
+    }
+
+    #[tokio::test]
+    async fn exit_signal_reports_none() {
+        let (code, received) = run_shell_to_exit(ShellExit::EofThenSignalThenClose).await;
+        assert_eq!(code, None);
+        assert_eq!(received, b"$ ");
+    }
+
+    #[tokio::test]
+    async fn close_without_exit_status_reports_none() {
+        let (code, _) = run_shell_to_exit(ShellExit::CloseWithoutStatus).await;
+        assert_eq!(code, None);
+    }
+
+    #[tokio::test]
+    async fn eof_without_followup_times_out_promptly_with_none() {
+        let (code, received) = tokio::time::timeout(
+            EXIT_STATUS_DRAIN_TIMEOUT * 5,
+            run_shell_to_exit(ShellExit::EofThenHang),
+        )
+        .await
+        .expect("post-EOF drain must not hang when the peer sends neither exit-status nor close");
+        assert_eq!(code, None);
+        assert_eq!(received, b"$ ");
     }
 }
 

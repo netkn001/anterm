@@ -49,6 +49,23 @@ pub(crate) enum Subsystem {
     Prints(&'static [u8]),
 }
 
+/// How the server ends a `shell_request` channel.
+#[derive(Clone, Copy)]
+pub(crate) enum ShellExit {
+    /// Leave the shell channel open until the client closes it.
+    StayOpen,
+    /// OpenSSH order: output → `EOF` → `exit-status(code)` → `CLOSE`.
+    EofThenStatusThenClose(u32),
+    /// Alternate RFC 4254 order: `exit-status(code)` → trailing output → `EOF` → `CLOSE`.
+    StatusThenDataThenEofThenClose(u32),
+    /// Killed by signal: `EOF` → `exit-signal(KILL)` → `CLOSE` (no `exit-status`).
+    EofThenSignalThenClose,
+    /// Unexpected close with no `exit-status`: `CLOSE` alone.
+    CloseWithoutStatus,
+    /// Server sends `EOF` and then stalls without sending `exit-status` or `CLOSE`.
+    EofThenHang,
+}
+
 #[derive(Default)]
 struct Counts {
     opened: AtomicUsize,
@@ -59,6 +76,7 @@ struct Counts {
 struct Sshd {
     exec: Exec,
     subsystem: Subsystem,
+    shell_exit: ShellExit,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     max_sessions: Option<usize>,
     counts: Arc<Counts>,
@@ -176,6 +194,39 @@ impl server::Handler for Sshd {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         session.data(channel, &b"$ "[..])?;
+        match self.shell_exit {
+            ShellExit::StayOpen => {}
+            ShellExit::EofThenStatusThenClose(code) => {
+                session.eof(channel)?;
+                session.exit_status_request(channel, code)?;
+                session.close(channel)?;
+                self.channels.remove(&channel);
+                self.counts.closed.fetch_add(1, Ordering::SeqCst);
+            }
+            ShellExit::StatusThenDataThenEofThenClose(code) => {
+                session.exit_status_request(channel, code)?;
+                session.data(channel, &b"bye\n"[..])?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                self.channels.remove(&channel);
+                self.counts.closed.fetch_add(1, Ordering::SeqCst);
+            }
+            ShellExit::EofThenSignalThenClose => {
+                session.eof(channel)?;
+                session.exit_signal_request(channel, russh::Sig::KILL, false, "", "")?;
+                session.close(channel)?;
+                self.channels.remove(&channel);
+                self.counts.closed.fetch_add(1, Ordering::SeqCst);
+            }
+            ShellExit::CloseWithoutStatus => {
+                session.close(channel)?;
+                self.channels.remove(&channel);
+                self.counts.closed.fetch_add(1, Ordering::SeqCst);
+            }
+            ShellExit::EofThenHang => {
+                session.eof(channel)?;
+            }
+        }
         Ok(())
     }
 
@@ -207,23 +258,29 @@ pub(crate) struct FakeSshd {
 
 impl FakeSshd {
     pub(crate) async fn connect(exec: Exec, max_sessions: Option<usize>) -> FakeSshd {
-        Self::start(exec, Subsystem::Sftp, max_sessions, false).await
+        Self::start(exec, Subsystem::Sftp, ShellExit::StayOpen, max_sessions, false).await
+    }
+
+    /// A server whose `shell_request` tears the channel down as `shell_exit` says.
+    pub(crate) async fn with_shell_exit(shell_exit: ShellExit) -> FakeSshd {
+        Self::start(Exec::Hangs, Subsystem::Sftp, shell_exit, None, false).await
     }
 
     /// A server that answers the `sftp` subsystem request as `subsystem` says.
     pub(crate) async fn with_subsystem(subsystem: Subsystem) -> FakeSshd {
-        Self::start(Exec::Hangs, subsystem, None, false).await
+        Self::start(Exec::Hangs, subsystem, ShellExit::StayOpen, None, false).await
     }
 
     /// A server that completes the handshake and then never answers a channel
     /// open: the connection stays up and nothing on it errors.
     pub(crate) async fn connect_unanswering() -> FakeSshd {
-        Self::start(Exec::Hangs, Subsystem::Sftp, None, true).await
+        Self::start(Exec::Hangs, Subsystem::Sftp, ShellExit::StayOpen, None, true).await
     }
 
     async fn start(
         exec: Exec,
         subsystem: Subsystem,
+        shell_exit: ShellExit,
         max_sessions: Option<usize>,
         unanswering: bool,
     ) -> FakeSshd {
@@ -241,6 +298,7 @@ impl FakeSshd {
         let handler = Sshd {
             exec,
             subsystem,
+            shell_exit,
             channels: HashMap::new(),
             max_sessions,
             counts: Arc::clone(&counts),

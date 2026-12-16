@@ -2780,3 +2780,197 @@ mod broadcast_gpui_tests {
         });
     }
 }
+
+mod ssh_exit_gpui_tests {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    use gpui::{Axis, Entity, TestAppContext, VisualTestContext};
+
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg, SshPhase};
+    use crate::terminal::view::{ChildExited, TerminalView, quiet_test_pane, quiet_test_ssh_pane};
+    use crate::ui::workspace::app::test_window::harness_with_tabs;
+    use crate::ui::workspace::app::{AntermApp, Tab};
+    use crate::ui::workspace::pane::{Pane, PaneSlot};
+
+    fn add_subscribed_ssh_tab(
+        app: &Entity<AntermApp>,
+        vcx: &mut VisualTestContext,
+        pane_id: u64,
+    ) -> (Entity<TerminalView>, crate::daemon::transport::Stream) {
+        app.update_in(vcx, |app, window, cx| {
+            let (view, stream) = quiet_test_ssh_pane(pane_id, window, cx);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+            cx.subscribe_in(&view, window, |app, view, _: &ChildExited, window, cx| {
+                app.on_child_exited(view.clone(), window, cx);
+            })
+            .detach();
+            app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(view.clone()))));
+            app.active = app.tabs.len() - 1;
+            app.focus_active(window, cx);
+            cx.notify();
+            (view, stream)
+        })
+    }
+
+    fn wait_until(vcx: &mut VisualTestContext, mut pred: impl FnMut(&mut VisualTestContext) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            vcx.run_until_parked();
+            if pred(vcx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for expected workspace state");
+    }
+
+    fn read_client_input(stream: &mut impl Read) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match ClientMsg::read(stream) {
+                Ok(ClientMsg::Input(bytes)) => return bytes,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("client decode failed: {e}"),
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn clean_ssh_exit_closes_tab_for_zero_and_nonzero_exit_status(cx: &mut TestAppContext) {
+        for code in [0, 1, 130] {
+            let (app, mut vcx, _local) = harness_with_tabs(cx, 1);
+            let (_ssh_view, mut stream) = add_subscribed_ssh_tab(&app, &mut vcx, 100 + code as u64);
+            assert_eq!(app.read_with(&vcx, |app, _| app.tabs.len()), 2);
+
+            DaemonMsg::SshStatus {
+                phase: SshPhase::Connected,
+            }
+            .encode(&mut stream)
+            .unwrap();
+            DaemonMsg::Exited { code: Some(code) }
+                .encode(&mut stream)
+                .unwrap();
+
+            wait_until(&mut vcx, |vcx| app.read_with(vcx, |app, _| app.tabs.len() == 1));
+            assert_eq!(
+                app.read_with(&vcx, |app, _| app.active),
+                0,
+                "closing the exited SSH tab (code {code}) returns focus to the remaining tab"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn clean_ssh_exit_collapses_split_pane_leaving_sibling_intact(cx: &mut TestAppContext) {
+        let (app, mut vcx, _held) = harness_with_tabs(cx, 0);
+        let (local_view, mut ssh_stream) = app.update_in(&mut vcx, |app, window, cx| {
+            let (local, _local_stream) = quiet_test_pane(200, window, cx);
+            let (ssh, ssh_stream) = quiet_test_ssh_pane(201, window, cx);
+            cx.subscribe_in(&ssh, window, |app, view, _: &ChildExited, window, cx| {
+                app.on_child_exited(view.clone(), window, cx);
+            })
+            .detach();
+            let layout = Pane::split_node(
+                Axis::Horizontal,
+                0.5,
+                Pane::leaf(PaneSlot::Ready(local.clone())),
+                Pane::leaf(PaneSlot::Ready(ssh)),
+            );
+            app.tabs.push(Tab::new(layout));
+            app.active = 0;
+            cx.notify();
+            (local, ssh_stream)
+        });
+
+        DaemonMsg::SshStatus {
+            phase: SshPhase::Connected,
+        }
+        .encode(&mut ssh_stream)
+        .unwrap();
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut ssh_stream)
+            .unwrap();
+
+        wait_until(&mut vcx, |vcx| {
+            app.read_with(vcx, |app, _| app.tabs.len() == 1 && app.tabs[0].pane.leaves().len() == 1)
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app.tabs[0].pane.leaves()[0].entity_id()),
+            local_view.entity_id()
+        );
+    }
+
+    #[gpui::test]
+    fn abnormal_ssh_disconnect_and_failure_keep_tab_open_for_reconnect(cx: &mut TestAppContext) {
+        for phase in [
+            SshPhase::Connected,
+            SshPhase::Failed {
+                reason: "connection timed out".into(),
+            },
+        ] {
+            let (app, mut vcx, _local) = harness_with_tabs(cx, 1);
+            let (ssh_view, mut stream) = add_subscribed_ssh_tab(&app, &mut vcx, 300);
+
+            DaemonMsg::SshStatus { phase }
+                .encode(&mut stream)
+                .unwrap();
+            DaemonMsg::Exited { code: None }
+                .encode(&mut stream)
+                .unwrap();
+
+            wait_until(&mut vcx, |vcx| ssh_view.read_with(vcx, |v, _| v.terminal.exited));
+            vcx.run_until_parked();
+            assert_eq!(
+                app.read_with(&vcx, |app, _| app.tabs.len()),
+                2,
+                "abnormal disconnect without an SSH exit-status must keep the tab open"
+            );
+            assert!(ssh_view.read_with(&vcx, |v, _| v.ssh_disconnected()));
+            assert!(!ssh_view.read_with(&vcx, |v, _| v.ssh_exited_cleanly()));
+        }
+    }
+
+    #[gpui::test]
+    fn ctrl_d_on_empty_prompt_in_ssh_pane_sends_eot_and_closes_tab_on_exit_status(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _local) = harness_with_tabs(cx, 1);
+        let (ssh_view, mut stream) = add_subscribed_ssh_tab(&app, &mut vcx, 400);
+
+        DaemonMsg::SshStatus {
+            phase: SshPhase::Connected,
+        }
+        .encode(&mut stream)
+        .unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut stream)
+        .unwrap();
+
+        wait_until(&mut vcx, |vcx| {
+            ssh_view.read_with(vcx, |v, _| v.terminal.at_prompt())
+        });
+
+        vcx.simulate_keystrokes("ctrl-d");
+
+        assert_eq!(read_client_input(&mut stream), vec![0x04]);
+
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut stream)
+            .unwrap();
+
+        wait_until(&mut vcx, |vcx| app.read_with(vcx, |app, _| app.tabs.len() == 1));
+    }
+}

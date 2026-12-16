@@ -1852,6 +1852,21 @@ impl TerminalView {
         self.session.ssh_spec.is_some() && self.terminal.exited
     }
 
+    /// Whether this native SSH pane ended cleanly because the remote shell
+    /// exited with an explicit SSH `exit-status` (e.g. `exit`, `logout`,
+    /// `Ctrl-D`), rather than failing to connect, dropping its link, or dying
+    /// to a signal.
+    pub fn ssh_exited_cleanly(&self) -> bool {
+        self.session.ssh_spec.is_some()
+            && self.terminal.exited
+            && self.terminal.child_exited()
+            && self.terminal.child_exit_code().is_some()
+            && !matches!(
+                self.ssh_phase(),
+                Some(anterm_core::daemon::protocol::SshPhase::Failed { .. })
+            )
+    }
+
     /// Takes a title the program set, and gives it to the tab only once it has
     /// stood for `TITLE_SETTLE`.
     ///

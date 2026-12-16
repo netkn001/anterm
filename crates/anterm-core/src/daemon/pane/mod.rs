@@ -879,7 +879,12 @@ impl DaemonPane {
             broker: Some(broker.clone()),
         });
 
+        let exit_code: crate::daemon::ssh::SharedExitCode = Arc::new(Mutex::new(None));
         let death = Arc::new(DeathReporter::new(on_dead));
+        death.probe_exit_code({
+            let exit_code = Arc::clone(&exit_code);
+            move || *exit_code.lock().unwrap_or_else(|e| e.into_inner())
+        });
 
         let reader = Self::spawn_reader(
             state,
@@ -907,6 +912,7 @@ impl DaemonPane {
             bridge.data_tx,
             bridge.cmd_rx,
             connection,
+            exit_code,
         );
 
         Ok(pane)
