@@ -703,8 +703,16 @@ final class MobileWorkbenchStore: ObservableObject {
 
     func scrollActivePane(delta: Int32) {
         guard let paneSession else { return }
-        Task.detached(priority: .userInitiated) {
+        let isMetal = renderLayer == .metal
+        Task.detached(priority: .userInitiated) { [weak self] in
             paneSession.scrollDisplay(delta: delta)
+            guard isMetal else { return }
+            let bytes = paneSession.packMetalFrame()
+            guard !bytes.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.renderLayer == .metal else { return }
+                self.metalFrameBytes = Data(bytes)
+            }
         }
     }
 

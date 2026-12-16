@@ -235,6 +235,14 @@ struct ActivePaneView: View {
         }
         .foregroundStyle(theme.foreground)
         .background(theme.canvasBackground.ignoresSafeArea())
+        .background(
+            PortraitInteractivePopBridge(
+                enableEdgePopWhenBarHidden: !isCompactHeight,
+                disableFullScreenContentPop: store.renderLayer == .metal,
+                isNavigationBarHidden: hideNavigationBar
+            )
+            .frame(width: 0, height: 0)
+        )
         .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(hideNavigationBar ? .hidden : .visible, for: .navigationBar)
@@ -1007,6 +1015,10 @@ struct ActivePaneView: View {
             frameBytes: store.metalFrameBytes,
             theme: theme,
             bottomInsetPoints: metalBottomSafeInset,
+            allowLeftEdgeBackSwipe: !isCompactHeight,
+            onTap: {
+                if composerFocused { dismissKeyboard() }
+            },
             onScroll: { delta in
                 store.scrollActivePane(delta: delta)
             }
@@ -1023,9 +1035,6 @@ struct ActivePaneView: View {
                     }
             }
         )
-        .onTapGesture {
-            if composerFocused { dismissKeyboard() }
-        }
     }
 
     private func preferredLeaseGridSize(for viewport: CGSize) -> (cols: UInt16, rows: UInt16) {
@@ -1961,5 +1970,167 @@ private struct FloatingDockButtonStyle: ButtonStyle {
             )
             .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Re-enables the native left-edge interactive pop gesture in portrait mode even when
+/// the navigation bar is hidden in fullscreen, and disables iOS 26+'s full-screen content
+/// pop while in Metal terminal mode so single-finger terminal drags never collide.
+private struct PortraitInteractivePopBridge: UIViewControllerRepresentable {
+    let enableEdgePopWhenBarHidden: Bool
+    let disableFullScreenContentPop: Bool
+    let isNavigationBarHidden: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIViewController(context: Context) -> BridgeController {
+        let vc = BridgeController()
+        vc.onAttachOrLayout = { [weak coordinator = context.coordinator, weak vc] in
+            guard let vc else { return }
+            coordinator?.apply(from: vc)
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: BridgeController, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.enableEdgePopWhenBarHidden = enableEdgePopWhenBarHidden
+        coordinator.disableFullScreenContentPop = disableFullScreenContentPop
+        coordinator.apply(from: uiViewController)
+        // Re-apply on the next runloop tick in case SwiftUI toggles
+        // UINavigationController.setNavigationBarHidden after updateUIViewController.
+        DispatchQueue.main.async { [weak coordinator, weak uiViewController] in
+            guard let coordinator, let uiViewController else { return }
+            coordinator.apply(from: uiViewController)
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: BridgeController, coordinator: Coordinator) {
+        coordinator.restore()
+    }
+
+    final class BridgeController: UIViewController {
+        var onAttachOrLayout: (() -> Void)?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent != nil {
+                onAttachOrLayout?()
+            }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            onAttachOrLayout?()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            onAttachOrLayout?()
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enableEdgePopWhenBarHidden: Bool = true
+        var disableFullScreenContentPop: Bool = false
+
+        private weak var navigationController: UINavigationController?
+        private weak var originalEdgePopDelegate: UIGestureRecognizerDelegate?
+        private var hasSavedEdgeDelegate: Bool = false
+        private var savedContentPopEnabled: Bool?
+
+        deinit {
+            if Thread.isMainThread {
+                restore()
+            }
+        }
+
+        func apply(from controller: UIViewController) {
+            guard let nav = controller.navigationController else { return }
+            if navigationController !== nav {
+                restore()
+                navigationController = nav
+                hasSavedEdgeDelegate = false
+                savedContentPopEnabled = nil
+            }
+
+            if let edgePop = nav.interactivePopGestureRecognizer {
+                if enableEdgePopWhenBarHidden {
+                    if !hasSavedEdgeDelegate {
+                        if edgePop.delegate !== self {
+                            originalEdgePopDelegate = edgePop.delegate
+                        }
+                        hasSavedEdgeDelegate = true
+                    }
+                    edgePop.isEnabled = true
+                    if edgePop.delegate !== self {
+                        edgePop.delegate = self
+                    }
+                } else if hasSavedEdgeDelegate {
+                    if edgePop.delegate === self {
+                        edgePop.delegate = originalEdgePopDelegate
+                    }
+                    hasSavedEdgeDelegate = false
+                }
+            }
+
+            if #available(iOS 26.0, *) {
+                if let contentPop = nav.interactiveContentPopGestureRecognizer {
+                    if disableFullScreenContentPop {
+                        if savedContentPopEnabled == nil {
+                            savedContentPopEnabled = contentPop.isEnabled
+                        }
+                        if contentPop.isEnabled {
+                            contentPop.isEnabled = false
+                        }
+                    } else if let prior = savedContentPopEnabled {
+                        contentPop.isEnabled = prior
+                        savedContentPopEnabled = nil
+                    }
+                }
+            }
+        }
+
+        func restore() {
+            guard let nav = navigationController else { return }
+            if hasSavedEdgeDelegate, let edgePop = nav.interactivePopGestureRecognizer {
+                if edgePop.delegate === self {
+                    edgePop.delegate = originalEdgePopDelegate
+                }
+            }
+            if #available(iOS 26.0, *) {
+                if let prior = savedContentPopEnabled,
+                   let contentPop = nav.interactiveContentPopGestureRecognizer {
+                    contentPop.isEnabled = prior
+                }
+            }
+            hasSavedEdgeDelegate = false
+            savedContentPopEnabled = nil
+            navigationController = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = navigationController,
+                  nav.viewControllers.count > 1,
+                  nav.transitionCoordinator == nil else {
+                return false
+            }
+            return enableEdgePopWhenBarHidden
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer.view is UIScrollView
+        }
     }
 }

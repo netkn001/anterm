@@ -66,6 +66,14 @@ private struct ViewportUniforms {
 /// resizes without stretching the previous orientation's Metal framebuffer.
 final class TerminalMTKView: MTKView {
     var onDrawableSizeChanged: ((CGSize) -> Void)?
+    var onDetach: (() -> Void)?
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            onDetach?()
+        }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -92,10 +100,18 @@ struct MetalTerminalView: UIViewRepresentable {
     let frameBytes: Data
     let theme: MobileTheme
     var bottomInsetPoints: CGFloat = 0
+    var allowLeftEdgeBackSwipe: Bool = true
+    var onTap: (() -> Void)?
     var onScroll: ((Int32) -> Void)?
 
     func makeCoordinator() -> MetalTerminalRenderer {
-        MetalTerminalRenderer(theme: theme, bottomInsetPoints: bottomInsetPoints, onScroll: onScroll)
+        MetalTerminalRenderer(
+            theme: theme,
+            bottomInsetPoints: bottomInsetPoints,
+            allowLeftEdgeBackSwipe: allowLeftEdgeBackSwipe,
+            onTap: onTap,
+            onScroll: onScroll
+        )
     }
 
     func makeUIView(context: Context) -> TerminalMTKView {
@@ -107,6 +123,7 @@ struct MetalTerminalView: UIViewRepresentable {
         view.preferredFramesPerSecond = 120
         view.contentScaleFactor = UIScreen.main.scale
         view.contentMode = .redraw
+        view.isMultipleTouchEnabled = true
         view.layer.contentsGravity = .topLeft
         view.layer.needsDisplayOnBoundsChange = true
         view.clearColor = theme.metalClearColor
@@ -114,26 +131,46 @@ struct MetalTerminalView: UIViewRepresentable {
         view.onDrawableSizeChanged = { [weak coordinator = context.coordinator] size in
             coordinator?.handleDrawableSizeChanged(size)
         }
+        view.onDetach = { [weak coordinator = context.coordinator] in
+            coordinator?.stopMomentum()
+        }
 
         let pinch = UIPinchGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handlePinch(_:))
         )
         pinch.delegate = context.coordinator
+
         let pan = UIPanGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handlePan(_:))
         )
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
         pan.delegate = context.coordinator
+
         let doubleTap = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(MetalTerminalRenderer.handleDoubleTap(_:))
         )
         doubleTap.numberOfTapsRequired = 2
+
+        let singleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(MetalTerminalRenderer.handleSingleTap(_:))
+        )
+        singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.require(toFail: doubleTap)
+
         view.addGestureRecognizer(pinch)
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
 
+        context.coordinator.pinchRecognizer = pinch
+        context.coordinator.panRecognizer = pan
         context.coordinator.attach(view: view)
         context.coordinator.applyTheme(theme, view: view)
         context.coordinator.applyBottomInset(bottomInsetPoints, view: view)
@@ -142,6 +179,8 @@ struct MetalTerminalView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalMTKView, context: Context) {
+        context.coordinator.allowLeftEdgeBackSwipe = allowLeftEdgeBackSwipe
+        context.coordinator.onTap = onTap
         context.coordinator.onScroll = onScroll
         context.coordinator.applyTheme(theme, view: uiView)
         context.coordinator.applyBottomInset(bottomInsetPoints, view: uiView)
@@ -229,8 +268,24 @@ fragment float4 terminal_cell_fragment(
 }
 """
 
+private final class WeakDisplayLinkProxy: NSObject {
+    weak var target: MetalTerminalRenderer?
+
+    init(target: MetalTerminalRenderer) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        target?.stepMomentum(link)
+    }
+}
+
 final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognizerDelegate {
+    var allowLeftEdgeBackSwipe: Bool
+    var onTap: (() -> Void)?
     var onScroll: ((Int32) -> Void)?
+    weak var pinchRecognizer: UIPinchGestureRecognizer?
+    weak var panRecognizer: UIPanGestureRecognizer?
 
     private weak var hostView: MTKView?
     private var device: MTLDevice?
@@ -256,6 +311,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private var lastDrawableSize: CGSize = .zero
     private var scrollAccumulator: CGFloat = 0
     private var bottomInsetPoints: CGFloat = 0
+    private var lastPinchAnchor: SIMD2<Float>?
+    private var momentumVelocityPx: SIMD2<Float> = .zero
+    private var momentumDisplayLink: CADisplayLink?
+    private var lastMomentumTimestamp: CFTimeInterval = 0
 
     // HiDPI Retina glyph atlas (2048x2048 r8Unorm = 4 MB VRAM):
     // 40x80 single-width and 80x80 double-width slots remain razor-sharp even at 3.5x zoom.
@@ -270,13 +329,25 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     private lazy var regularFont: CTFont = CTFontCreateWithName("Menlo-Regular" as CFString, 52, nil)
     private lazy var boldFont: CTFont = CTFontCreateWithName("Menlo-Bold" as CFString, 52, nil)
 
-    init(theme: MobileTheme, bottomInsetPoints: CGFloat = 0, onScroll: ((Int32) -> Void)?) {
+    init(
+        theme: MobileTheme,
+        bottomInsetPoints: CGFloat = 0,
+        allowLeftEdgeBackSwipe: Bool = true,
+        onTap: (() -> Void)? = nil,
+        onScroll: ((Int32) -> Void)?
+    ) {
         self.appliedTheme = theme
         self.defaultFgRgba = theme.defaultFgRgba
         self.defaultBgRgba = theme.defaultBgRgba
         self.caretRgba = theme.caretRgba
         self.bottomInsetPoints = bottomInsetPoints
+        self.allowLeftEdgeBackSwipe = allowLeftEdgeBackSwipe
+        self.onTap = onTap
         self.onScroll = onScroll
+    }
+
+    deinit {
+        momentumDisplayLink?.invalidate()
     }
 
     func applyBottomInset(_ inset: CGFloat, view: MTKView) {
@@ -314,29 +385,149 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         }
     }
 
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === panRecognizer,
+              let pan = panRecognizer,
+              let view = hostView else {
+            return true
+        }
+        // Yield single-finger left-edge rightward swipes to the portrait back-swipe
+        // gesture whenever the terminal is already at its leading edge.
+        if allowLeftEdgeBackSwipe, pan.numberOfTouches == 1, panOffset.x >= -1.0 {
+            let start = pan.location(in: view)
+            let velocity = pan.velocity(in: view)
+            if start.x <= 32, velocity.x > abs(velocity.y) * 1.15, velocity.x > 0 {
+                return false
+            }
+        }
+        return true
+    }
+
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        let isPinchOrPanA = gestureRecognizer is UIPinchGestureRecognizer || gestureRecognizer is UIPanGestureRecognizer
-        let isPinchOrPanB = otherGestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPanGestureRecognizer
-        return isPinchOrPanA && isPinchOrPanB
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === panRecognizer else { return false }
+        if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer {
+            return false
+        }
+        guard let otherView = otherGestureRecognizer.view,
+              let hostView,
+              otherView !== hostView,
+              hostView.isDescendant(of: otherView) else {
+            return false
+        }
+        // Prevent ancestor pan recognizers (including iOS 26's full-screen content pop)
+        // from intercepting single-finger drags on the Metal terminal canvas.
+        return true
+    }
+
+    func stopMomentum() {
+        momentumDisplayLink?.invalidate()
+        momentumDisplayLink = nil
+        momentumVelocityPx = .zero
+        lastMomentumTimestamp = 0
+    }
+
+    private func startMomentum(velocityPx: SIMD2<Float>) {
+        stopMomentum()
+        guard hypot(velocityPx.x, velocityPx.y) > 180 else { return }
+        momentumVelocityPx = velocityPx
+        lastMomentumTimestamp = 0
+        let link = CADisplayLink(target: WeakDisplayLinkProxy(target: self), selector: #selector(WeakDisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        momentumDisplayLink = link
+    }
+
+    func stepMomentum(_ link: CADisplayLink) {
+        guard let view = hostView else {
+            stopMomentum()
+            return
+        }
+        let now = link.timestamp
+        if lastMomentumTimestamp == 0 {
+            lastMomentumTimestamp = now
+            return
+        }
+        let dt = Float(min(max(now - lastMomentumTimestamp, 1.0 / 240.0), 1.0 / 20.0))
+        lastMomentumTimestamp = now
+
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        guard drawableW > 0, drawableH > 0 else {
+            stopMomentum()
+            return
+        }
+
+        let prev = panOffset
+        if zoomScale > 1.01 {
+            panOffset.x += momentumVelocityPx.x * dt
+            panOffset.y += momentumVelocityPx.y * dt
+        } else {
+            panOffset.y += momentumVelocityPx.y * dt
+        }
+        clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+
+        let movedX = abs(panOffset.x - prev.x) > 0.1
+        let movedY = abs(panOffset.y - prev.y) > 0.1
+        if !movedX { momentumVelocityPx.x = 0 }
+        if !movedY { momentumVelocityPx.y = 0 }
+
+        // Exponential friction tuned for natural 120Hz iOS deceleration.
+        let decay = powf(0.92, dt * 60.0)
+        momentumVelocityPx *= decay
+
+        if zoomScale <= 1.01 {
+            let bottomTarget = preferredBottomPanY(drawableW: drawableW, drawableH: drawableH)
+            followBottom = panOffset.y <= bottomTarget + 4.0
+        }
+
+        view.setNeedsDisplay()
+
+        if hypot(momentumVelocityPx.x, momentumVelocityPx.y) < 24 || (!movedX && !movedY) {
+            stopMomentum()
+        }
+    }
+
+    @objc func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+        stopMomentum()
+        onTap?()
     }
 
     @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
         guard let view = hostView else { return }
+        let scaleFactor = Float(view.contentScaleFactor)
+        let loc = recognizer.location(in: view)
+        let anchor = SIMD2<Float>(Float(loc.x) * scaleFactor, Float(loc.y) * scaleFactor)
+
+        switch recognizer.state {
+        case .began:
+            stopMomentum()
+            lastPinchAnchor = anchor
+            return
+        case .ended, .cancelled, .failed:
+            lastPinchAnchor = nil
+            return
+        default:
+            break
+        }
+
         let oldZoom = zoomScale
         let newZoom = min(max(oldZoom * Float(recognizer.scale), 1.0), 4.0)
         recognizer.scale = 1.0
 
-        guard newZoom != oldZoom else { return }
+        let anchorDelta = lastPinchAnchor.map { anchor - $0 } ?? .zero
+        lastPinchAnchor = anchor
 
-        // Zoom cleanly around the user's pinch focal point in drawable pixels.
-        let scaleFactor = Float(view.contentScaleFactor)
-        let loc = recognizer.location(in: view)
-        let anchor = SIMD2<Float>(Float(loc.x) * scaleFactor, Float(loc.y) * scaleFactor)
         let ratio = newZoom / oldZoom
-        panOffset = anchor - (anchor - panOffset) * ratio
+        panOffset = anchor - (anchor - panOffset) * ratio + anchorDelta
         zoomScale = newZoom
 
         let drawableW = Float(view.drawableSize.width)
@@ -355,7 +546,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
 
     @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard let view = hostView else { return }
-        let translation = recognizer.translation(in: view)
         let scaleFactor = Float(view.contentScaleFactor)
         let drawableW = Float(view.drawableSize.width)
         let drawableH = Float(view.drawableSize.height)
@@ -364,17 +554,64 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         let effectiveH = effectiveViewportHeight(drawableH: drawableH)
         let minY = min(0, effectiveH - contentH)
 
+        switch recognizer.state {
+        case .began:
+            stopMomentum()
+            scrollAccumulator = 0
+        case .ended:
+            scrollAccumulator = 0
+            if zoomScale > 1.01 || minY < -1.0 {
+                let vel = recognizer.velocity(in: view)
+                let vx = zoomScale > 1.01 ? Float(vel.x) * scaleFactor : 0
+                let vy = Float(vel.y) * scaleFactor
+                startMomentum(velocityPx: SIMD2<Float>(vx, vy))
+            }
+            return
+        case .cancelled, .failed:
+            scrollAccumulator = 0
+            stopMomentum()
+            return
+        default:
+            break
+        }
+
+        let translation = recognizer.translation(in: view)
+        let lineStep: CGFloat = 14
+
         if zoomScale > 1.01 {
             followBottom = false
             panOffset.x += Float(translation.x) * scaleFactor
-            panOffset.y += Float(translation.y) * scaleFactor
+            let dyPx = Float(translation.y) * scaleFactor
+            let proposedY = panOffset.y + dyPx
+            var overflowPts: CGFloat = 0
+            if proposedY > 0 {
+                panOffset.y = 0
+                if abs(translation.y) > abs(translation.x) {
+                    overflowPts = CGFloat(proposedY / max(scaleFactor, 1.0))
+                }
+            } else if proposedY < minY {
+                panOffset.y = minY
+                if abs(translation.y) > abs(translation.x) {
+                    overflowPts = CGFloat((proposedY - minY) / max(scaleFactor, 1.0))
+                }
+            } else {
+                panOffset.y = proposedY
+            }
             clampPanOffset(drawableW: drawableW, drawableH: drawableH)
+
+            if overflowPts != 0 {
+                scrollAccumulator += overflowPts
+                let lines = Int32(scrollAccumulator / lineStep)
+                if lines != 0 {
+                    scrollAccumulator -= CGFloat(lines) * lineStep
+                    onScroll?(lines)
+                }
+            }
             recognizer.setTranslation(.zero, in: view)
             view.setNeedsDisplay()
         } else if minY < -1.0 {
-            // In landscape (or when keyboard is open), content height exceeds viewport height
-            // because cell aspect ratio is strictly preserved. Pan smoothly over the local
-            // rows first, and seamlessly overflow top/bottom drags into terminal scrollback.
+            // Content height exceeds viewport height (e.g. landscape or keyboard open):
+            // pan smoothly over local rows with one finger and overflow into scrollback.
             let dyPx = Float(translation.y) * scaleFactor
             let proposedY = panOffset.y + dyPx
             var overflowPts: CGFloat = 0
@@ -393,7 +630,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
 
             if overflowPts != 0 {
                 scrollAccumulator += overflowPts
-                let lineStep: CGFloat = 18
                 let lines = Int32(scrollAccumulator / lineStep)
                 if lines != 0 {
                     scrollAccumulator -= CGFloat(lines) * lineStep
@@ -404,7 +640,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
             view.setNeedsDisplay()
         } else {
             scrollAccumulator += translation.y
-            let lineStep: CGFloat = 18
             let lines = Int32(scrollAccumulator / lineStep)
             if lines != 0 {
                 scrollAccumulator -= CGFloat(lines) * lineStep
@@ -415,6 +650,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
     }
 
     @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        stopMomentum()
         zoomScale = 1.0
         followBottom = true
         panOffset.x = 0
@@ -498,6 +734,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate, UIGestureRecognize
         lastDrawableSize = size
 
         if orientationFlipped {
+            stopMomentum()
             zoomScale = 1.0
             followBottom = true
             panOffset.x = 0
