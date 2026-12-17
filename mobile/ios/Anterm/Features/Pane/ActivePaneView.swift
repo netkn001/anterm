@@ -18,6 +18,7 @@ struct ActivePaneView: View {
     @State private var isUploadingAttachment: Bool = false
 
     @State private var mentionResults: [FfiFileEntry] = []
+    @State private var mentionSearchTask: Task<Void, Never>?
     @State private var showTranscriptDiffSheet: Bool = false
     @State private var selectedDiffEntry: FfiTranscriptEntry?
     @State private var showRepoDiffSheet: Bool = false
@@ -369,6 +370,8 @@ struct ActivePaneView: View {
         .onDisappear {
             leaseResizeTask?.cancel()
             leaseResizeTask = nil
+            mentionSearchTask?.cancel()
+            mentionSearchTask = nil
             store.closeActivePane()
         }
         .onChange(of: promptDraft) { _, newValue in
@@ -465,6 +468,9 @@ struct ActivePaneView: View {
     }
 
     private func updateMentionSuggestions(for draft: String) {
+        mentionSearchTask?.cancel()
+        mentionSearchTask = nil
+
         guard let cwd = livePane.cwd,
               let atIndex = draft.lastIndex(of: "@") else {
             mentionResults = []
@@ -480,13 +486,18 @@ struct ActivePaneView: View {
             mentionResults = []
             return
         }
-        Task {
+        mentionSearchTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
             let hits = await store.searchFiles(rootDir: cwd, query: query, limit: 8)
+            guard !Task.isCancelled else { return }
             mentionResults = hits
         }
     }
 
     private func applyMention(_ entry: FfiFileEntry) {
+        mentionSearchTask?.cancel()
+        mentionSearchTask = nil
         let mentionText = formatAgentMention(agent: livePane.agentName ?? "", path: entry.path)
         if let atIndex = promptDraft.lastIndex(of: "@") {
             promptDraft.replaceSubrange(atIndex..<promptDraft.endIndex, with: mentionText + " ")

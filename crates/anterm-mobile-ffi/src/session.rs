@@ -443,7 +443,11 @@ impl MobileHostSession {
             .is_ok();
         if !ok {
             self.connected.store(false, Ordering::Relaxed);
-            *self.control.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(stale) = self.control.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = self.rt.spawn(async move {
+                    stale.close().await;
+                });
+            }
         }
         ok
     }

@@ -301,6 +301,158 @@ async fn end_to_end_iroh_pairing_transcript_port_tunnel_and_revocation() {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn control_request_timeout_does_not_close_shared_control_stream() {
+    use anterm_core::daemon::control::{
+        ControlClientMsg, ControlHelloOk, ControlReply, ControlRequest, ControlServerMsg, ReplyOk,
+    };
+    use std::time::Duration;
+
+    fn read_sync_frame(r: &mut impl std::io::Read) -> io::Result<ControlClientMsg> {
+        let mut hdr = [0u8; 5];
+        r.read_exact(&mut hdr)?;
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let kind = hdr[4];
+        let mut payload = vec![0u8; len];
+        r.read_exact(&mut payload)?;
+        ControlClientMsg::from_frame(kind, payload)
+    }
+
+    fn write_sync_frame(w: &mut impl std::io::Write, msg: &ControlServerMsg) -> io::Result<()> {
+        let (kind, payload) = msg.to_frame()?;
+        let len = u32::try_from(payload.len()).unwrap();
+        w.write_all(&len.to_le_bytes())?;
+        w.write_all(&[kind])?;
+        w.write_all(&payload)?;
+        w.flush()
+    }
+
+    struct SlowControlBackend;
+
+    impl GatewayBackend for SlowControlBackend {
+        fn host_name(&self) -> String {
+            "Slow-RPC-Mac".into()
+        }
+
+        fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            let (client_end, mut server_end) = std::os::unix::net::UnixStream::pair()?;
+            std::thread::spawn(move || {
+                let Ok(ControlClientMsg::Hello(_)) = read_sync_frame(&mut server_end) else {
+                    return;
+                };
+                let ok = ControlHelloOk {
+                    control_version: 1,
+                    protocol_version: 1,
+                    build: "test".into(),
+                    separator: '/',
+                    home: "/tmp".into(),
+                    features: Vec::new(),
+                    instance: "test".into(),
+                };
+                if write_sync_frame(&mut server_end, &ControlServerMsg::HelloOk(ok)).is_err() {
+                    return;
+                }
+                let mut seen = 0usize;
+                while let Ok(msg) = read_sync_frame(&mut server_end) {
+                    if let ControlClientMsg::Request { req_id, .. } = msg {
+                        seen += 1;
+                        if seen == 1 {
+                            // Simulate a slow RPC (e.g. big git diff or file search).
+                            std::thread::sleep(Duration::from_millis(220));
+                        }
+                        let resp = ControlServerMsg::Response {
+                            req_id,
+                            reply: ControlReply::Ok(ReplyOk::Routes(Vec::new())),
+                        };
+                        if write_sync_frame(&mut server_end, &resp).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok(client_end)
+        }
+
+        fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+
+        fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+            None
+        }
+
+        fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+            HashSet::new()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = GatewayStore::open(dir.path().to_path_buf());
+    store
+        .update_config(|c| {
+            c.enabled = true;
+            c.lan_only = true;
+        })
+        .unwrap();
+
+    let server = GatewayServer::start(store, Arc::new(SlowControlBackend))
+        .await
+        .unwrap();
+    let bundle = server
+        .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+        .unwrap();
+
+    let phone = GatewayClient::bind(SecretKey::generate(), None, true)
+        .await
+        .unwrap();
+    let reply = phone
+        .pair(
+            &bundle,
+            PairRequest {
+                secret_b64: bundle.secret_b64.clone(),
+                device_name: "Test iPhone".into(),
+                platform: "ios".into(),
+                app_version: "0.6.0".into(),
+                requested_role: MobileRole::Interactive,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reply.ok);
+
+    let conn = phone
+        .connect(&bundle.node_id, &bundle.lan_addrs, None)
+        .await
+        .unwrap();
+    let ctrl = conn.open_control_client("Test iPhone", None).await.unwrap();
+
+    // Request #1 times out at 50ms while server sleeps 220ms.
+    let err = ctrl
+        .request_with_timeout(ControlRequest::Routes, Duration::from_millis(50))
+        .await
+        .expect_err("first slow RPC should time out");
+    assert!(err.to_string().contains("timed out"));
+    assert!(
+        !ctrl.is_closed(),
+        "a single RPC timeout must not close the shared control stream"
+    );
+
+    // Wait for late reply #1 to be discarded cleanly, then send request #2.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let reply2 = ctrl
+        .request_with_timeout(ControlRequest::Routes, Duration::from_secs(2))
+        .await
+        .expect("subsequent RPC must succeed on the same control stream");
+    assert!(matches!(reply2, ReplyOk::Routes(_)));
+    assert!(!ctrl.is_closed());
+
+    ctrl.close().await;
+    conn.close();
+    phone.close().await;
+    server.shutdown().await;
+}
+
 /// Opt-in live relay round-trip verification:
 /// `ANTERM_TEST_RELAY_URL="https://relay.example.com?quic_port=40810" cargo test -p anterm-gateway live_relay_pairing_and_connect -- --ignored --nocapture`
 #[tokio::test]

@@ -459,11 +459,10 @@ impl GatewayControlClient {
                 anyhow::bail!("control stream dropped before reply")
             }
             Err(_) => {
+                // A single slow RPC (e.g. large-repo git diff or file search) must not
+                // tear down the shared multiplexed control stream; late replies for the
+                // removed `req_id` are cleanly ignored by `read_loop`.
                 self.pending.lock().await.remove(&req_id);
-                self.closed.store(true, Ordering::Release);
-                if let Some(handle) = self.io_task.lock().await.take() {
-                    handle.abort();
-                }
                 anyhow::bail!("control request timed out")
             }
         }

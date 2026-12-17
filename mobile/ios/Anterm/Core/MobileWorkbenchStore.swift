@@ -356,13 +356,29 @@ final class MobileWorkbenchStore: ObservableObject {
         workspaceEventTask = nil
     }
 
-    /// Called whenever iOS returns the app to `.active` (app switch or unlock).
-    /// iOS suspends background UDP sockets, so after >12s away (or if a fast probe
-    /// fails), we tear down the stale endpoint and seamlessly reconnect + reattach
-    /// any open pane using `resumeOffset`.
+    /// Called whenever iOS returns the app to `.active` (app switch, unlock, or
+    /// dismissing a system overlay). Brief `.inactive -> .active` transitions
+    /// (Control Center, Notification Center, PhotosPicker) never enter `.background`,
+    /// so we leave healthy live connections untouched. For real background resumes,
+    /// probe quickly up to 45s away before tearing down and reconnecting.
     func handleReturnToForeground() async {
-        guard let host = activeHost else { return }
-        let awaySeconds = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        guard let host = activeHost, !isConnecting else { return }
+
+        guard let bgAt = backgroundedAt else {
+            // Brief `.inactive -> .active` transition without entering `.background`.
+            // Only intervene if the session is actually disconnected (e.g. user pulled
+            // down Control Center to toggle Wi-Fi back on).
+            if hostSession == nil || !isConnected {
+                if let existing = reconnectTask {
+                    await existing.value
+                } else {
+                    await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
+                }
+            }
+            return
+        }
+
+        let awaySeconds = Date().timeIntervalSince(bgAt)
         backgroundedAt = nil
 
         if let existing = reconnectTask {
@@ -370,7 +386,7 @@ final class MobileWorkbenchStore: ObservableObject {
             return
         }
 
-        if awaySeconds >= 12 || hostSession == nil {
+        if awaySeconds >= 45 || hostSession == nil {
             await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
             return
         }
@@ -381,10 +397,11 @@ final class MobileWorkbenchStore: ObservableObject {
         }
 
         let alive = await Task.detached(priority: .userInitiated) {
-            session.probeAlive(timeoutMs: 2000)
+            session.probeAlive(timeoutMs: 1500)
         }.value
 
-        guard activeHost?.hostNodeId == host.hostNodeId else { return }
+        guard activeHost?.hostNodeId == host.hostNodeId,
+              self.hostSession === session else { return }
 
         if !alive {
             await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
@@ -505,9 +522,11 @@ final class MobileWorkbenchStore: ObservableObject {
             let snap = try await Task.detached(priority: .userInitiated) {
                 try hostSession.fetchWorkspace()
             }.value
+            guard self.hostSession === hostSession else { return }
             applyWorkspaceSnapshot(snap)
             isConnected = true
         } catch {
+            guard self.hostSession === hostSession else { return }
             if !hostSession.isConnected() && activeHost != nil {
                 await reconnectActiveHost(reason: "Connection lost — reconnecting...")
             } else {
@@ -667,6 +686,7 @@ final class MobileWorkbenchStore: ObservableObject {
             }
             startPollingLoop()
         } catch {
+            guard self.hostSession === hostSession, self.activePane?.id == pane.id else { return }
             if !hostSession.isConnected() && activeHost != nil && !isReconnecting {
                 await reconnectActiveHost(reason: "Connection lost — reconnecting...")
             } else {
@@ -722,7 +742,9 @@ final class MobileWorkbenchStore: ObservableObject {
             let bytes = paneSession.packMetalFrame()
             guard !bytes.isEmpty else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.renderLayer == .metal else { return }
+                guard let self,
+                      self.paneSession === paneSession,
+                      self.renderLayer == .metal else { return }
                 self.metalFrameBytes = Data(bytes)
             }
         }
@@ -864,7 +886,9 @@ final class MobileWorkbenchStore: ObservableObject {
                 let ev = await Task.detached(priority: .utility) {
                     hostSession.pollWorkspaceEvent(timeoutMs: 1500)
                 }.value
-                guard let self, !Task.isCancelled else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.hostSession === hostSession else { return }
                 if let ev {
                     if ev.kind == .disconnected {
                         await self.reconnectActiveHost(reason: "Connection lost — reconnecting...")
@@ -896,6 +920,7 @@ final class MobileWorkbenchStore: ObservableObject {
                     let batch = await Task.detached(priority: .utility) {
                         transcript.pollBatch(timeoutMs: 60)
                     }.value
+                    guard !Task.isCancelled, self.transcriptSession === transcript else { return }
                     if let batch {
                         if batch.reset {
                             self.transcriptEntries = batch.entries
@@ -904,9 +929,13 @@ final class MobileWorkbenchStore: ObservableObject {
                         }
                     }
                 }
+                guard !Task.isCancelled else { return }
                 if let pane {
+                    // Exit immediately if the user closed/switched away from this pane;
+                    // never treat a user-initiated closeActivePane() as a dropped P2P link.
+                    guard self.paneSession === pane, let currentPane = self.activePane else { return }
                     if !pane.isAlive() {
-                        if let host = self.hostSession, host.isConnected(), let currentPane = self.activePane {
+                        if let host = self.hostSession, host.isConnected() {
                             await self.openPane(currentPane, preserveLayer: true)
                         } else if self.activeHost != nil {
                             await self.reconnectActiveHost(reason: "Session interrupted — reconnecting...")
@@ -920,6 +949,7 @@ final class MobileWorkbenchStore: ObservableObject {
                         let bytes = await Task.detached(priority: .userInitiated) {
                             pane.packMetalFrame()
                         }.value
+                        guard !Task.isCancelled, self.paneSession === pane else { return }
                         if !bytes.isEmpty {
                             self.metalFrameBytes = Data(bytes)
                             lastMetalRevision = revision
@@ -930,6 +960,7 @@ final class MobileWorkbenchStore: ObservableObject {
                         let lines = await Task.detached(priority: .utility) {
                             pane.reflowLines(targetCols: 0, maxLines: 500)
                         }.value
+                        guard !Task.isCancelled, self.paneSession === pane else { return }
                         self.reflowLines = lines
                         self.reflowRevision = revision
                         lastReflowRevision = revision
