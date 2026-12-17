@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-17
+
+### Added
+
+- **iOS Reflow file viewer & Markdown preview**: upgraded `FileBrowserSheet` to default code and text previews to line-numbered `LazyVStack` soft-wrapping (`Reflow`) with a continuous gutter divider, instant switching between `Reflow`, `Raw` horizontal scroll, and native `MarkdownContentView` preview for `.md`/`.markdown`/`.mdx` files, plus line-number toggle and 1-tap full-file Copy.
+- **iOS fullscreen viewport & touch gestures**: maximized landscape terminal viewport by defaulting landscape to immersive fullscreen with compact chrome, unified portrait fullscreen toggle and floating action dock, defaulted `ActivePaneView` to `Reflow` mode, switched `MetalTerminalView` to single-finger scrolling/panning, and re-enabled native portrait left-edge swipe-back even when the navigation bar is hidden.
+
+### Changed
+
+- **iOS workbench visual craft & hierarchy**: unified connected `WorkbenchView` sections (`Agents`, `On Desktop`, `Workspaces`) with the launch screen's floating card craft, accent-tinted icons, bold Title Case section headers, clean two-line subtitles (removing raw paths and duplicate inline tags), on-demand expandable disambiguated pane chips, ephemeral port filtering (`>= 49152`), and a single deduplicated QR pairing entry across all states.
+
+### Fixed
+
+- **iOS spurious P2P reconnects & gateway control timeout resilience**: fixed a cancellation race in `MobileWorkbenchStore.startPollingLoop` where swiping back from a pane tore down a healthy P2P QUIC link; prevented single slow RPC timeouts in `GatewayControlClient` from aborting the shared multiplexed control stream; skipped unnecessary reconnect probes on brief `.inactive -> .active` system overlay transitions (Control Center, Notification Center, PhotosPicker) while probing before reconnecting on `< 45s` background resumes; debounced `@file` mention searches (`180ms`); and updated `rustix` (`1.1.4 -> 1.1.6`) to restore `aarch64-apple-ios` cross-compilation with `libc 0.2.191`.
+
 ## [0.6.0] - 2026-12-16
 
 ### Changed
@@ -97,7 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/netkn001/anterm/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/netkn001/anterm/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/netkn001/anterm/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/netkn001/anterm/compare/v0.4.0...v0.5.0
