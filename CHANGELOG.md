@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-23
+
+### Added
+
+- **In-app file URI & OSC 8 link routing**: classify `file://` URIs (both OSC 8 hyperlinks and plain-text URLs with percent-decoded spaces/CJK, hostname verification, Windows/WSL paths, and `#L`/`?line=`/`:line:col` locations) plus editor deep-links (`vscode://file/...`, `cursor://file/...`, `zed://file/...`, `windsurf://file/...`) as in-app file targets opening in the docked right document column instead of external apps, while keeping web URLs in the default browser; added `⌥ + ⌘/Ctrl + Click` external-app escape hatch and a quiet terminal canvas hover destination pill.
+- **Built-in GPU image & SVG viewer**: open `PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `ICO`, `TIFF` (up to 32 MB, local and remote hosts) and `SVG` directly inside the docked document column with `Fit`/`100%` and keyboard/status-bar zoom controls, dimensions and file-size readouts, live disk-change reload, SVG preview/source toggle, and a status-bar `Open in Browser` action for local HTML files; non-image binary files continue to hand off safely to the OS default app.
+- **Transient Preview Tabs & Markdown preview link routing**: file links opened from terminal output or Markdown previews reuse a single italicized preview tab until edited, double-clicked, pinned (`Keep Open`), or split; `TextView::markdown` now intercepts link clicks to open relative paths and `file://` targets inside anterm (and reveal linked directories in the file tree) while routing web URLs to the default browser.
+
 ## [0.6.1] - 2026-12-17
 
 ### Added
@@ -112,7 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/netkn001/anterm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/netkn001/anterm/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/netkn001/anterm/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/netkn001/anterm/compare/v0.5.0...v0.5.1
