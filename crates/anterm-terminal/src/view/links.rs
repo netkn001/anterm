@@ -46,6 +46,9 @@ pub(crate) struct HoveredLink {
     /// the kind of small lie that teaches people to stop trusting the
     /// underline.
     pub armed: bool,
+    /// Resolved link destination, surfaced in the quiet hover hint bar so the
+    /// user always knows where a link (especially an OSC 8 link) opens.
+    pub target: LinkTarget,
 }
 
 enum LoopbackOpen {
@@ -222,6 +225,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.open_link_at_with_options(col, row, false, window, cx)
+    }
+
+    /// Follow the link under `(col, row)`. When `force_system` is true (e.g.
+    /// `Alt` + secondary click), a local file link bypasses the built-in editor
+    /// and opens with the OS default application directly.
+    pub fn open_link_at_with_options(
+        &mut self,
+        col: usize,
+        row: usize,
+        force_system: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !cx.global::<Config>().link_url {
             return false;
         }
@@ -236,7 +253,15 @@ impl TerminalView {
                     is_dir,
                 },
                 ..,
-            ) => self.open_file_link(path, line, column, is_dir, window, cx),
+            ) => self.open_file_link_with_options(
+                path,
+                line,
+                column,
+                is_dir,
+                force_system,
+                window,
+                cx,
+            ),
             LinkAt::Unresolved { candidate, pending } => {
                 return self.report_unresolved_link(&candidate, pending, window, cx);
             }
@@ -340,8 +365,26 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_link_with_options(path, line, column, is_dir, false, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_file_link_with_options(
+        &mut self,
+        path: std::path::PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+        is_dir: bool,
+        force_system: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cfg = cx.global::<Config>();
-        let mode = cfg.file_open_mode();
+        let mode = if force_system {
+            LinkFileOpen::System
+        } else {
+            cfg.file_open_mode()
+        };
         let command = cfg.link_file_command.clone();
         // A path that was just resolved on another machine means nothing to a
         // local opener: `open` and a user's `code --goto` would both be handed
@@ -602,9 +645,123 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<HoveredLink> {
         match self.resolve_link_inner(col, row, true, include_loopback, true, cx) {
-            LinkAt::Found(_, runs) => Some(HoveredLink { runs, armed }),
+            LinkAt::Found(target, runs) => Some(HoveredLink {
+                runs,
+                armed,
+                target,
+            }),
             LinkAt::Unresolved { .. } | LinkAt::None => None,
         }
+    }
+
+    /// Quiet destination pill rendered inside `TerminalCanvas` while a link is
+    /// hovered, clarifying both the resolved target (important for OSC 8 links)
+    /// and whether it opens inside anterm or in the default browser.
+    pub(super) fn render_link_hover_hint(&self, cx: &gpui::App) -> Option<gpui::AnyElement> {
+        use gpui_kit::component::h_flex;
+
+        let link = self.links.hovered_link.as_ref()?;
+        let cfg = cx.global::<Config>();
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl"
+        };
+        let (destination, action_key) = match &link.target {
+            LinkTarget::Url(url) => (url.clone(), L10nKey::LinkHintOpenInBrowser),
+            LinkTarget::File {
+                path,
+                line,
+                column,
+                is_dir,
+            } => {
+                let display = self.format_link_hint_path(path, cx);
+                let mut label = display;
+                if let Some(l) = line {
+                    label.push(':');
+                    label.push_str(&l.to_string());
+                    if let Some(c) = column {
+                        label.push(':');
+                        label.push_str(&c.to_string());
+                    }
+                }
+                let key = if *is_dir {
+                    L10nKey::LinkHintOpenInTree
+                } else if self.session.host_id.is_local()
+                    && cfg.file_open_mode() == LinkFileOpen::System
+                {
+                    L10nKey::LinkHintOpenWithDefaultApp
+                } else {
+                    L10nKey::LinkHintOpenInEditor
+                };
+                (label, key)
+            }
+        };
+
+        let action_hint = t_fmt(action_key, &[("modifier", modifier)]);
+        let near_bottom = self
+            .render
+            .cell_geom
+            .zip(self.links.last_hover_cell)
+            .is_some_and(|(geom, (_, row))| row + 3 >= geom.rows);
+
+        let theme = cx.theme();
+        let pill = h_flex()
+            .max_w(px(540.))
+            .gap_2()
+            .items_center()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_sm()
+            .text_xs()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.popover_foreground)
+                    .child(destination),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(theme.muted_foreground)
+                    .child(action_hint),
+            );
+
+        let anchor = div().absolute().left_2().right_2().flex();
+        let anchor = if near_bottom {
+            anchor.top_2()
+        } else {
+            anchor.bottom_2()
+        };
+        Some(anchor.child(pill.max_w_full()).into_any_element())
+    }
+
+    fn format_link_hint_path(&self, path: &std::path::Path, cx: &gpui::App) -> String {
+        if let Some(cwd) = self.effective_host_cwd()
+            && let Ok(rel) = path.strip_prefix(&cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.display().to_string();
+        }
+        if let Some(home) = self.display_home(cx)
+            && let Ok(rel) = path.strip_prefix(&home)
+        {
+            if rel.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rel.display());
+        }
+        path.display().to_string()
     }
 
     pub(super) fn resolve_link_at(
@@ -630,22 +787,82 @@ impl TerminalView {
         let Some(line) = self.link_line_at(col, row, nonblocking) else {
             return LinkAt::None;
         };
+
+        let files = include_files && self.cwd_is_on_host();
+        let local = self.session.host_id.is_local();
+        let style = self.link_path_style();
+        let uri_policy = match (files, local) {
+            (false, _) => crate::search::FileUriHostPolicy::Unavailable,
+            (true, true) => crate::search::FileUriHostPolicy::Local {
+                local_hostname: crate::search::local_hostname(),
+            },
+            (true, false) => crate::search::FileUriHostPolicy::Remote,
+        };
+        let intercept_editor_links =
+            !local || cx.global::<Config>().file_open_mode() == LinkFileOpen::Internal;
+
+        self.links.link_probes.retarget(self.session.host_id);
+        let mut pending = false;
+
         let (text, points, click_idx) = match line {
             GridLink::Hyperlink(uri, runs) => {
-                return LinkAt::Found(LinkTarget::Url(uri), runs);
+                match crate::search::classify_uri(&uri, style, uri_policy, intercept_editor_links) {
+                    crate::search::UriClassification::ExternalUrl => {
+                        return LinkAt::Found(LinkTarget::Url(uri), runs);
+                    }
+                    crate::search::UriClassification::UnreachableFile => {
+                        return LinkAt::None;
+                    }
+                    crate::search::UriClassification::File(parsed) => {
+                        let require_file = parsed.line.is_some();
+                        let answer = {
+                            let probes = &mut self.links.link_probes;
+                            let a = match (local, nonblocking) {
+                                (true, true) => probes.probe_local_cached(&parsed.path, require_file),
+                                (true, false) => crate::search::local_probe(&parsed.path, require_file),
+                                (false, _) => probes.probe(&parsed.path, require_file),
+                            };
+                            pending |= matches!(a, crate::search::Probe::Unknown);
+                            a
+                        };
+                        self.flush_link_probes(cx);
+                        return match answer {
+                            crate::search::Probe::Hit { is_dir } => LinkAt::Found(
+                                LinkTarget::File {
+                                    path: parsed.path,
+                                    line: (!is_dir).then_some(parsed.line).flatten(),
+                                    column: (!is_dir).then_some(parsed.column).flatten(),
+                                    is_dir,
+                                },
+                                runs,
+                            ),
+                            crate::search::Probe::Miss | crate::search::Probe::Unknown => {
+                                LinkAt::Unresolved {
+                                    candidate: crate::search::FileCandidate {
+                                        start: 0,
+                                        end: 0,
+                                        path: parsed.path.to_string_lossy().into_owned(),
+                                        line: parsed.line,
+                                        column: parsed.column,
+                                    },
+                                    pending,
+                                }
+                            }
+                        };
+                    }
+                }
             }
             GridLink::Text(text, points, click_idx) => (text, points, click_idx),
         };
 
-        let files = include_files && self.cwd_is_on_host();
         let roots = match files {
             true => self.link_roots(cx),
-            false => crate::search::LinkRoots::default(),
+            false => crate::search::LinkRoots {
+                style,
+                ..Default::default()
+            },
         };
-        let local = self.session.host_id.is_local();
-        self.links.link_probes.retarget(self.session.host_id);
         let probes = &mut self.links.link_probes;
-        let mut pending = false;
         let mut probe = |path: &std::path::Path, require_file: bool| {
             let answer = match (local, nonblocking) {
                 (true, true) => probes.probe_local_cached(path, require_file),
@@ -655,7 +872,15 @@ impl TerminalView {
             pending |= matches!(answer, crate::search::Probe::Unknown);
             answer
         };
-        let link = crate::search::link_at(&text, click_idx, &roots, files, &mut probe);
+        let link = crate::search::link_at_with_uri_policy(
+            &text,
+            click_idx,
+            &roots,
+            files,
+            uri_policy,
+            intercept_editor_links,
+            &mut probe,
+        );
         self.flush_link_probes(cx);
 
         let link = link.or_else(|| {
@@ -683,7 +908,15 @@ impl TerminalView {
                 LinkAt::Found(link.target, runs)
             }
             None => match files
-                .then(|| crate::search::unresolved_candidate(&text, click_idx, roots.style))
+                .then(|| {
+                    crate::search::unresolved_candidate_with_uri(
+                        &text,
+                        click_idx,
+                        roots.style,
+                        uri_policy,
+                        intercept_editor_links,
+                    )
+                })
                 .flatten()
             {
                 Some(candidate) => LinkAt::Unresolved { candidate, pending },

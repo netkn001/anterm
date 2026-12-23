@@ -57,7 +57,7 @@ impl CodeEditorWorkspace {
 
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.active_buffer() {
-            if f.preview {
+            if f.preview || f.is_image_only() {
                 self.editor.empty_focus.focus(window, cx);
             } else {
                 f.input.update(cx, |input, cx| input.focus(window, cx));
@@ -99,12 +99,15 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        if f.language() != "markdown" {
+        if !f.supports_preview() {
             return;
         }
+        let is_markdown = f.language() == "markdown";
         f.preview = !f.preview;
         let preview = f.preview;
-        self.update_config(cx, |cfg| cfg.editor_markdown_preview = preview);
+        if is_markdown {
+            self.update_config(cx, |cfg| cfg.editor_markdown_preview = preview);
+        }
         cx.notify();
     }
 
@@ -121,6 +124,9 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
+        if f.is_image_only() {
+            return;
+        }
         f.wrap = !f.wrap;
         let wrap = f.wrap;
         f.input.clone().update(cx, |st, cx| {
@@ -140,6 +146,9 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
+        if f.is_image_only() {
+            return;
+        }
         f.format.line_ending = match f.format.line_ending {
             LineEnding::Lf => LineEnding::CrLf,
             LineEnding::CrLf => LineEnding::Lf,
@@ -160,7 +169,11 @@ impl CodeEditorWorkspace {
         if !self.code_panel_visible() {
             return false;
         }
-        let Some(input) = self.active_buffer().map(|f| f.input.clone()) else {
+        let Some(input) = self
+            .active_buffer()
+            .filter(|f| !f.is_image_only())
+            .map(|f| f.input.clone())
+        else {
             return false;
         };
         let handle = input.read(cx).focus_handle(cx);
@@ -387,7 +400,9 @@ impl CodeEditorWorkspace {
     }
 
     pub fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.code_panel_visible() || self.active_buffer().is_none() {
+        if !self.code_panel_visible()
+            || self.active_buffer().is_none_or(super::OpenFile::is_image_only)
+        {
             return;
         }
         if let Some(f) = self.tab_code().and_then(TabCode::active_id)

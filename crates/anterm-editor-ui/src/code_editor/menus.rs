@@ -215,6 +215,35 @@ impl CodeEditorWorkspace {
         this.editor_file_menu_items(menu, id, app, cx)
     }
 
+    /// Right-click in the image viewer: attach to agent plus standard file actions.
+    pub(super) fn editor_image_menu(
+        menu: PopupMenu,
+        app: &gpui::WeakEntity<Self>,
+        id: BufferId,
+        cx: &gpui::App,
+    ) -> PopupMenu {
+        let Some(this) = app.upgrade() else {
+            return menu;
+        };
+        let this = this.read(cx);
+        let Some(f) = this.buffer(id) else {
+            return menu;
+        };
+        let mut menu = menu.min_w(px(220.));
+        if f.untitled.is_none() {
+            menu = menu.item(
+                PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
+                    let app = app.clone();
+                    let path = f.path.clone();
+                    move |_, _window, cx| {
+                        let _ = app.update(cx, |this, cx| this.attach_path_to_agent(&path, "", cx));
+                    }
+                }),
+            );
+        }
+        this.editor_file_menu_items(menu, id, app, cx)
+    }
+
     /// Right-click on a file in the header's strip.
     pub(super) fn editor_tab_menu(
         menu: PopupMenu,
@@ -226,12 +255,14 @@ impl CodeEditorWorkspace {
             return menu;
         };
         let this = this.read(cx);
-        let Some(files) = this.tab_code().map(|c| c.files.clone()) else {
+        let Some(code) = this.tab_code() else {
             return menu;
         };
+        let files = code.files.clone();
         let Some(&id) = files.get(pos) else {
             return menu;
         };
+        let is_preview = code.is_preview(id);
         let others: Vec<BufferId> = files.iter().copied().filter(|f| *f != id).collect();
         let right = files[pos + 1..].to_vec();
         let close = |label: L10nKey, ids: Vec<BufferId>| {
@@ -243,8 +274,18 @@ impl CodeEditorWorkspace {
                     let _ = app.update(cx, |this, cx| this.editor_close_buffers(ids, window, cx));
                 })
         };
+        let mut menu = menu.min_w(px(220.));
+        if is_preview {
+            menu = menu
+                .item(PopupMenuItem::new(t(L10nKey::EditorKeepOpen)).on_click({
+                    let app = app.clone();
+                    move |_, _window, cx| {
+                        let _ = app.update(cx, |this, cx| this.editor_pin_buffer(id, cx));
+                    }
+                }))
+                .separator();
+        }
         let menu = menu
-            .min_w(px(220.))
             .item(
                 PopupMenuItem::new(t(L10nKey::TabContextCloseTab)).on_click({
                     let app = app.clone();
@@ -386,7 +427,10 @@ impl CodeEditorWorkspace {
         for code in self.tabs.values_mut().filter_map(|t| t.code.as_deref_mut()) {
             code.forget_everywhere(id);
         }
-        self.editor.buffers.retain(|b| b.id() != id);
+        if let Some(pos) = self.editor.buffers.iter().position(|b| b.id() == id) {
+            let removed = self.editor.buffers.remove(pos);
+            Self::release_image_asset(removed.image, cx);
+        }
         self.editor.nav.forget_buffer(id);
         if matches!(
             self.editor.bar.as_ref().map(|b| &b.kind),

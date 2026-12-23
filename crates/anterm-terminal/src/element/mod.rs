@@ -791,7 +791,7 @@ impl TerminalElement {
                 let link_modifier = anterm_ui_kit::platform::is_secondary(mods) || v.link_modifier_down();
                 if link_modifier
                     && button == MouseButton::Left
-                    && v.open_link_at(col, row, window, cx)
+                    && v.open_link_at_with_options(col, row, mods.alt, window, cx)
                 {
                     return;
                 }

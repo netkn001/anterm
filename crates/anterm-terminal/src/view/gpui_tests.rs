@@ -1061,6 +1061,95 @@ fn a_relative_path_links_against_the_panes_own_directory(cx: &mut TestAppContext
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// OSC 8 `file://` hyperlinks (emitted by coding agents, `rg --hyperlink-format`,
+/// `ls --hyperlink`, etc.) must resolve as in-app file targets instead of being
+/// handed off to the OS via `cx.open_url`, while `https://` links remain URLs.
+#[gpui::test]
+fn osc8_file_hyperlinks_route_to_internal_editor_and_menu(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("anterm-osc8-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("plan doc.md");
+    std::fs::write(&file, b"# plan\nline 2\n").expect("write file");
+    let file_url = url::Url::from_file_path(&file).expect("file URL");
+    let file_uri = format!("{file_url}#L2C3");
+
+    let (window, mut daemon) = harness(cx);
+    let opened: std::rc::Rc<std::cell::RefCell<Vec<(std::path::PathBuf, Option<u32>, Option<u32>, bool)>>> =
+        Default::default();
+    let opened_sub = opened.clone();
+    window
+        .update(cx, |view, _, cx| {
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_, _, ev: &OpenFileRequested, _| {
+                opened_sub
+                    .borrow_mut()
+                    .push((ev.path.clone(), ev.line, ev.column, ev.is_dir));
+            })
+            .detach();
+            view.set_grid_size(80, 6, px(8.), px(17.), 1., cx);
+        })
+        .unwrap();
+
+    DaemonMsg::Cwd(dir.clone()).encode(&mut daemon).unwrap();
+    let payload = format!(
+        "\x1b]8;;{file_uri}\x1b\\plan\x1b]8;;\x1b\\ \
+         \x1b]8;;https://example.com\x1b\\web\x1b]8;;\x1b\\ \
+         \x1b]8;;file://other-host.invalid/etc/hosts\x1b\\foreign\x1b]8;;\x1b\\\r\n"
+    );
+    DaemonMsg::Output(payload.into_bytes())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |view, _, _| {
+                view.cwd().is_some()
+                    && view.terminal.term.lock().grid()[Line(0)][Column(10)].c == 'f'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, window, cx| {
+            // 1. OSC 8 `file://` resolves as `LinkTarget::File` with decoded path & line/col.
+            assert!(view.hover_link_at(1, 0, true, cx));
+            assert_eq!(
+                view.links.hovered_link.as_ref().map(|l| &l.target),
+                Some(&crate::search::LinkTarget::File {
+                    path: file.clone(),
+                    line: Some(2),
+                    column: Some(3),
+                    is_dir: false,
+                })
+            );
+            view.record_menu_link(1, 0, cx);
+            assert_eq!(view.menu_link_path(), Some(file.as_path()));
+            assert!(view.open_link_at(1, 0, window, cx));
+
+            // 2. OSC 8 `https://` stays `LinkTarget::Url`.
+            assert!(view.hover_link_at(6, 0, true, cx));
+            assert_eq!(
+                view.links.hovered_link.as_ref().map(|l| &l.target),
+                Some(&crate::search::LinkTarget::Url(
+                    "https://example.com".to_string()
+                ))
+            );
+
+            // 3. Foreign-host `file://` does not arm or open locally.
+            assert!(!view.hover_link_at(11, 0, true, cx));
+        })
+        .unwrap();
+
+    let events = opened.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0], (file.clone(), Some(2), Some(3), false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn seed_history(view: &mut TerminalView, entries: &[&str], cx: &mut Context<TerminalView>) {
     let mut snap = crate::prompt::history::ScopeSnapshot::new();
     snap.entries = entries.iter().map(|s| s.to_string()).collect();
@@ -1296,6 +1385,7 @@ fn a_resize_forgets_the_hovered_cell(cx: &mut TestAppContext) {
                     Point::new(Line(23), Column(3)),
                 )],
                 armed: true,
+                target: crate::search::LinkTarget::Url("https://example.com".into()),
             });
             view.set_grid_size(80, 24, px(8.), px(17.), 1., cx);
             assert_eq!(view.links.last_hover_cell, Some((0, 23)));

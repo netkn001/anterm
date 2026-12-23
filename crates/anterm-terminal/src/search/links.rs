@@ -305,6 +305,7 @@ impl LinkRoots {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn link_at(
     text: &str,
     col: usize,
@@ -312,12 +313,55 @@ pub(crate) fn link_at(
     include_files: bool,
     probe: &mut dyn FnMut(&Path, bool) -> Probe,
 ) -> Option<LinkMatch> {
+    let policy = match (include_files, roots.local_home) {
+        (false, _) => super::uri::FileUriHostPolicy::Unavailable,
+        (true, true) => super::uri::FileUriHostPolicy::Local {
+            local_hostname: super::uri::local_hostname(),
+        },
+        (true, false) => super::uri::FileUriHostPolicy::Remote,
+    };
+    link_at_with_uri_policy(text, col, roots, include_files, policy, true, probe)
+}
+
+pub(crate) fn link_at_with_uri_policy(
+    text: &str,
+    col: usize,
+    roots: &LinkRoots,
+    include_files: bool,
+    uri_policy: super::uri::FileUriHostPolicy<'_>,
+    intercept_editor_links: bool,
+    probe: &mut dyn FnMut(&Path, bool) -> Probe,
+) -> Option<LinkMatch> {
     if let Some((start, end, url)) = url_span_at(text, col) {
-        return Some(LinkMatch {
-            start,
-            end,
-            target: LinkTarget::Url(url),
-        });
+        match super::uri::classify_uri(&url, roots.style, uri_policy, intercept_editor_links) {
+            super::uri::UriClassification::ExternalUrl => {
+                return Some(LinkMatch {
+                    start,
+                    end,
+                    target: LinkTarget::Url(url),
+                });
+            }
+            super::uri::UriClassification::File(parsed) => {
+                if !include_files {
+                    return None;
+                }
+                let require_file = parsed.line.is_some();
+                if let Probe::Hit { is_dir } = probe(&parsed.path, require_file) {
+                    return Some(LinkMatch {
+                        start,
+                        end,
+                        target: LinkTarget::File {
+                            path: parsed.path,
+                            line: (!is_dir).then_some(parsed.line).flatten(),
+                            column: (!is_dir).then_some(parsed.column).flatten(),
+                            is_dir,
+                        },
+                    });
+                }
+                return None;
+            }
+            super::uri::UriClassification::UnreachableFile => return None,
+        }
     }
     if !include_files {
         return None;
@@ -569,11 +613,44 @@ fn quoted_candidates_at(text: &str, col: usize) -> Vec<FileCandidate> {
 /// pointing at rather than the `--flag=` or `label:` wrapped around it. A
 /// token that is not written like a path at all still comes back, so the
 /// caller can decide to say nothing at all about it.
+#[cfg(test)]
 pub(crate) fn unresolved_candidate(
     text: &str,
     col: usize,
     style: PathStyle,
 ) -> Option<FileCandidate> {
+    unresolved_candidate_with_uri(
+        text,
+        col,
+        style,
+        super::uri::FileUriHostPolicy::Local {
+            local_hostname: super::uri::local_hostname(),
+        },
+        true,
+    )
+}
+
+pub(crate) fn unresolved_candidate_with_uri(
+    text: &str,
+    col: usize,
+    style: PathStyle,
+    uri_policy: super::uri::FileUriHostPolicy<'_>,
+    intercept_editor_links: bool,
+) -> Option<FileCandidate> {
+    if let Some((start, end, url)) = url_span_at(text, col) {
+        if let super::uri::UriClassification::File(parsed) =
+            super::uri::classify_uri(&url, style, uri_policy, intercept_editor_links)
+        {
+            return Some(FileCandidate {
+                start,
+                end,
+                path: parsed.path.to_string_lossy().into_owned(),
+                line: parsed.line,
+                column: parsed.column,
+            });
+        }
+        return None;
+    }
     let candidates = file_candidates_at(text, col);
     candidates
         .iter()
@@ -735,7 +812,17 @@ pub(crate) fn url_span_at(text: &str, col: usize) -> Option<(usize, usize, Strin
     let mut token: String = chars[start..=end].iter().collect();
     trim_trailing_punct(&mut token);
 
-    const SCHEMES: [&str; 4] = ["https://", "http://", "file://", "ftp://"];
+    const SCHEMES: [&str; 9] = [
+        "https://",
+        "http://",
+        "file://",
+        "ftp://",
+        "vscode://",
+        "vscode-insiders://",
+        "cursor://",
+        "zed://",
+        "windsurf://",
+    ];
     if let Some(off) = SCHEMES.iter().filter_map(|s| token.find(s)).min() {
         start += token[..off].chars().count();
         token.drain(..off);

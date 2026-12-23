@@ -467,7 +467,7 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer(id) else {
             return;
         };
-        if f.untitled.is_some() || f.gutter.fetching {
+        if f.untitled.is_some() || f.is_image_only() || f.gutter.fetching {
             return;
         }
         let host = f.host.clone();

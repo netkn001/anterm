@@ -17,7 +17,9 @@ mod buffers;
 mod commands;
 mod gutter;
 mod helix;
+mod image_viewer;
 mod io;
+mod md_links;
 mod menus;
 mod nav;
 pub mod outline;
@@ -128,6 +130,8 @@ pub struct OpenFile {
     /// Cached Markdown source string for the preview pane, invalidated on edit
     /// so scrolling/focus/cursor redraws never copy the whole buffer.
     pub(super) preview_markdown: std::cell::RefCell<Option<SharedString>>,
+    /// Built-in image/SVG viewer payload, present for raster images and SVGs.
+    pub(super) image: Option<image_viewer::ImageBuffer>,
     /// Git change markers — see `gutter`.
     pub(super) gutter: gutter::BufferGutter,
     /// Per-buffer Helix modal state (`NOR`, `INS`, `SEL`, minor mode, counts, registers).
@@ -170,20 +174,38 @@ impl OpenFile {
         self.preview_markdown.borrow_mut().take();
     }
 
+    pub(super) fn is_svg(&self) -> bool {
+        self.untitled.is_none() && image_viewer::is_svg_path(&self.path)
+    }
+
+    pub(super) fn is_image_only(&self) -> bool {
+        self.image.is_some() && !self.is_svg()
+    }
+
+    pub(super) fn shows_image(&self) -> bool {
+        self.image.is_some() && (self.is_image_only() || self.preview)
+    }
+
+    pub(super) fn supports_preview(&self) -> bool {
+        self.language() == "markdown" || self.is_svg()
+    }
+
     pub(super) fn language(&self) -> &'static str {
-        if self.untitled.is_some() {
+        if self.untitled.is_some() || self.is_image_only() {
             return "text";
         }
         language_for_path(&self.path)
     }
 
     pub(super) fn local(&self) -> Option<LocalFile> {
-        (self.untitled.is_none() && self.host.id().is_local()).then(|| LocalFile {
-            id: self.id(),
-            input: self.input.clone(),
-            path: self.path.clone(),
-            language: self.language(),
-            indent: self.indent,
+        (self.untitled.is_none() && !self.is_image_only() && self.host.id().is_local()).then(|| {
+            LocalFile {
+                id: self.id(),
+                input: self.input.clone(),
+                path: self.path.clone(),
+                language: self.language(),
+                indent: self.indent,
+            }
         })
     }
 }
@@ -211,6 +233,11 @@ pub struct TabCode {
     /// what decides which files keep a place in the header's strip when
     /// it cannot hold them all (see `strip`).
     pub recent: Vec<BufferId>,
+    /// Single transient preview slot in the focused group (VS Code style):
+    /// opening another file link replaces this slot in-place rather than
+    /// accumulating tabs. Editing, double-clicking the tab, pinning, or
+    /// splitting promotes it to a permanent tab.
+    pub preview_tab: Option<BufferId>,
 }
 
 impl TabCode {
@@ -221,6 +248,7 @@ impl TabCode {
             active: 0,
             split: None,
             recent: Vec::new(),
+            preview_tab: None,
         }
     }
 
@@ -228,12 +256,29 @@ impl TabCode {
         self.files.get(self.active).copied()
     }
 
+    pub fn is_preview(&self, id: BufferId) -> bool {
+        self.preview_tab == Some(id)
+    }
+
+    /// Promote `id` out of the transient preview slot into a permanent tab.
+    pub fn pin_preview(&mut self, id: BufferId) -> bool {
+        if self.preview_tab == Some(id) {
+            self.preview_tab = None;
+            return true;
+        }
+        false
+    }
+
     /// Adds a buffer just right of the one in front, the way a browser opens
     /// a tab, and brings it forward. One the tab already shows only comes
-    /// forward — it keeps its place in the strip.
+    /// forward — it keeps its place in the strip and is promoted if it was
+    /// previously a preview tab.
     pub(super) fn show(&mut self, id: BufferId) {
         if let Some(pos) = self.files.iter().position(|f| *f == id) {
             self.active = pos;
+            if self.preview_tab == Some(id) {
+                self.preview_tab = None;
+            }
             return;
         }
         let at = if self.files.is_empty() {
@@ -243,6 +288,33 @@ impl TabCode {
         };
         self.files.insert(at, id);
         self.active = at;
+    }
+
+    /// Brings `id` forward in the transient preview slot. If `id` is already
+    /// open in this group, activates it without demoting a permanent tab.
+    /// Otherwise replaces an existing clean preview tab in-place and returns
+    /// the displaced buffer id so the workspace can drop it if unreferenced.
+    pub(super) fn show_preview(
+        &mut self,
+        id: BufferId,
+        is_clean: impl Fn(BufferId) -> bool,
+    ) -> Option<BufferId> {
+        if let Some(pos) = self.files.iter().position(|f| *f == id) {
+            self.active = pos;
+            return None;
+        }
+        if let Some(old) = self.preview_tab
+            && is_clean(old)
+            && let Some(pos) = self.files.iter().position(|f| *f == old)
+        {
+            self.files[pos] = id;
+            self.active = pos;
+            self.preview_tab = Some(id);
+            return Some(old);
+        }
+        self.show(id);
+        self.preview_tab = Some(id);
+        None
     }
 
     /// Lists a buffer at the end of the strip without bringing it forward —
@@ -268,6 +340,9 @@ impl TabCode {
             return false;
         };
         self.files.remove(pos);
+        if self.preview_tab == Some(id) {
+            self.preview_tab = None;
+        }
         if self.active > pos || self.active >= self.files.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -441,7 +516,7 @@ pub fn language_for_path(path: &Path) -> &'static str {
         "json" | "jsonc" => "json",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
-        "html" | "htm" => "html",
+        "html" | "htm" | "svg" => "html",
         "css" => "css",
         "md" | "markdown" => "markdown",
         "sh" | "bash" | "zsh" => "bash",

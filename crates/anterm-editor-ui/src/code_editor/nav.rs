@@ -787,8 +787,9 @@ impl CodeEditorWorkspace {
             }
         };
         let file = (f.untitled.is_none()).then(|| f.path.clone());
-        // A rendered Markdown file keeps the path; its symbols are the source's.
+        // A rendered Markdown or image file keeps the path; its symbols are the source's.
         let supported = !f.preview
+            && !f.is_image_only()
             && f.untitled.is_none()
             && (self.editor.nav.provided.contains_key(&id) || outline::supports(f.language()));
         let chain: Vec<(SymbolKind, String)> = match supported {

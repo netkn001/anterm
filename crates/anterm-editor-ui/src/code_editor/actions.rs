@@ -3,8 +3,12 @@ use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, px, rems
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Editor, Input};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, h_flex, v_flex,
+};
 
+use super::image_viewer::{format_byte_size, format_label};
+use super::io::{open_in_browser, opens_in_browser};
 use super::{
     BarKind, BufferId, DiskConflict, OpenFile, TabCode, language_label, strip,
 };
@@ -151,11 +155,15 @@ impl CodeEditorWorkspace {
         let is_focused_slot = slot == self.tab_code().map_or(0, TabCode::focused_slot);
         match id.and_then(|id| self.buffer(id)) {
             None => self.render_editor_empty(cx).into_any_element(),
+            Some(f) if f.shows_image() => self.render_image_viewer(f, slot, is_focused_slot, cx),
             Some(f) if f.preview => {
                 use gpui_kit::base::ElementExt as _;
                 let markdown = f.preview_markdown(cx);
                 let scroll = f.preview_scroll.clone();
                 let minor = f.helix.minor.filter(|_| helix_on && is_focused_slot);
+                let host = f.host.clone();
+                let base_file = (f.untitled.is_none()).then(|| f.path.clone());
+                let app = cx.entity().downgrade();
                 // The bar's wrapper takes its height from `flex_1`, so it needs
                 // a column with a definite height to grow inside — hand it one
                 // rather than dropping it straight into the overlay, or the
@@ -186,7 +194,18 @@ impl CodeEditorWorkspace {
                                     ("editor-md-preview-body", slot),
                                     markdown,
                                 )
-                                .style(anterm_ui_kit::theme::markdown_style(cx)),
+                                .style(anterm_ui_kit::theme::markdown_style(cx))
+                                .on_link_click(move |url, _ev, window, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.open_markdown_link(
+                                            host.clone(),
+                                            base_file.clone(),
+                                            url.as_ref(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
                             )
                             .contain_text_selection(("editor-md-preview-select", slot)),
                         &scroll,
@@ -364,7 +383,8 @@ impl CodeEditorWorkspace {
             .map(|c| c.strip_split(cap))
             .unwrap_or_default();
         let active_id = self.tab_code().and_then(TabCode::active_id);
-        let files: Vec<(usize, SharedString, String, bool, bool)> = shown
+        let preview_id = self.tab_code().and_then(|c| c.preview_tab);
+        let files: Vec<(usize, BufferId, SharedString, String, bool, bool, bool)> = shown
             .into_iter()
             .filter_map(|(pos, id)| {
                 let f = self.buffer(id)?;
@@ -373,7 +393,15 @@ impl CodeEditorWorkspace {
                 } else {
                     f.path.display().to_string()
                 };
-                Some((pos, f.label(), tip, Some(id) == active_id, f.dirty))
+                Some((
+                    pos,
+                    id,
+                    f.label(),
+                    tip,
+                    Some(id) == active_id,
+                    f.dirty,
+                    Some(id) == preview_id,
+                ))
             })
             .collect();
         let strip = if files.is_empty() {
@@ -391,9 +419,11 @@ impl CodeEditorWorkspace {
                 .min_w_0()
                 .gap_0p5()
                 .overflow_hidden()
-                .children(files.into_iter().map(|(pos, name, tip, active, dirty)| {
-                    self.render_file_tab(pos, name, tip, active, dirty, cx)
-                }))
+                .children(files.into_iter().map(
+                    |(pos, id, name, tip, active, dirty, is_preview)| {
+                        self.render_file_tab(pos, id, name, tip, active, dirty, is_preview, cx)
+                    },
+                ))
                 .into_any_element()
         };
         let back = self.render_document_terminal_button(chrome, window, cx);
@@ -458,13 +488,16 @@ impl CodeEditorWorkspace {
     /// One file in the header's strip: its name, and a slot that shows the
     /// unsaved dot at rest and the close button under the pointer — the dot
     /// says there is something to lose before the × offers to lose it.
+    #[allow(clippy::too_many_arguments)]
     fn render_file_tab(
         &self,
         pos: usize,
+        id: BufferId,
         name: SharedString,
         tip: String,
         active: bool,
         dirty: bool,
+        is_preview: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group: SharedString = format!("editor-file-tab-{pos}").into();
@@ -541,6 +574,7 @@ impl CodeEditorWorkspace {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
+                    .when(is_preview, |d| d.italic())
                     .child(name),
             )
             .child(
@@ -564,6 +598,9 @@ impl CodeEditorWorkspace {
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.editor_activate(pos, window, cx);
+            }))
+            .on_double_click(cx.listener(move |this, _, _window, cx| {
+                this.editor_pin_buffer(id, cx);
             }))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -619,7 +656,115 @@ impl CodeEditorWorkspace {
     fn render_code_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         // No path here: the breadcrumbs over the text show where the file is.
         let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let hover = cx.theme().muted;
+        let item = |id: &'static str, label: SharedString| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(20.))
+                .px_1()
+                .mx(px(-4.))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(fg))
+                .child(label)
+        };
         let active = self.active_buffer();
+        if let Some(f) = active
+            && f.shows_image()
+            && let Some(media) = f.image.as_ref()
+        {
+            let dims = media.dimensions.map(Self::image_dimensions_label);
+            let size_label: SharedString = format_byte_size(media.byte_len).into();
+            let fmt_label = format_label(media.format);
+            let zoom_label = media.zoom.label();
+            let is_svg = f.is_svg();
+            let local_path = (f.untitled.is_none() && f.host.id().is_local())
+                .then(|| f.path.clone());
+            return h_flex()
+                .flex_none()
+                .w_full()
+                .h(px(28.))
+                .items_center()
+                .gap(gpui::rems(14. / 16.))
+                .px(px(CONTENT_INSET))
+                .border_t(anterm_ui_kit::theme::hairline(window))
+                .border_color(cx.theme().sidebar_border)
+                .text_size(gpui::rems(11.5 / 16.))
+                .text_color(muted)
+                .whitespace_nowrap()
+                .when_some(dims, |this, d| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .font_features(anterm_ui_kit::theme::tabular_figures())
+                            .child(d),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .font_features(anterm_ui_kit::theme::tabular_figures())
+                        .child(size_label),
+                )
+                .child(div().flex_1())
+                .when(is_svg, |this| {
+                    this.child(
+                        item("status-svg-edit", t(L10nKey::EditorEdit).into())
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.toggle_document_preview(cx);
+                            })),
+                    )
+                })
+                .when_some(local_path, |this, path| {
+                    let browser = is_svg;
+                    let label = match browser {
+                        true => t(L10nKey::PanelOpenInBrowser),
+                        false => t(L10nKey::AppMenuOpenLinkWithDefaultApp),
+                    };
+                    this.child(
+                        item("status-image-external", label.into()).on_click(cx.listener(
+                            move |_, _, window, cx| {
+                                let opener = match browser {
+                                    true => open_in_browser,
+                                    false => anterm_ui_kit::platform::open::open_file_path,
+                                };
+                                Self::open_with(&path, opener, window, cx);
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    item("status-img-zoom-out", "−".into())
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(t(
+                                L10nKey::EditorImageZoomOut,
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _w, cx| this.image_zoom_out(cx))),
+                )
+                .child(
+                    item("status-img-zoom", zoom_label)
+                        .font_features(anterm_ui_kit::theme::tabular_figures())
+                        .on_click(cx.listener(|this, _, _w, cx| this.image_zoom_toggle(cx))),
+                )
+                .child(
+                    item("status-img-zoom-in", "+".into())
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(t(
+                                L10nKey::EditorImageZoomIn,
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _w, cx| this.image_zoom_in(cx))),
+                )
+                .child(div().flex_none().child(fmt_label));
+        }
+
         let cursor: Option<SharedString> = active.map(|f| {
             let input = f.input.read(cx);
             let pos = input.cursor_position();
@@ -645,8 +790,16 @@ impl CodeEditorWorkspace {
             }
         });
         let wrap: Option<bool> = active.map(|f| f.wrap);
-        let is_markdown = active.is_some_and(|f| f.language() == "markdown");
+        let supports_preview = active.is_some_and(OpenFile::supports_preview);
         let preview = active.is_some_and(|f| f.preview);
+        let html_browser_path: Option<std::path::PathBuf> = active
+            .filter(|f| {
+                f.untitled.is_none()
+                    && f.host.id().is_local()
+                    && opens_in_browser(&f.path)
+                    && !f.is_svg()
+            })
+            .map(|f| f.path.clone());
         let indent: Option<SharedString> = active.map(|f| {
             let key = if f.indent.hard_tabs {
                 L10nKey::EditorIndentTabs
@@ -709,22 +862,6 @@ impl CodeEditorWorkspace {
         // off by a hairline in the divider tone rather than a control border.
         // The readouts that do something answer the pointer with a soft fill
         // and body ink; the rest are plain text in the same row.
-        let fg = cx.theme().foreground;
-        let hover = cx.theme().muted;
-        let item = |id: &'static str, label: SharedString| {
-            div()
-                .id(id)
-                .flex_none()
-                .h(px(20.))
-                .px_1()
-                .mx(px(-4.))
-                .flex()
-                .items_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover).text_color(fg))
-                .child(label)
-        };
         h_flex()
             .flex_none()
             .w_full()
@@ -749,7 +886,16 @@ impl CodeEditorWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_editor_problems(cx)))
                     .child(status)
             }))
-            .when(is_markdown, |this| {
+            .when_some(html_browser_path, |this, path| {
+                this.child(
+                    item("status-open-browser", t(L10nKey::PanelOpenInBrowser).into()).on_click(
+                        cx.listener(move |_, _, window, cx| {
+                            Self::open_with(&path, open_in_browser, window, cx);
+                        }),
+                    ),
+                )
+            })
+            .when(supports_preview, |this| {
                 let label = if preview {
                     t(L10nKey::EditorEdit)
                 } else {

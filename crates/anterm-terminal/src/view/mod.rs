@@ -271,12 +271,14 @@ impl Render for TerminalCanvas {
             v.sync_scrollbar();
             v.render_scrollbar_in_canvas()
         });
+        let hover_hint = view.read(cx).render_link_hover_hint(cx);
         div()
             .size_full()
             .flex_1()
             .relative()
             .child(TerminalElement::new(view))
             .child(scrollbar)
+            .children(hover_hint)
             .into_any_element()
     }
 }

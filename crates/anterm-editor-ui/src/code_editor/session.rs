@@ -8,7 +8,7 @@ use anterm_i18n::{L10nKey, t, t_fmt};
 use gpui::{Context, PromptLevel, SharedString, Window};
 use gpui_kit::component::WindowExt as _;
 
-use super::io::{Loaded, load_file};
+use super::io::{LoadedFile, load_file};
 use super::{AfterUnsaved, BufferId, OpenFile, SaveWaiter, TabCode};
 use crate::editor_session::{self, TabEditor};
 use crate::{CodeEditorEvent, CodeEditorWorkspace};
@@ -195,7 +195,10 @@ impl CodeEditorWorkspace {
         let mut changed = false;
         for (id, dirty) in orphans {
             if !dirty {
-                self.editor.buffers.retain(|b| b.id() != id);
+                if let Some(pos) = self.editor.buffers.iter().position(|b| b.id() == id) {
+                    let removed = self.editor.buffers.remove(pos);
+                    Self::release_image_asset(removed.image, cx);
+                }
                 self.editor.nav.forget_buffer(id);
                 changed = true;
                 continue;
@@ -263,11 +266,19 @@ impl CodeEditorWorkspace {
                     .map(|p| load_file(h, p).ok())
                     .collect::<Vec<_>>()
             },
-            move |app, loaded: Vec<Option<Loaded>>, window, cx| {
+            move |app, loaded: Vec<Option<LoadedFile>>, window, cx| {
                 let mut opened: Vec<(PathBuf, BufferId)> = Vec::new();
                 for (path, l) in requested.into_iter().zip(loaded) {
                     if let Some(l) = l {
-                        let id = app.editor_install(host.clone(), l, tab_id, false, window, cx);
+                        let id = app.editor_install_file(
+                            host.clone(),
+                            l,
+                            tab_id,
+                            false,
+                            false,
+                            window,
+                            cx,
+                        );
                         opened.push((path, id));
                     }
                 }

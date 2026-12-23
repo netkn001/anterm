@@ -107,6 +107,7 @@ impl TabCode {
         };
         std::mem::swap(&mut self.files, &mut other.files);
         std::mem::swap(&mut self.active, &mut other.active);
+        self.preview_tab = None;
         other.focus_left = !other.focus_left;
     }
 
@@ -125,6 +126,7 @@ impl TabCode {
     /// splitting the editor first if it is not split yet, with the new group
     /// on the right.
     pub fn split_with(&mut self, id: BufferId) {
+        self.preview_tab = None;
         match self.split.as_mut() {
             None => {
                 self.split = Some(OtherGroup {

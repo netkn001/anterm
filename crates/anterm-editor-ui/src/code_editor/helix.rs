@@ -89,6 +89,10 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer(id) else {
             return;
         };
+        // Image viewer handles its own zoom/reset keys (+/-/0/1).
+        if f.shows_image() {
+            return;
+        }
         // Read-only Markdown Preview navigation when `f.preview` is active.
         if f.preview {
             let ks = &ev.keystroke;

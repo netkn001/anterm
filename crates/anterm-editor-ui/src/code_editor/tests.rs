@@ -359,4 +359,237 @@ mod close_gpui_tests {
             settle(&mut vcx);
         }
     }
+
+    /// Linked file opens reuse a single transient preview tab until promoted by
+    /// an edit or explicit pin, keeping the strip uncluttered when clicking
+    /// through terminal output.
+    #[gpui::test]
+    fn linked_files_reuse_preview_tab_until_pinned_or_edited(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::test_real_dir(dir.path());
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        let c = root.join("c.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        std::fs::write(&c, "fn c() {}\n").unwrap();
+
+        let (app, _tabs, mut vcx) = harness_with_tabs(cx, 1);
+        anterm_i18n::set_locale("en");
+
+        let wait_front = |app: &Entity<CodeEditorWorkspace>,
+                          vcx: &mut VisualTestContext,
+                          want: &std::path::Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let got = app.read_with(vcx, |app, _| {
+                    app.active_buffer().map(|f| f.path.clone())
+                });
+                if got.as_deref() == Some(want) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {want:?}, front was {got:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                vcx.run_until_parked();
+            }
+        };
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_linked_file(&a, None, None, false, window, cx);
+        });
+        wait_front(&app, &mut vcx, &a);
+        app.read_with(&vcx, |app, _| {
+            let code = app.tab_code().unwrap();
+            assert_eq!(code.files.len(), 1);
+            assert!(code.is_preview(code.active_id().unwrap()));
+        });
+
+        // Clicking a second file link replaces the clean preview tab in place.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_linked_file(&b, None, None, false, window, cx);
+        });
+        wait_front(&app, &mut vcx, &b);
+        app.read_with(&vcx, |app, _| {
+            let code = app.tab_code().unwrap();
+            assert_eq!(code.files.len(), 1, "preview slot reused rather than piling tabs");
+            assert!(code.is_preview(code.active_id().unwrap()));
+            assert_eq!(app.editor.buffers.len(), 1, "displaced preview buffer dropped");
+        });
+
+        // Pinning promotes `b` to permanent; a third link opens beside it.
+        app.update_in(&mut vcx, |app, _, cx| {
+            let id = app.tab_code().unwrap().active_id().unwrap();
+            app.editor_pin_buffer(id, cx);
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_linked_file(&c, None, None, false, window, cx);
+        });
+        wait_front(&app, &mut vcx, &c);
+        app.read_with(&vcx, |app, _| {
+            let code = app.tab_code().unwrap();
+            assert_eq!(code.files.len(), 2, "pinned tab stays open beside new preview");
+            assert!(code.is_preview(code.active_id().unwrap()));
+        });
+    }
+
+    /// Raster images and SVGs open directly inside the docked document column
+    /// with native zoom controls (and source toggle for SVGs) instead of
+    /// launching external applications.
+    #[gpui::test]
+    fn png_and_svg_open_in_built_in_image_viewer(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::test_real_dir(dir.path());
+        let png_path = root.join("shot.png");
+        let svg_path = root.join("icon.svg");
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::new(32, 24)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        std::fs::write(
+            &svg_path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><circle cx="24" cy="24" r="20"/></svg>"#,
+        )
+        .unwrap();
+
+        let (app, _tabs, mut vcx) = harness_with_tabs(cx, 1);
+        anterm_i18n::set_locale("en");
+
+        let wait_front = |app: &Entity<CodeEditorWorkspace>,
+                          vcx: &mut VisualTestContext,
+                          want: &std::path::Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let got = app.read_with(vcx, |app, _| {
+                    app.active_buffer().map(|f| f.path.clone())
+                });
+                if got.as_deref() == Some(want) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                vcx.run_until_parked();
+            }
+        };
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_linked_file(&png_path, None, None, false, window, cx);
+        });
+        wait_front(&app, &mut vcx, &png_path);
+        settle(&mut vcx);
+
+        app.read_with(&vcx, |app, _| {
+            let f = app.active_buffer().expect("png buffer");
+            assert!(f.is_image_only());
+            assert!(f.shows_image());
+            let media = f.image.as_ref().expect("image payload");
+            assert_eq!(media.dimensions, Some((32, 24)));
+            assert_eq!(media.zoom, super::image_viewer::ImageZoom::Fit);
+        });
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.image_zoom_in(cx);
+        });
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, _| {
+            let media = app.active_buffer().unwrap().image.as_ref().unwrap();
+            assert_eq!(media.zoom, super::image_viewer::ImageZoom::Scale(1.5));
+        });
+
+        // SVG opens in rendered preview and flips to editable source on toggle.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_file_in_editor(&svg_path, window, cx);
+        });
+        wait_front(&app, &mut vcx, &svg_path);
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, _| {
+            let f = app.active_buffer().expect("svg buffer");
+            assert!(f.is_svg());
+            assert!(!f.is_image_only());
+            assert!(f.shows_image());
+        });
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.toggle_document_preview(cx);
+        });
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, _| {
+            let f = app.active_buffer().expect("svg buffer");
+            assert!(!f.shows_image());
+            assert!(!f.preview);
+        });
+    }
+
+    /// Clicking a relative file link or directory link inside Markdown preview
+    /// opens the target inside anterm rather than delegating to an external app.
+    #[gpui::test]
+    fn markdown_preview_links_open_relative_files_and_dirs_in_app(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::test_real_dir(dir.path());
+        let docs = root.join("docs");
+        let sub = root.join("src");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let readme = docs.join("README.md");
+        let target = sub.join("lib.rs");
+        std::fs::write(&readme, "# Docs\n").unwrap();
+        std::fs::write(&target, "fn one() {}\nfn two() {}\n").unwrap();
+
+        let (app, _tabs, mut vcx) = harness_with_tabs(cx, 1);
+        anterm_i18n::set_locale("en");
+        let shown_dirs: std::rc::Rc<std::cell::RefCell<Vec<std::path::PathBuf>>> =
+            Default::default();
+        let shown_dirs_sub = shown_dirs.clone();
+        vcx.update(|_window, cx| {
+            cx.subscribe(&app, move |_, ev: &CodeEditorEvent, _| {
+                if let CodeEditorEvent::ShowFileTree(path) = ev {
+                    shown_dirs_sub.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+
+        let host = app.read_with(&vcx, |app, cx| app.active_host(cx).unwrap());
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_markdown_link(
+                host.clone(),
+                Some(readme.clone()),
+                "../src/lib.rs#L2",
+                window,
+                cx,
+            );
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let got = app.read_with(&vcx, |app, _| {
+                app.active_buffer().map(|f| (f.path.clone(), f.preview))
+            });
+            if got == Some((target.clone(), false)) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "got {got:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, cx| {
+            let pos = app.active_buffer().unwrap().input.read(cx).cursor_position();
+            assert_eq!(pos.line, 1, "landed on 1-based line 2");
+        });
+
+        // Relative directory link asks the workspace to reveal it in the file tree.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_markdown_link(host, Some(readme), "../src", window, cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shown_dirs.borrow().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+        assert_eq!(shown_dirs.borrow().as_slice(), &[sub]);
+    }
 }

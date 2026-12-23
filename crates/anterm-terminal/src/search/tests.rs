@@ -1472,3 +1472,56 @@ fn a_quote_around_prose_is_not_a_path() {
         assert_eq!(spaced.len(), 1, "{needle:?} asked {asked:?}");
     }
 }
+
+#[test]
+fn file_uri_in_plain_text_resolves_as_file_target_not_url() {
+    let roots = posix_roots();
+    let line = "see file:///repo/src/main.rs#L42-L50 here";
+    let col = line.find("file://").unwrap() + 4;
+    let mut hit = |p: &Path, require_file: bool| {
+        assert!(require_file, "anchor line requires a file");
+        match p == Path::new("/repo/src/main.rs") {
+            true => Probe::Hit { is_dir: false },
+            false => Probe::Miss,
+        }
+    };
+    let found = link_at(line, col, &roots, true, &mut hit).expect("file URI link");
+    assert_eq!(
+        found.target,
+        LinkTarget::File {
+            path: PathBuf::from("/repo/src/main.rs"),
+            line: Some(42),
+            column: None,
+            is_dir: false,
+        }
+    );
+
+    // Missing `file://` target never falls back to an external URL; it surfaces
+    // as an unresolved file candidate so clicks report a missing file.
+    let mut miss = |_: &Path, _: bool| Probe::Miss;
+    assert_eq!(link_at(line, col, &roots, true, &mut miss), None);
+    let unresolved = unresolved_candidate(line, col, PathStyle::Posix).expect("candidate");
+    assert_eq!(unresolved.path, "/repo/src/main.rs");
+    assert_eq!(unresolved.line, Some(42));
+}
+
+#[test]
+fn vscode_file_deep_link_resolves_as_in_app_file_target() {
+    let roots = posix_roots();
+    let line = "open vscode://file/repo/src/lib.rs:15:3 now";
+    let col = line.find("vscode://").unwrap() + 6;
+    let mut hit = |p: &Path, _: bool| match p == Path::new("/repo/src/lib.rs") {
+        true => Probe::Hit { is_dir: false },
+        false => Probe::Miss,
+    };
+    let found = link_at(line, col, &roots, true, &mut hit).expect("deep link");
+    assert_eq!(
+        found.target,
+        LinkTarget::File {
+            path: PathBuf::from("/repo/src/lib.rs"),
+            line: Some(15),
+            column: Some(3),
+            is_dir: false,
+        }
+    );
+}

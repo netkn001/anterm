@@ -14,15 +14,19 @@ use super::view::TerminalView;
 use anterm_i18n::{L10nKey, t};
 
 mod links;
+mod uri;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 pub(super) use links::{file_candidates_at, spelled_for, url_at};
 pub(super) use links::{
-    FileCandidate, LinkMatch, LinkRoots, LinkTarget, PathStyle, Probe, is_url_char, link_at,
-    local_probe, unresolved_candidate, url_span_at,
+    FileCandidate, LinkMatch, LinkRoots, LinkTarget, PathStyle, Probe, is_url_char,
+    link_at_with_uri_policy, local_probe, unresolved_candidate_with_uri, url_span_at,
 };
+#[cfg(test)]
+pub(super) use links::{link_at, unresolved_candidate};
+pub(super) use uri::{FileUriHostPolicy, UriClassification, classify_uri, local_hostname};
 
 const MAX_MATCHES: usize = 10_000;
 

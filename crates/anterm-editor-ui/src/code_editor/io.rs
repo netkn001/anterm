@@ -6,6 +6,10 @@ use gpui::{Context, PromptLevel, Window};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{RopeExt as _, TabSize};
 
+use super::image_viewer::{
+    LoadedImage, MAX_IMAGE_BYTES, image_format_for_path, is_raster_image_path,
+    probe_raster_dimensions,
+};
 use super::{
     BarKind, BufferId, DiskConflict, EDITORCONFIG_DEPTH, Fingerprint, MAX_FILE_BYTES, TabCode,
     language_for_path, replace_buffer_text,
@@ -32,8 +36,14 @@ pub(super) struct Loaded {
     pub(super) config: EditorConfig,
 }
 
+/// A file loaded off its host: either decoded text or a validated raster image.
+pub(super) enum LoadedFile {
+    Text(Loaded),
+    Image(LoadedImage),
+}
+
 /// Reads, sizes, decodes and configures a file, on the host's own thread.
-pub(super) fn load_file(h: &dyn anterm_core::host::Host, requested: PathBuf) -> Result<Loaded, EditorOpenError> {
+pub(super) fn load_file(h: &dyn anterm_core::host::Host, requested: PathBuf) -> Result<LoadedFile, EditorOpenError> {
     let path = h.canonicalize(&requested).unwrap_or(requested);
     let meta = h.stat(&path).map_err(|e| {
         EditorOpenError::Message(t_fmt(
@@ -41,6 +51,30 @@ pub(super) fn load_file(h: &dyn anterm_core::host::Host, requested: PathBuf) -> 
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
+    if is_raster_image_path(&path) {
+        if meta.len > MAX_IMAGE_BYTES {
+            return Err(EditorOpenError::NotText(path));
+        }
+        let Some(format) = image_format_for_path(&path) else {
+            return Err(EditorOpenError::NotText(path));
+        };
+        let bytes = h.read_file(&path, MAX_IMAGE_BYTES).map_err(|e| {
+            EditorOpenError::Message(t_fmt(
+                L10nKey::EditorCantRead,
+                &[("path", &path.display().to_string()), ("e", &e.to_string())],
+            ))
+        })?;
+        let Some(dimensions) = probe_raster_dimensions(format, &bytes) else {
+            return Err(EditorOpenError::NotText(path));
+        };
+        return Ok(LoadedFile::Image(LoadedImage {
+            path,
+            format,
+            bytes,
+            dimensions,
+            mtime: meta.mtime,
+        }));
+    }
     if meta.len > MAX_FILE_BYTES {
         return Err(EditorOpenError::Message(t_fmt(
             L10nKey::EditorFileTooLarge,
@@ -60,13 +94,13 @@ pub(super) fn load_file(h: &dyn anterm_core::host::Host, requested: PathBuf) -> 
         return Err(EditorOpenError::NotText(path));
     };
     let config = read_editorconfig(h, &path);
-    Ok(Loaded {
+    Ok(LoadedFile::Text(Loaded {
         path,
         text: decoded.text,
         format: decoded.format,
         mtime: meta.mtime,
         config,
-    })
+    }))
 }
 
 /// Collects the `.editorconfig` files that apply to `path`, nearest first,
@@ -432,6 +466,9 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
+        if f.is_image_only() {
+            return;
+        }
         if f.untitled.is_some() {
             self.editor_save_as(id, then_close, window, cx);
             return;
@@ -616,6 +653,9 @@ impl CodeEditorWorkspace {
         let Some(f) = self.buffer(id) else {
             return;
         };
+        if f.is_image_only() {
+            return;
+        }
         let suggested = if f.untitled.is_some() {
             PathBuf::from(format!("{}.txt", f.label()))
         } else {
@@ -837,8 +877,62 @@ impl CodeEditorWorkspace {
         }
         let target = f.path.clone();
         let host = f.host.clone();
+        let image_only = f.is_image_only();
         f.reload_seq = f.reload_seq.wrapping_add(1);
         let seq = f.reload_seq;
+        if image_only {
+            let Some(format) = image_format_for_path(&target) else {
+                return;
+            };
+            HostOps::run_in(
+                host,
+                window,
+                cx,
+                move |h| {
+                    let bytes = h.read_file(&target, MAX_IMAGE_BYTES)?;
+                    let dims = probe_raster_dimensions(format, &bytes).ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid image")
+                    })?;
+                    let mtime = h.stat(&target).ok().and_then(|m| m.mtime);
+                    Ok((bytes, dims, mtime))
+                },
+                move |app,
+                      result: std::io::Result<(Vec<u8>, (u32, u32), Option<MTime>)>,
+                      _window,
+                      cx| {
+                    let Some(f) = app.buffer_mut(id) else {
+                        return;
+                    };
+                    if f.reload_seq != seq {
+                        return;
+                    }
+                    let (bytes, dims, mtime) = match result {
+                        Ok(ok) => ok,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            f.conflict = Some(DiskConflict::Deleted);
+                            f.disk_mtime = None;
+                            cx.notify();
+                            return;
+                        }
+                        Err(e) => {
+                            log::warn!("editor: image reload of {} failed: {e}", f.path.display());
+                            return;
+                        }
+                    };
+                    f.disk_mtime = mtime;
+                    f.conflict = None;
+                    let old_img = f
+                        .image
+                        .as_mut()
+                        .map(|media| media.replace_bytes(format, bytes, Some(dims)));
+                    if let Some(old) = old_img {
+                        old.remove_asset(cx);
+                    }
+                    cx.notify();
+                },
+            );
+            return;
+        }
         HostOps::run_in(
             host,
             window,
