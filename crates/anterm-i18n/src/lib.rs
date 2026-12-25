@@ -805,6 +805,8 @@ l10n_keys! {
     EditorImageFit,
     EditorImageZoomIn,
     EditorImageZoomOut,
+    EditorMermaidDiagram,
+    EditorMermaidRenderError,
     LinkHintOpenInEditor,
     LinkHintOpenInBrowser,
     LinkHintOpenInTree,

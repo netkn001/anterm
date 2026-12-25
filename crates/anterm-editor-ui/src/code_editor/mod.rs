@@ -21,6 +21,7 @@ mod image_viewer;
 mod io;
 mod md_links;
 mod menus;
+mod mermaid;
 mod nav;
 pub mod outline;
 mod problems;

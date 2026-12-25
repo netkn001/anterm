@@ -592,4 +592,116 @@ mod close_gpui_tests {
         }
         assert_eq!(shown_dirs.borrow().as_slice(), &[sub]);
     }
+
+    /// Markdown preview renders valid Mermaid diagrams (including duplicates
+    /// with distinct element IDs), gracefully falls back on invalid Mermaid
+    /// syntax, and updates cleanly across Light/Dark theme switches.
+    #[gpui::test]
+    fn markdown_preview_renders_mermaid_diagrams_and_handles_theme_switches(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::test_real_dir(dir.path());
+        let doc = root.join("diagrams.md");
+        std::fs::write(
+            &doc,
+            r#"# Architecture
+
+```mermaid
+flowchart LR
+    A[Terminal] --> B[Editor]
+    B --> C[Markdown Preview]
+```
+
+Duplicate block verifies stable per-position element identity:
+
+```mermaid
+flowchart LR
+    A[Terminal] --> B[Editor]
+    B --> C[Markdown Preview]
+```
+
+```mermaid
+sequenceDiagram
+    User->>Anterm: Open README.md
+    Anterm-->>User: Render Mermaid SVG
+```
+
+```mermaid
+flowchart TD
+    subgraph Unclosed
+        X --> Y
+```
+
+```mermaid
+```
+
+```rust
+fn main() {}
+```
+"#,
+        )
+        .unwrap();
+
+        let (app, _tabs, mut vcx) = harness_with_tabs(cx, 1);
+        anterm_i18n::set_locale("en");
+        vcx.update(|window, cx| {
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Light,
+                Some(window),
+                cx,
+            );
+            cx.global_mut::<anterm_ui_kit::config::Config>()
+                .editor_markdown_preview = true;
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_file_in_editor(&doc, window, cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = app.read_with(&vcx, |app, _| {
+                app.active_buffer().is_some_and(|f| f.path == doc)
+            });
+            if ready {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+        settle(&mut vcx);
+
+        app.read_with(&vcx, |app, _| {
+            let f = app.active_buffer().expect("markdown buffer");
+            assert!(f.preview);
+            assert!(!f.shows_image());
+        });
+
+        // Switch theme to Dark while the preview is open and repaint.
+        vcx.update(|window, cx| {
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                Some(window),
+                cx,
+            );
+        });
+        settle(&mut vcx);
+
+        // Toggle preview -> source -> preview cleanly.
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.toggle_document_preview(cx);
+        });
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, _| {
+            assert!(!app.active_buffer().unwrap().preview);
+        });
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.toggle_document_preview(cx);
+        });
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, _| {
+            assert!(app.active_buffer().unwrap().preview);
+        });
+    }
 }

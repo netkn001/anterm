@@ -195,6 +195,7 @@ impl CodeEditorWorkspace {
                                     markdown,
                                 )
                                 .style(anterm_ui_kit::theme::markdown_style(cx))
+                                .markdown_extensions(super::mermaid::markdown_extensions())
                                 .on_link_click(move |url, _ev, window, cx| {
                                     let _ = app.update(cx, |this, cx| {
                                         this.open_markdown_link(

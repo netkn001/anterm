@@ -1040,6 +1040,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorImageFit => "Fit",
         L10nKey::EditorImageZoomIn => "Zoom In",
         L10nKey::EditorImageZoomOut => "Zoom Out",
+        L10nKey::EditorMermaidDiagram => "Mermaid diagram",
+        L10nKey::EditorMermaidRenderError => "Could not render Mermaid diagram",
         L10nKey::LinkHintOpenInEditor => "{modifier}+Click to open",
         L10nKey::LinkHintOpenInBrowser => "{modifier}+Click to open in browser",
         L10nKey::LinkHintOpenInTree => "{modifier}+Click to reveal in Files",
@@ -1111,7 +1113,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "wrap soft wrap long lines editor",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
-            "markdown preview rendered md readme"
+            "markdown preview rendered md readme mermaid diagram"
         }
         L10nKey::SettingsGit => "Git",
         L10nKey::SettingsGitAutoProbe => "Status probing",

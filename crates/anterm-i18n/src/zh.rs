@@ -984,6 +984,8 @@ pub fn translate_zh(key: L10nKey) -> &'static str {
         L10nKey::EditorImageFit => "适应窗口",
         L10nKey::EditorImageZoomIn => "放大",
         L10nKey::EditorImageZoomOut => "缩小",
+        L10nKey::EditorMermaidDiagram => "Mermaid 图表",
+        L10nKey::EditorMermaidRenderError => "无法渲染 Mermaid 图表",
         L10nKey::LinkHintOpenInEditor => "{modifier}+点击在右侧打开",
         L10nKey::LinkHintOpenInBrowser => "{modifier}+点击在浏览器打开",
         L10nKey::LinkHintOpenInTree => "{modifier}+点击在文件面板显示",
@@ -1048,7 +1050,7 @@ pub fn translate_zh(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 语言服务器 诊断 错误 警告 补全 定义",
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "换行 自动换行 长行 wrap",
-        L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => "markdown 预览 渲染 md",
+        L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => "markdown 预览 渲染 md mermaid 图表",
         L10nKey::SettingsGit => "Git",
         L10nKey::SettingsGitAutoProbe => "状态探测",
         L10nKey::SettingsGitAutoProbeDesc => {
