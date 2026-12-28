@@ -1116,27 +1116,31 @@ fn osc8_file_hyperlinks_route_to_internal_editor_and_menu(cx: &mut TestAppContex
         .update(cx, |view, window, cx| {
             // 1. OSC 8 `file://` resolves as `LinkTarget::File` with decoded path & line/col.
             assert!(view.hover_link_at(1, 0, true, cx));
-            assert_eq!(
-                view.links.hovered_link.as_ref().map(|l| &l.target),
-                Some(&crate::search::LinkTarget::File {
-                    path: file.clone(),
-                    line: Some(2),
-                    column: Some(3),
-                    is_dir: false,
-                })
-            );
+            match view.resolve_link_at(1, 0, true, false, cx) {
+                LinkAt::Found(target, _) => assert_eq!(
+                    target,
+                    crate::search::LinkTarget::File {
+                        path: file.clone(),
+                        line: Some(2),
+                        column: Some(3),
+                        is_dir: false,
+                    }
+                ),
+                _ => panic!("expected OSC 8 file:// link target"),
+            }
             view.record_menu_link(1, 0, cx);
             assert_eq!(view.menu_link_path(), Some(file.as_path()));
             assert!(view.open_link_at(1, 0, window, cx));
 
             // 2. OSC 8 `https://` stays `LinkTarget::Url`.
             assert!(view.hover_link_at(6, 0, true, cx));
-            assert_eq!(
-                view.links.hovered_link.as_ref().map(|l| &l.target),
-                Some(&crate::search::LinkTarget::Url(
-                    "https://example.com".to_string()
-                ))
-            );
+            match view.resolve_link_at(6, 0, true, false, cx) {
+                LinkAt::Found(target, _) => assert_eq!(
+                    target,
+                    crate::search::LinkTarget::Url("https://example.com".to_string())
+                ),
+                _ => panic!("expected OSC 8 https:// link target"),
+            }
 
             // 3. Foreign-host `file://` does not arm or open locally.
             assert!(!view.hover_link_at(11, 0, true, cx));
@@ -1385,7 +1389,6 @@ fn a_resize_forgets_the_hovered_cell(cx: &mut TestAppContext) {
                     Point::new(Line(23), Column(3)),
                 )],
                 armed: true,
-                target: crate::search::LinkTarget::Url("https://example.com".into()),
             });
             view.set_grid_size(80, 24, px(8.), px(17.), 1., cx);
             assert_eq!(view.links.last_hover_cell, Some((0, 23)));

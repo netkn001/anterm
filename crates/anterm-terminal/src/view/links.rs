@@ -46,9 +46,6 @@ pub(crate) struct HoveredLink {
     /// the kind of small lie that teaches people to stop trusting the
     /// underline.
     pub armed: bool,
-    /// Resolved link destination, surfaced in the quiet hover hint bar so the
-    /// user always knows where a link (especially an OSC 8 link) opens.
-    pub target: LinkTarget,
 }
 
 enum LoopbackOpen {
@@ -645,123 +642,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<HoveredLink> {
         match self.resolve_link_inner(col, row, true, include_loopback, true, cx) {
-            LinkAt::Found(target, runs) => Some(HoveredLink {
-                runs,
-                armed,
-                target,
-            }),
+            LinkAt::Found(_, runs) => Some(HoveredLink { runs, armed }),
             LinkAt::Unresolved { .. } | LinkAt::None => None,
         }
-    }
-
-    /// Quiet destination pill rendered inside `TerminalCanvas` while a link is
-    /// hovered, clarifying both the resolved target (important for OSC 8 links)
-    /// and whether it opens inside anterm or in the default browser.
-    pub(super) fn render_link_hover_hint(&self, cx: &gpui::App) -> Option<gpui::AnyElement> {
-        use gpui_kit::component::h_flex;
-
-        let link = self.links.hovered_link.as_ref()?;
-        let cfg = cx.global::<Config>();
-        let modifier = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl"
-        };
-        let (destination, action_key) = match &link.target {
-            LinkTarget::Url(url) => (url.clone(), L10nKey::LinkHintOpenInBrowser),
-            LinkTarget::File {
-                path,
-                line,
-                column,
-                is_dir,
-            } => {
-                let display = self.format_link_hint_path(path, cx);
-                let mut label = display;
-                if let Some(l) = line {
-                    label.push(':');
-                    label.push_str(&l.to_string());
-                    if let Some(c) = column {
-                        label.push(':');
-                        label.push_str(&c.to_string());
-                    }
-                }
-                let key = if *is_dir {
-                    L10nKey::LinkHintOpenInTree
-                } else if self.session.host_id.is_local()
-                    && cfg.file_open_mode() == LinkFileOpen::System
-                {
-                    L10nKey::LinkHintOpenWithDefaultApp
-                } else {
-                    L10nKey::LinkHintOpenInEditor
-                };
-                (label, key)
-            }
-        };
-
-        let action_hint = t_fmt(action_key, &[("modifier", modifier)]);
-        let near_bottom = self
-            .render
-            .cell_geom
-            .zip(self.links.last_hover_cell)
-            .is_some_and(|(geom, (_, row))| row + 3 >= geom.rows);
-
-        let theme = cx.theme();
-        let pill = h_flex()
-            .max_w(px(540.))
-            .gap_2()
-            .items_center()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow_sm()
-            .text_xs()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.popover_foreground)
-                    .child(destination),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_color(theme.muted_foreground)
-                    .child(action_hint),
-            );
-
-        let anchor = div().absolute().left_2().right_2().flex();
-        let anchor = if near_bottom {
-            anchor.top_2()
-        } else {
-            anchor.bottom_2()
-        };
-        Some(anchor.child(pill.max_w_full()).into_any_element())
-    }
-
-    fn format_link_hint_path(&self, path: &std::path::Path, cx: &gpui::App) -> String {
-        if let Some(cwd) = self.effective_host_cwd()
-            && let Ok(rel) = path.strip_prefix(&cwd)
-            && !rel.as_os_str().is_empty()
-        {
-            return rel.display().to_string();
-        }
-        if let Some(home) = self.display_home(cx)
-            && let Ok(rel) = path.strip_prefix(&home)
-        {
-            if rel.as_os_str().is_empty() {
-                return "~".to_string();
-            }
-            return format!("~/{}", rel.display());
-        }
-        path.display().to_string()
     }
 
     pub(super) fn resolve_link_at(
