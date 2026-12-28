@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-28
+
+### Added
+
+- **Mermaid diagram rendering in Markdown preview**: natively render fenced ```` ```mermaid ```` blocks to themed SVG via pure-Rust `mermaid-rs-renderer` inside `TextView::markdown`, backed by a bounded theme-aware LRU image cache and an inline error/source fallback when parsing fails.
+
+### Changed
+
+- **Terminal link hover presentation**: removed the floating terminal canvas link-hover destination pill while keeping link underlines, modifier-armed pointer cursors, click opening, and context-menu link actions.
+
 ## [0.6.2] - 2026-12-23
 
 ### Added
@@ -120,7 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/netkn001/anterm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/netkn001/anterm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/netkn001/anterm/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/netkn001/anterm/compare/v0.5.1...v0.6.0
