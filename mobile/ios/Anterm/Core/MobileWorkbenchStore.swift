@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SwiftUI
 import UIKit
 
@@ -129,6 +130,7 @@ final class MobileWorkbenchStore: ObservableObject {
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
     @Published var isReconnecting: Bool = false
+    @Published var showReconnectingBanner: Bool = false
     @Published var connectionStatus: String = "Disconnected"
     @Published var errorBanner: String?
 
@@ -139,10 +141,18 @@ final class MobileWorkbenchStore: ObservableObject {
     @Published var isRefreshingWorkspace: Bool = false
 
     @Published var activePane: MobilePaneItem?
-    @Published var renderLayer: PaneRenderLayer = .reflow
+    @Published var renderLayer: PaneRenderLayer = .reflow {
+        didSet {
+            if oldValue != renderLayer {
+                refreshActiveLayerOutput()
+            }
+        }
+    }
     @Published var transcriptEntries: [FfiTranscriptEntry] = []
+    @Published var isLoadingTranscript: Bool = false
     @Published var reflowLines: [FfiReflowLine] = []
     @Published var reflowRevision: UInt64 = 0
+    @Published var hasReceivedPaneFrame: Bool = false
     @Published var metalFrameBytes: Data = Data()
     @Published var hasSizeLease: Bool = false
 
@@ -155,14 +165,69 @@ final class MobileWorkbenchStore: ObservableObject {
     private var paneSession: MobilePaneSession?
     private var transcriptSession: MobileTranscriptSession?
     private var previewProxy: MobilePreviewProxy?
-    private var pollTask: Task<Void, Never>?
+    private var panePollTask: Task<Void, Never>?
+    private var transcriptPollTask: Task<Void, Never>?
     private var workspaceEventTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectBannerTask: Task<Void, Never>?
     private var backgroundedAt: Date?
-    private var lastPaneConsumedOffset: [UInt64: UInt64] = [:]
+    private var isInBackground: Bool = false
+    private var lastTranscriptNextSeq: [UInt64: UInt64] = [:]
+    private var lastTranscriptSessionId: [UInt64: String] = [:]
+    private var lastRenderedReflowRevision: UInt64 = .max
+    private var lastRenderedMetalRevision: UInt64 = .max
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String?
 
     init() {
         bootstrapClient()
+        startNetworkMonitor()
+    }
+
+    deinit {
+        pathMonitor?.cancel()
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = path.status == .satisfied
+            let iface: String
+            if path.usesInterfaceType(.wifi) {
+                iface = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                iface = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                iface = "wired"
+            } else {
+                iface = "other"
+            }
+            let signature = "\(isSatisfied)-\(iface)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let previous = self.lastPathSignature
+                self.lastPathSignature = signature
+                guard previous != nil, previous != signature else { return }
+                guard !self.isInBackground else { return }
+
+                if isSatisfied {
+                    if self.activeHost != nil
+                        && !self.isConnected
+                        && !self.isConnecting
+                        && !self.isReconnecting {
+                        await self.reconnectActiveHost(
+                            reason: "Network restored — reconnecting..."
+                        )
+                    } else if self.isConnected, let session = self.hostSession {
+                        Task.detached(priority: .utility) {
+                            session.notifyNetworkChange()
+                        }
+                    }
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.anterm.mobile.netmon", qos: .utility))
+        self.pathMonitor = monitor
     }
 
     private func bootstrapClient() {
@@ -343,36 +408,48 @@ final class MobileWorkbenchStore: ObservableObject {
     }
 
     /// Called when iOS moves the app into background: pause polling tasks cleanly
-    /// while preserving UI state so returning to foreground can resume seamlessly.
+    /// while preserving in-memory terminal state and transcript cursors so
+    /// returning to foreground can resume incrementally without flashing old history.
     func handleEnterBackground() {
+        isInBackground = true
         guard activeHost != nil else { return }
         backgroundedAt = Date()
-        if let pane = paneSession {
-            lastPaneConsumedOffset[pane.paneId()] = pane.consumedOffset()
-        }
-        pollTask?.cancel()
-        pollTask = nil
+        panePollTask?.cancel()
+        panePollTask = nil
+        transcriptPollTask?.cancel()
+        transcriptPollTask = nil
         workspaceEventTask?.cancel()
         workspaceEventTask = nil
+        reconnectBannerTask?.cancel()
+        reconnectBannerTask = nil
     }
 
-    /// Called whenever iOS returns the app to `.active` (app switch, unlock, or
-    /// dismissing a system overlay). Brief `.inactive -> .active` transitions
-    /// (Control Center, Notification Center, PhotosPicker) never enter `.background`,
-    /// so we leave healthy live connections untouched. For real background resumes,
-    /// probe quickly up to 45s away before tearing down and reconnecting.
-    func handleReturnToForeground() async {
+    /// Called on `UIApplication.willEnterForegroundNotification` (early, during
+    /// the app-switch animation) and on `scenePhase == .active`. Brief
+    /// `.inactive -> .active` transitions (Control Center, Notification Center,
+    /// PhotosPicker) never enter `.background`, so live sessions stay untouched.
+    func handleReturnToForeground(fromWillEnterForeground: Bool = false) async {
+        isInBackground = false
         guard let host = activeHost, !isConnecting else { return }
 
         guard let bgAt = backgroundedAt else {
-            // Brief `.inactive -> .active` transition without entering `.background`.
-            // Only intervene if the session is actually disconnected (e.g. user pulled
-            // down Control Center to toggle Wi-Fi back on).
+            // Either `willEnterForeground` already started recovery for this wake,
+            // or this was a brief `.inactive -> .active` system overlay.
+            if let existing = reconnectTask {
+                await existing.value
+                return
+            }
             if hostSession == nil || !isConnected {
-                if let existing = reconnectTask {
-                    await existing.value
-                } else {
-                    await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
+                await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
+            } else if !fromWillEnterForeground {
+                if workspaceEventTask == nil {
+                    startWorkspaceEventLoop()
+                }
+                if paneSession != nil && panePollTask == nil {
+                    startPanePollingLoop()
+                }
+                if transcriptSession != nil && transcriptPollTask == nil {
+                    startTranscriptPollingLoop(replaceOnFirstBatch: false)
                 }
             }
             return
@@ -386,46 +463,64 @@ final class MobileWorkbenchStore: ObservableObject {
             return
         }
 
-        if awaySeconds >= 45 || hostSession == nil {
-            await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
-            return
-        }
-
-        guard let session = hostSession else {
+        // iOS typically suspends background sockets within 5-15s and iroh direct
+        // paths time out after 15s; past 20s skip probing a likely-dead socket
+        // and reconnect immediately with delta pane/transcript resume.
+        guard awaySeconds < 20,
+              let session = hostSession,
+              session.isConnected() else {
             await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
             return
         }
 
         let alive = await Task.detached(priority: .userInitiated) {
-            session.probeAlive(timeoutMs: 1500)
+            session.probeAlive(timeoutMs: 700)
         }.value
 
         guard activeHost?.hostNodeId == host.hostNodeId,
               self.hostSession === session else { return }
 
         if !alive {
-            await reconnectActiveHost(reason: "Reconnecting to \(host.hostName)...")
+            await reconnectActiveHost(reason: "Resuming \(host.hostName)...")
             return
         }
 
         isConnected = true
         isReconnecting = false
+        showReconnectingBanner = false
         connectionStatus = "Connected · E2EE QUIC"
         syncThemeFromSession()
         startWorkspaceEventLoop()
-        await refreshWorkspace()
+
+        // Refresh workspace metadata in the background without blocking the active pane.
+        Task { [weak self] in
+            await self?.refreshWorkspace()
+        }
+
         if let pane = activePane {
-            if paneSession?.isAlive() != true {
-                await openPane(pane, preserveLayer: true)
+            if let existingPane = paneSession, existingPane.isAlive() {
+                startPanePollingLoop()
+                if pane.hasTranscript {
+                    if let existingTranscript = transcriptSession, existingTranscript.isAlive() {
+                        startTranscriptPollingLoop(replaceOnFirstBatch: false)
+                    } else {
+                        await attachTranscript(for: pane, on: session)
+                    }
+                }
             } else {
-                startPollingLoop()
+                await resumeOrOpenActivePane(pane, reusing: paneSession)
             }
         }
     }
 
     /// Tear down dead/suspended QUIC sockets and transparently re-establish the
-    /// E2EE session + active pane stream without clearing user navigation state.
-    func reconnectActiveHost(reason: String = "Reconnecting...") async {
+    /// E2EE session + active pane stream using delta resume, keeping the
+    /// existing `HeadlessTerminal` and visible records intact so the user never
+    /// sees a blank screen or older scrollback jump.
+    func reconnectActiveHost(
+        reason: String = "Reconnecting...",
+        showBannerImmediately: Bool = false
+    ) async {
         if let existing = reconnectTask {
             await existing.value
             return
@@ -434,22 +529,25 @@ final class MobileWorkbenchStore: ObservableObject {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.reconnectTask = nil }
-
-            let paneToRestore = self.activePane
-            if let existingPane = self.paneSession {
-                self.lastPaneConsumedOffset[existingPane.paneId()] = existingPane.consumedOffset()
+            defer {
+                self.reconnectTask = nil
+                self.reconnectBannerTask?.cancel()
+                self.reconnectBannerTask = nil
             }
 
-            // Tear down stale transport while preserving activeHost/tabs/activePane UI.
+            // Preserve the active pane's HeadlessTerminal so we can catch up via
+            // ObserveSince delta replay instead of re-downloading full scrollback.
+            let preservedPane = self.paneSession
+            preservedPane?.pauseStream()
+
             self.workspaceEventTask?.cancel()
             self.workspaceEventTask = nil
-            self.pollTask?.cancel()
-            self.pollTask = nil
+            self.panePollTask?.cancel()
+            self.panePollTask = nil
+            self.transcriptPollTask?.cancel()
+            self.transcriptPollTask = nil
             self.transcriptSession?.close()
             self.transcriptSession = nil
-            self.paneSession?.close()
-            self.paneSession = nil
             self.stopPreview()
             self.hostSession?.disconnect()
             self.hostSession = nil
@@ -457,42 +555,65 @@ final class MobileWorkbenchStore: ObservableObject {
             self.isConnected = false
             self.isReconnecting = true
             self.connectionStatus = reason
+            self.scheduleReconnectingBanner(immediately: showBannerImmediately)
 
-            let retryDelaysNs: [UInt64] = [0, 800_000_000, 1_800_000_000]
+            // Progressive fast-fail timeouts so a transient post-wake iOS network
+            // hiccup retries in milliseconds instead of stalling for 12s.
+            let attempts: [(delayNs: UInt64, timeoutMs: UInt64)] = [
+                (0, 4_000),
+                (250_000_000, 6_000),
+                (750_000_000, 10_000),
+            ]
             var lastError: String = "Connection timed out"
 
-            for (attempt, delay) in retryDelaysNs.enumerated() {
+            for (attemptIdx, attempt) in attempts.enumerated() {
                 guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
                     self.isReconnecting = false
+                    self.showReconnectingBanner = false
                     return
                 }
-                if delay > 0 {
-                    self.connectionStatus = "Reconnecting (\(attempt + 1)/\(retryDelaysNs.count))..."
-                    try? await Task.sleep(nanoseconds: delay)
+                if attempt.delayNs > 0 {
+                    self.connectionStatus = "Reconnecting (\(attemptIdx + 1)/\(attempts.count))..."
+                    try? await Task.sleep(nanoseconds: attempt.delayNs)
                 }
                 guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
                     self.isReconnecting = false
+                    self.showReconnectingBanner = false
                     return
                 }
                 do {
+                    let timeoutMs = attempt.timeoutMs
                     let session = try await Task.detached(priority: .userInitiated) {
-                        try client.connectHost(hostNodeId: host.hostNodeId)
+                        try client.connectHostWithTimeout(
+                            hostNodeId: host.hostNodeId,
+                            timeoutMs: timeoutMs
+                        )
                     }.value
                     guard !Task.isCancelled, self.activeHost?.hostNodeId == host.hostNodeId else {
                         session.disconnect()
                         self.isReconnecting = false
+                        self.showReconnectingBanner = false
                         return
                     }
                     self.hostSession = session
                     self.isConnected = true
                     self.isReconnecting = false
+                    self.showReconnectingBanner = false
                     self.errorBanner = nil
                     self.connectionStatus = "Connected · E2EE QUIC"
                     self.syncThemeFromSession()
-                    await self.refreshWorkspace()
                     self.startWorkspaceEventLoop()
-                    if let pane = paneToRestore, self.activePane?.id == pane.id {
-                        await self.openPane(pane, preserveLayer: true)
+
+                    // Run workspace sync and active-pane delta resume in parallel so
+                    // the active terminal updates in ~1 RTT without waiting on PaneProcs.
+                    let workspaceSync = Task { [weak self] in
+                        await self?.refreshWorkspace()
+                    }
+                    if let currentPane = self.activePane {
+                        let reusable = preservedPane?.paneId() == currentPane.id ? preservedPane : nil
+                        await self.resumeOrOpenActivePane(currentPane, reusing: reusable)
+                    } else {
+                        await workspaceSync.value
                     }
                     return
                 } catch {
@@ -502,11 +623,28 @@ final class MobileWorkbenchStore: ObservableObject {
 
             self.isConnected = false
             self.isReconnecting = false
+            self.showReconnectingBanner = true
             self.connectionStatus = "Disconnected · Tap Reconnect"
             self.errorBanner = "Could not reconnect to \(host.hostName): \(lastError)"
         }
         reconnectTask = task
         await task.value
+    }
+
+    private func scheduleReconnectingBanner(immediately: Bool) {
+        reconnectBannerTask?.cancel()
+        if immediately {
+            showReconnectingBanner = true
+            return
+        }
+        showReconnectingBanner = false
+        reconnectBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, self.isReconnecting else { return }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                self.showReconnectingBanner = true
+            }
+        }
     }
 
     func refreshWorkspace() async {
@@ -621,10 +759,13 @@ final class MobileWorkbenchStore: ObservableObject {
     func disconnect() {
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectBannerTask?.cancel()
+        reconnectBannerTask = nil
         workspaceEventTask?.cancel()
         workspaceEventTask = nil
         backgroundedAt = nil
-        lastPaneConsumedOffset.removeAll()
+        lastTranscriptNextSeq.removeAll()
+        lastTranscriptSessionId.removeAll()
         closeActivePane()
         stopPreview()
         hostSession?.disconnect()
@@ -632,6 +773,7 @@ final class MobileWorkbenchStore: ObservableObject {
         activeHost = nil
         isConnected = false
         isReconnecting = false
+        showReconnectingBanner = false
         tabs = []
         routes = []
         desktopActiveTabId = nil
@@ -640,18 +782,21 @@ final class MobileWorkbenchStore: ObservableObject {
 
     /// Opens a pane on iOS without altering the PC's active tab or PTY size.
     func openPane(_ pane: MobilePaneItem, preserveLayer: Bool = false) async {
-        let savedLayer = renderLayer
-        let savedReflow = reflowLines
-        let savedMetal = metalFrameBytes
-        let savedTranscript = transcriptEntries
+        if preserveLayer, activePane?.id == pane.id {
+            await resumeOrOpenActivePane(pane, reusing: paneSession)
+            return
+        }
 
         closeActivePane()
         activePane = pane
-        renderLayer = preserveLayer ? savedLayer : .reflow
-        if preserveLayer {
-            reflowLines = savedReflow
-            metalFrameBytes = savedMetal
-            transcriptEntries = savedTranscript
+        renderLayer = .reflow
+
+        if let existingReconnect = reconnectTask {
+            await existingReconnect.value
+            // If reconnect already attached this pane while we awaited, don't reopen it.
+            if activePane?.id != pane.id || paneSession?.paneId() == pane.id && paneSession?.isAlive() == true {
+                return
+            }
         }
 
         if hostSession == nil || hostSession?.isConnected() != true {
@@ -661,30 +806,43 @@ final class MobileWorkbenchStore: ObservableObject {
             return
         }
 
-        guard let hostSession else { return }
+        await resumeOrOpenActivePane(pane, reusing: nil)
+    }
+
+    /// Attach or delta-resume `pane` on the active `hostSession`, opening the VT
+    /// pane stream and (when applicable) the structured transcript stream
+    /// concurrently so neither stream blocks the other.
+    private func resumeOrOpenActivePane(
+        _ pane: MobilePaneItem,
+        reusing existingPane: MobilePaneSession?
+    ) async {
+        guard let hostSession, activePane?.id == pane.id else { return }
+
+        if pane.hasTranscript {
+            let sessionForTranscript = hostSession
+            Task { [weak self] in
+                await self?.attachTranscript(for: pane, on: sessionForTranscript)
+            }
+        }
+
         do {
-            // A freshly created MobilePaneSession starts with an empty HeadlessTerminal,
-            // so pass resumeOffset: 0 to receive the full VT snapshot immediately.
-            let openedPane = try await Task.detached(priority: .userInitiated) {
-                try hostSession.openPane(paneId: pane.id, resumeOffset: 0)
-            }.value
-            guard activePane?.id == pane.id else {
+            let openedPane: MobilePaneSession
+            if let existingPane, existingPane.paneId() == pane.id {
+                openedPane = try await Task.detached(priority: .userInitiated) {
+                    try hostSession.resumePane(existing: existingPane)
+                }.value
+            } else {
+                openedPane = try await Task.detached(priority: .userInitiated) {
+                    try hostSession.openPane(paneId: pane.id, resumeOffset: 0)
+                }.value
+            }
+
+            guard activePane?.id == pane.id, self.hostSession === hostSession else {
                 openedPane.close()
                 return
             }
             self.paneSession = openedPane
-
-            if pane.hasTranscript {
-                let openedTranscript = try? await Task.detached(priority: .userInitiated) {
-                    try hostSession.openTranscript(paneId: pane.id, sinceSeq: 0)
-                }.value
-                if let openedTranscript, activePane?.id == pane.id {
-                    self.transcriptSession = openedTranscript
-                } else {
-                    openedTranscript?.close()
-                }
-            }
-            startPollingLoop()
+            startPanePollingLoop()
         } catch {
             guard self.hostSession === hostSession, self.activePane?.id == pane.id else { return }
             if !hostSession.isConnected() && activeHost != nil && !isReconnecting {
@@ -695,30 +853,65 @@ final class MobileWorkbenchStore: ObservableObject {
         }
     }
 
-    func ensureTranscriptAttached(for pane: MobilePaneItem) async {
-        guard transcriptSession == nil,
-              activePane?.id == pane.id,
-              let hostSession else { return }
-        let opened = try? await Task.detached(priority: .userInitiated) {
-            try hostSession.openTranscript(paneId: pane.id, sinceSeq: 0)
-        }.value
-        guard let opened else { return }
-        if activePane?.id == pane.id && transcriptSession == nil {
-            self.transcriptSession = opened
-            startPollingLoop()
-        } else {
-            opened.close()
+    private func attachTranscript(
+        for pane: MobilePaneItem,
+        on hostSession: MobileHostSession,
+        forceFromStart: Bool = false
+    ) async {
+        guard activePane?.id == pane.id, self.hostSession === hostSession else { return }
+        if !forceFromStart, let existing = transcriptSession, existing.isAlive() {
+            if transcriptPollTask == nil {
+                startTranscriptPollingLoop(replaceOnFirstBatch: false)
+            }
+            return
         }
+
+        let sinceSeq: UInt64 = forceFromStart ? 0 : (lastTranscriptNextSeq[pane.id] ?? 0)
+        if transcriptEntries.isEmpty {
+            isLoadingTranscript = true
+        }
+        let opened = try? await Task.detached(priority: .userInitiated) {
+            try hostSession.openTranscript(paneId: pane.id, sinceSeq: sinceSeq)
+        }.value
+
+        guard let opened else {
+            isLoadingTranscript = false
+            return
+        }
+        guard activePane?.id == pane.id, self.hostSession === hostSession else {
+            opened.close()
+            return
+        }
+        transcriptPollTask?.cancel()
+        transcriptPollTask = nil
+        transcriptSession?.close()
+        transcriptSession = opened
+        startTranscriptPollingLoop(replaceOnFirstBatch: sinceSeq == 0)
+    }
+
+    func ensureTranscriptAttached(for pane: MobilePaneItem) async {
+        guard activePane?.id == pane.id, let hostSession else { return }
+        await attachTranscript(for: pane, on: hostSession)
     }
 
     func closeActivePane() {
-        pollTask?.cancel()
-        pollTask = nil
+        panePollTask?.cancel()
+        panePollTask = nil
+        transcriptPollTask?.cancel()
+        transcriptPollTask = nil
         transcriptSession?.close()
         transcriptSession = nil
         paneSession?.close()
         paneSession = nil
         hasSizeLease = false
+        isLoadingTranscript = false
+        hasReceivedPaneFrame = false
+        lastRenderedReflowRevision = .max
+        lastRenderedMetalRevision = .max
+        if let prevId = activePane?.id {
+            lastTranscriptNextSeq.removeValue(forKey: prevId)
+            lastTranscriptSessionId.removeValue(forKey: prevId)
+        }
         transcriptEntries = []
         reflowLines = []
         reflowRevision = 0
@@ -907,68 +1100,164 @@ final class MobileWorkbenchStore: ObservableObject {
         }
     }
 
-    private func startPollingLoop() {
-        let pane = paneSession
-        let transcript = transcriptSession
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            var lastMetalRevision: UInt64 = .max
-            var lastReflowRevision: UInt64 = .max
+    private func refreshActiveLayerOutput() {
+        if renderLayer == .transcript {
+            if let pane = activePane {
+                Task { [weak self] in
+                    await self?.ensureTranscriptAttached(for: pane)
+                }
+            }
+            return
+        }
+        guard let pane = paneSession else { return }
+        let revision = pane.gridRevision()
+        guard revision > 0 else { return }
+        Task { [weak self] in
+            await self?.renderPaneSnapshot(pane: pane, revision: revision)
+        }
+    }
+
+    private func renderPaneSnapshot(pane: MobilePaneSession, revision: UInt64) async {
+        guard revision > 0, self.paneSession === pane else { return }
+        let layer = self.renderLayer
+        if layer == .metal && revision != self.lastRenderedMetalRevision {
+            let bytes = await Task.detached(priority: .userInitiated) {
+                pane.packMetalFrame()
+            }.value
+            guard !Task.isCancelled, self.paneSession === pane else { return }
+            if !bytes.isEmpty {
+                self.metalFrameBytes = Data(bytes)
+                self.lastRenderedMetalRevision = revision
+                self.hasReceivedPaneFrame = true
+            }
+        } else if layer == .reflow && revision != self.lastRenderedReflowRevision {
+            // Pass targetCols == 0 so Rust unwraps desktop WRAPLINEs cleanly and
+            // SwiftUI/CoreText wraps once to the exact iPhone viewport width.
+            let lines = await Task.detached(priority: .userInitiated) {
+                pane.reflowLines(targetCols: 0, maxLines: 500)
+            }.value
+            guard !Task.isCancelled, self.paneSession === pane else { return }
+            self.reflowLines = lines
+            self.reflowRevision = revision
+            self.lastRenderedReflowRevision = revision
+            self.hasReceivedPaneFrame = true
+        }
+    }
+
+    private func startPanePollingLoop() {
+        guard let pane = paneSession else { return }
+        panePollTask?.cancel()
+        panePollTask = Task { [weak self] in
+            guard let self else { return }
+            var observedRevision = pane.gridRevision()
+
+            if observedRevision > 0 {
+                await self.renderPaneSnapshot(pane: pane, revision: observedRevision)
+            }
+
             while !Task.isCancelled {
-                guard let self else { return }
-                if let transcript {
-                    let batch = await Task.detached(priority: .utility) {
-                        transcript.pollBatch(timeoutMs: 60)
-                    }.value
-                    guard !Task.isCancelled, self.transcriptSession === transcript else { return }
-                    if let batch {
-                        if batch.reset {
-                            self.transcriptEntries = batch.entries
-                        } else {
-                            self.transcriptEntries.append(contentsOf: batch.entries)
-                        }
+                guard self.paneSession === pane, let currentPane = self.activePane else { return }
+                if !pane.isAlive() {
+                    if let host = self.hostSession, host.isConnected() {
+                        await self.resumeOrOpenActivePane(currentPane, reusing: pane)
+                    } else if self.activeHost != nil {
+                        await self.reconnectActiveHost(reason: "Session interrupted — reconnecting...")
                     }
+                    return
                 }
-                guard !Task.isCancelled else { return }
-                if let pane {
-                    // Exit immediately if the user closed/switched away from this pane;
-                    // never treat a user-initiated closeActivePane() as a dropped P2P link.
-                    guard self.paneSession === pane, let currentPane = self.activePane else { return }
-                    if !pane.isAlive() {
-                        if let host = self.hostSession, host.isConnected() {
-                            await self.openPane(currentPane, preserveLayer: true)
-                        } else if self.activeHost != nil {
-                            await self.reconnectActiveHost(reason: "Session interrupted — reconnecting...")
-                        }
-                        return
-                    }
-                    self.lastPaneConsumedOffset[pane.paneId()] = pane.consumedOffset()
-                    let currentLayer = self.renderLayer
-                    let revision = pane.gridRevision()
-                    if currentLayer == .metal && revision != lastMetalRevision {
-                        let bytes = await Task.detached(priority: .userInitiated) {
-                            pane.packMetalFrame()
-                        }.value
-                        guard !Task.isCancelled, self.paneSession === pane else { return }
-                        if !bytes.isEmpty {
-                            self.metalFrameBytes = Data(bytes)
-                            lastMetalRevision = revision
-                        }
-                    } else if currentLayer == .reflow && revision != lastReflowRevision {
-                        // Pass targetCols == 0 so Rust unwraps desktop WRAPLINEs cleanly and
-                        // SwiftUI/CoreText wraps once to the exact iPhone viewport width.
-                        let lines = await Task.detached(priority: .utility) {
-                            pane.reflowLines(targetCols: 0, maxLines: 500)
-                        }.value
-                        guard !Task.isCancelled, self.paneSession === pane else { return }
-                        self.reflowLines = lines
-                        self.reflowRevision = revision
-                        lastReflowRevision = revision
-                    }
-                    self.hasSizeLease = pane.hasSizeLease()
+
+                let nextRevision = await Task.detached(priority: .userInitiated) {
+                    pane.waitForGridChange(lastRevision: observedRevision, timeoutMs: 250)
+                }.value
+                guard !Task.isCancelled, self.paneSession === pane else { return }
+
+                self.hasSizeLease = pane.hasSizeLease()
+                if nextRevision > 0
+                    && (nextRevision != observedRevision || !self.hasReceivedPaneFrame) {
+                    observedRevision = nextRevision
+                    await self.renderPaneSnapshot(pane: pane, revision: nextRevision)
                 }
-                try? await Task.sleep(nanoseconds: 50_000_000)
             }
         }
+    }
+
+    private func startTranscriptPollingLoop(replaceOnFirstBatch: Bool) {
+        guard let transcript = transcriptSession else { return }
+        transcriptPollTask?.cancel()
+        transcriptPollTask = Task { [weak self] in
+            var pendingReplace = replaceOnFirstBatch
+            while !Task.isCancelled {
+                let batch = await Task.detached(priority: .utility) {
+                    transcript.pollBatch(timeoutMs: 250)
+                }.value
+                guard let self,
+                      !Task.isCancelled,
+                      self.transcriptSession === transcript else { return }
+                if let batch {
+                    let didSwitchSession = self.applyTranscriptBatch(
+                        batch,
+                        replaceExisting: pendingReplace
+                    )
+                    if batch.available {
+                        pendingReplace = false
+                    }
+                    if didSwitchSession,
+                       let pane = self.activePane,
+                       let hostSession = self.hostSession {
+                        await self.attachTranscript(
+                            for: pane,
+                            on: hostSession,
+                            forceFromStart: true
+                        )
+                        return
+                    }
+                } else if !transcript.isAlive() {
+                    return
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyTranscriptBatch(
+        _ batch: FfiTranscriptBatch,
+        replaceExisting: Bool
+    ) -> Bool {
+        guard batch.available else {
+            isLoadingTranscript = false
+            return false
+        }
+        isLoadingTranscript = false
+
+        // If we resumed with sinceSeq > 0 and the agent started a brand-new
+        // conversation while we were away, trigger a clean reload from seq 0.
+        if !replaceExisting,
+           !batch.reset,
+           let prevSession = lastTranscriptSessionId[batch.paneId],
+           let nextSession = batch.sessionId,
+           prevSession != nextSession {
+            lastTranscriptSessionId[batch.paneId] = nextSession
+            lastTranscriptNextSeq[batch.paneId] = 0
+            return true
+        }
+
+        if let sid = batch.sessionId {
+            lastTranscriptSessionId[batch.paneId] = sid
+        }
+        lastTranscriptNextSeq[batch.paneId] = batch.nextSeq
+
+        if batch.reset || replaceExisting {
+            self.transcriptEntries = batch.entries
+        } else if !batch.entries.isEmpty {
+            if let lastSeq = self.transcriptEntries.last?.seq {
+                let strictlyNewer = batch.entries.filter { $0.seq > lastSeq }
+                if !strictlyNewer.isEmpty {
+                    self.transcriptEntries.append(contentsOf: strictlyNewer)
+                }
+            } else {
+                self.transcriptEntries = batch.entries
+            }
+        }
+        return false
     }
 }

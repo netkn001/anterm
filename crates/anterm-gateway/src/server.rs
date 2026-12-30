@@ -538,24 +538,61 @@ async fn handle_transcript_stream(
     backend: &Arc<dyn GatewayBackend>,
 ) -> anyhow::Result<()> {
     let open: TranscriptStreamOpen = wire::read_json_msg(&mut recv).await?;
-    let initial_source = backend.pane_transcript(open.pane_id);
-    let mut tailer = match initial_source {
-        Some(src) => TranscriptTailer::new(open.pane_id, src.agent, src.session_id, src.path),
-        None => TranscriptTailer::new(open.pane_id, None, None, None),
-    };
-
+    let pane_id = open.pane_id;
+    let initial_backend = Arc::clone(backend);
     let mut cursor = open.since_seq;
-    let first = tailer.poll_since(cursor);
+
+    let (mut tailer, first) = tokio::task::spawn_blocking(move || {
+        let initial_source = initial_backend.pane_transcript(pane_id);
+        let mut tailer = match initial_source {
+            Some(src) => TranscriptTailer::new(pane_id, src.agent, src.session_id, src.path),
+            None => TranscriptTailer::new(pane_id, None, None, None),
+        };
+        let first = tailer.poll_since(cursor);
+        (tailer, first)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("transcript init task failed: {e}"))?;
+
     cursor = first.next_seq;
     wire::write_json_msg(&mut send, &first).await?;
 
     let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    let mut ticks_since_source_refresh: u8 = 0;
+
     loop {
-        interval.tick().await;
-        if let Some(src) = backend.pane_transcript(open.pane_id) {
-            tailer.update_source(src.agent, src.session_id, src.path);
+        tokio::select! {
+            _ = send.stopped() => break,
+            _ = interval.tick() => {}
         }
-        let batch = tailer.poll_since(cursor);
+
+        // Once a transcript file is already discovered, avoid opening a brand-new
+        // local control socket every 250ms — re-check source switching every 2s
+        // while continuing to poll file growth at 250ms.
+        let should_refresh_source = tailer.path().is_none() || ticks_since_source_refresh >= 7;
+        if should_refresh_source {
+            ticks_since_source_refresh = 0;
+        } else {
+            ticks_since_source_refresh = ticks_since_source_refresh.saturating_add(1);
+        }
+
+        let poll_backend = Arc::clone(backend);
+        let poll_cursor = cursor;
+        let (next_tailer, batch) = tokio::task::spawn_blocking(move || {
+            if should_refresh_source
+                && let Some(src) = poll_backend.pane_transcript(pane_id)
+            {
+                tailer.update_source(src.agent, src.session_id, src.path);
+            }
+            let batch = tailer.poll_since(poll_cursor);
+            (tailer, batch)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("transcript poll task failed: {e}"))?;
+        tailer = next_tailer;
+
         if batch.reset || !batch.entries.is_empty() {
             cursor = batch.next_seq;
             if wire::write_json_msg(&mut send, &batch).await.is_err() {

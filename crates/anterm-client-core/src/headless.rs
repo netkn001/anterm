@@ -99,10 +99,34 @@ impl HeadlessTerminal {
         }
     }
 
+    pub fn palette(&self) -> &PaletteRgba {
+        &self.palette
+    }
+
     pub fn set_palette(&mut self, palette: PaletteRgba) {
         self.palette = palette;
         self.mirror.publish(&self.term);
         self.needs_full_redraw = true;
+    }
+
+    /// Atomically replace the terminal emulator state from a staged full replay
+    /// while preserving the active palette and monotonically advancing `mirror`.
+    pub fn replace_terminal_state(&mut self, next: HeadlessTerminal) {
+        self.term = next.term;
+        self.processor = next.processor;
+        self.echo = next.echo;
+        self.consumed_offset = next.consumed_offset;
+        self.cwd = next.cwd;
+        self.agent = next.agent;
+        self.agent_session = next.agent_session;
+        self.leased_by = next.leased_by;
+        self.at_prompt = next.at_prompt;
+        self.shell_active = next.shell_active;
+        self.last_exit = next.last_exit;
+        self.exited = next.exited;
+        self.exit_code = next.exit_code;
+        self.needs_full_redraw = true;
+        self.mirror.publish(&self.term);
     }
 
     pub fn consumed_offset(&self) -> u64 {
@@ -174,9 +198,10 @@ impl HeadlessTerminal {
                 self.needs_full_redraw = true;
             }
             DaemonMsg::Size(ws) => {
-                self.resize_local(*ws);
-                self.needs_full_redraw = true;
-                summary.grid_changed = true;
+                if self.resize_local(*ws) {
+                    self.needs_full_redraw = true;
+                    summary.grid_changed = true;
+                }
             }
             DaemonMsg::Snapshot(bytes) => {
                 if !bytes.is_empty() {
@@ -283,7 +308,7 @@ impl HeadlessTerminal {
         out
     }
 
-    fn resize_local(&mut self, ws: WinSize) {
+    fn resize_local(&mut self, ws: WinSize) -> bool {
         let size = SimpleSize {
             cols: usize::from(ws.cols).max(2),
             rows: usize::from(ws.rows).max(1),
@@ -291,6 +316,9 @@ impl HeadlessTerminal {
         if self.term.columns() != size.cols || self.term.screen_lines() != size.rows {
             self.term.resize(size);
             self.mirror.publish(&self.term);
+            true
+        } else {
+            false
         }
     }
 
@@ -374,5 +402,30 @@ mod tests {
         let rows = term.reflow_lines(0, 20);
         assert_eq!(rows[0].spans[0].fg_rgba, light.fg);
         assert_eq!(rows[0].spans[0].bg_rgba, 0);
+    }
+
+    #[test]
+    fn replace_terminal_state_preserves_palette_and_advances_revision_monotonically() {
+        let mut live = HeadlessTerminal::new(40, 6);
+        let light = PaletteRgba::from_rgb24(0x1f2328, 0xffffff, &[0x24292f; 16]);
+        live.set_palette(light.clone());
+        live.apply_daemon_msg(&DaemonMsg::Output(b"before reconnect".to_vec()));
+        let rev_before = live.mirror().grid_revision();
+
+        let mut staged = HeadlessTerminal::new(80, 24);
+        staged.apply_daemon_msg(&DaemonMsg::ReplayCursor {
+            offset: 900,
+            mode: ReplayMode::Full,
+        });
+        staged.apply_daemon_msg(&DaemonMsg::Snapshot(b"fresh full replay".to_vec()));
+
+        live.replace_terminal_state(staged);
+        assert!(
+            live.mirror().grid_revision() > rev_before,
+            "replacing state must strictly advance grid_revision"
+        );
+        assert_eq!(live.consumed_offset(), 900);
+        assert_eq!(live.palette(), &light);
+        assert_eq!(live.visible_lines()[0], "fresh full replay");
     }
 }

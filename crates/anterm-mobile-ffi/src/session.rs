@@ -18,13 +18,13 @@ use anterm_gateway::{
     ThemeStreamOpen, TranscriptStreamOpen,
 };
 use anterm_protocol::cli_agent::AgentStatus;
-use anterm_protocol::pane::{ClientMsg, LeaseRequest, WinSize};
+use anterm_protocol::pane::{ClientMsg, DaemonMsg, LeaseRequest, ReplayMode, WinSize};
 use anterm_protocol::util::{unix_now, write_atomic_private};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::types::{
     FfiAgentStatus, FfiFileEntry, FfiGitChangedFile, FfiGitDiffSnapshot, FfiHostTheme,
@@ -244,8 +244,18 @@ impl MobileClient {
         Ok(paired)
     }
 
-    /// Connect to a paired host over E2EE `iroh` QUIC.
+    /// Connect to a paired host over E2EE `iroh` QUIC (12s default timeout).
     pub fn connect_host(&self, host_node_id: String) -> Result<Arc<MobileHostSession>, MobileError> {
+        self.connect_host_with_timeout(host_node_id, 12_000)
+    }
+
+    /// Connect to a paired host over E2EE `iroh` QUIC with an explicit timeout
+    /// so foreground reconnects can fail fast on transient post-wake hiccups.
+    pub fn connect_host_with_timeout(
+        &self,
+        host_node_id: String,
+        timeout_ms: u64,
+    ) -> Result<Arc<MobileHostSession>, MobileError> {
         let host = self
             .hosts
             .lock()
@@ -260,10 +270,13 @@ impl MobileClient {
         let lan_addrs = host.direct_addrs.clone();
         let lan_only = relay.is_none();
         let node_id = host.host_node_id.clone();
+        let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 30_000));
 
         let (client, conn) = self.rt.block_on(async move {
             let client = GatewayClient::bind(secret_key, relay.as_deref(), lan_only).await?;
-            let conn = client.connect(&node_id, &lan_addrs, relay.as_deref()).await?;
+            let conn = client
+                .connect_with_timeout(&node_id, &lan_addrs, relay.as_deref(), timeout)
+                .await?;
             Ok::<_, anyhow::Error>((client, conn))
         })?;
 
@@ -275,8 +288,7 @@ impl MobileClient {
             .get(&host.host_node_id)
             .cloned();
         let current_theme = Arc::new(Mutex::new(cached_for_host.clone()));
-        let open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>> = Arc::new(Mutex::new(Vec::new()));
         let (theme_ev_tx, theme_ev_rx) = mpsc::unbounded_channel::<()>();
 
         let theme_task = spawn_host_theme_sync(
@@ -308,6 +320,35 @@ impl MobileClient {
     }
 }
 
+/// Shared terminal state and monotonic revision broadcast channel owned by a
+/// [`MobilePaneSession`] (and preserved across reconnects via `resume_pane`).
+struct PaneLiveTarget {
+    term: Mutex<HeadlessTerminal>,
+    rev_tx: watch::Sender<u64>,
+}
+
+impl PaneLiveTarget {
+    fn new(term: HeadlessTerminal, initial_rev: u64) -> Self {
+        let (rev_tx, _rx) = watch::channel(initial_rev);
+        Self {
+            term: Mutex::new(term),
+            rev_tx,
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        *self.rev_tx.borrow()
+    }
+
+    fn bump_revision(&self) {
+        self.rev_tx.send_modify(|rev| *rev = rev.saturating_add(1));
+    }
+
+    fn wake_waiters(&self) {
+        self.rev_tx.send_modify(|_| {});
+    }
+}
+
 /// Active E2EE QUIC session to one paired host.
 #[derive(uniffi::Object)]
 pub struct MobileHostSession {
@@ -319,7 +360,7 @@ pub struct MobileHostSession {
     control: Mutex<Option<Arc<GatewayControlClient>>>,
     connected: AtomicBool,
     current_theme: Arc<Mutex<Option<HostThemeSnapshot>>>,
-    open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>>,
+    open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>>,
     /// Retained so `theme_ev_rx` never yields `None` when connected to older
     /// desktop hosts that do not support `StreamKind::Theme`.
     _theme_ev_tx: mpsc::UnboundedSender<()>,
@@ -383,6 +424,253 @@ impl MobileHostSession {
             }
         })
     }
+
+    fn attach_pane_target(
+        &self,
+        pane_id: u64,
+        target: Arc<PaneLiveTarget>,
+        resume_offset: u64,
+    ) -> Result<Arc<MobilePaneSession>, MobileError> {
+        let conn = self.conn.clone();
+        let since_offset = (resume_offset > 0).then_some(resume_offset);
+        let stream: GatewayPaneStream = self.rt.block_on(async move {
+            conn.open_pane(PaneStreamOpen {
+                pane_id,
+                route_key: None,
+                since_offset,
+                compress_zstd: true,
+            })
+            .await
+        })?;
+
+        {
+            let mut panes = self.open_panes.lock().unwrap_or_else(|e| e.into_inner());
+            panes.retain(|w| w.strong_count() > 0);
+            if !panes
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, &target)))
+            {
+                panes.push(Arc::downgrade(&target));
+            }
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = spawn_pane_stream_task(
+            &self.rt,
+            stream,
+            Arc::clone(&target),
+            rx,
+            Arc::clone(&alive),
+            resume_offset,
+        );
+
+        Ok(Arc::new(MobilePaneSession {
+            pane_id,
+            device_name: self.device_name.clone(),
+            rt: Arc::clone(&self.rt),
+            target,
+            tx,
+            alive,
+            has_lease: AtomicBool::new(false),
+            task: Mutex::new(Some(handle)),
+        }))
+    }
+}
+
+/// Off-screen staging buffer for initial `ObserveSince` replay (`Full` or `Delta`).
+///
+/// Prevents the UI from ever flashing an empty terminal or intermediate historical
+/// segments while the daemon streams a multi-segment replay; commits atomically
+/// as soon as post-replay metadata/live output arrives or after a brief quiet window.
+struct StagingReplay {
+    mode: ReplayMode,
+    full_term: Option<HeadlessTerminal>,
+    delta_msgs: Vec<DaemonMsg>,
+    expect_snapshot: bool,
+    saw_size: bool,
+    saw_sized_snapshot: bool,
+    deadline: tokio::time::Instant,
+}
+
+fn spawn_pane_stream_task(
+    rt: &tokio::runtime::Runtime,
+    mut stream: GatewayPaneStream,
+    target: Arc<PaneLiveTarget>,
+    mut rx: mpsc::UnboundedReceiver<ClientMsg>,
+    alive: Arc<AtomicBool>,
+    prev_consumed_offset: u64,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn(async move {
+        let mut staging: Option<StagingReplay> = None;
+
+        loop {
+            let deadline = staging.as_ref().map(|st| st.deadline);
+            let settle_sleep = async move {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(settle_sleep);
+
+            tokio::select! {
+                maybe_out = rx.recv() => {
+                    match maybe_out {
+                        Some(msg) => {
+                            if stream.send_msg(&msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = &mut settle_sleep, if deadline.is_some() => {
+                    if let Some(st) = staging.take() {
+                        commit_staging(&target, st, None);
+                    }
+                }
+                incoming = stream.recv_msg() => {
+                    match incoming {
+                        Ok(daemon_msg) => {
+                            match &daemon_msg {
+                                DaemonMsg::ReplayCursor { offset, mode } => {
+                                    if let Some(prev) = staging.take() {
+                                        commit_staging(&target, prev, None);
+                                    }
+                                    match mode {
+                                        ReplayMode::Full => {
+                                            let palette = target
+                                                .term
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .palette()
+                                                .clone();
+                                            let mut full_term = HeadlessTerminal::new(100, 30);
+                                            full_term.set_palette(palette);
+                                            full_term.apply_daemon_msg(&daemon_msg);
+                                            staging = Some(StagingReplay {
+                                                mode: ReplayMode::Full,
+                                                full_term: Some(full_term),
+                                                delta_msgs: Vec::new(),
+                                                expect_snapshot: true,
+                                                saw_size: false,
+                                                saw_sized_snapshot: false,
+                                                deadline: tokio::time::Instant::now()
+                                                    + Duration::from_millis(1500),
+                                            });
+                                        }
+                                        ReplayMode::Delta => {
+                                            let expect_snapshot = *offset > prev_consumed_offset;
+                                            let wait_ms = if expect_snapshot { 1500 } else { 40 };
+                                            staging = Some(StagingReplay {
+                                                mode: ReplayMode::Delta,
+                                                full_term: None,
+                                                delta_msgs: vec![daemon_msg],
+                                                expect_snapshot,
+                                                saw_size: false,
+                                                saw_sized_snapshot: false,
+                                                deadline: tokio::time::Instant::now()
+                                                    + Duration::from_millis(wait_ms),
+                                            });
+                                        }
+                                    }
+                                }
+                                DaemonMsg::Size(_) | DaemonMsg::Snapshot(_) if staging.is_some() => {
+                                    if let Some(st) = staging.as_mut() {
+                                        if matches!(daemon_msg, DaemonMsg::Size(_)) {
+                                            st.saw_size = true;
+                                        } else if st.mode == ReplayMode::Delta || st.saw_size {
+                                            st.saw_sized_snapshot = true;
+                                        }
+                                        if let Some(full) = st.full_term.as_mut() {
+                                            full.apply_daemon_msg(&daemon_msg);
+                                        } else {
+                                            st.delta_msgs.push(daemon_msg);
+                                        }
+                                        if st.saw_sized_snapshot
+                                            || (!st.expect_snapshot && st.saw_size)
+                                        {
+                                            // Normal panes commit in 0ms on the trailing
+                                            // metadata frame (`Prompt`/`Cwd`/`Agent`);
+                                            // 150ms quiet window protects multi-segment
+                                            // replays over cellular links from committing
+                                            // an older segment prematurely.
+                                            st.deadline = tokio::time::Instant::now()
+                                                + Duration::from_millis(150);
+                                        }
+                                    }
+                                }
+                                DaemonMsg::Error(_) => {
+                                    // Do not commit a partial replay on daemon error.
+                                    break;
+                                }
+                                _ => {
+                                    if let Some(st) = staging.take() {
+                                        commit_staging(&target, st, Some(&daemon_msg));
+                                    } else {
+                                        let summary = {
+                                            let mut guard = target
+                                                .term
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.apply_daemon_msg(&daemon_msg)
+                                        };
+                                        if summary.grid_changed || target.revision() == 0 {
+                                            target.bump_revision();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        alive.store(false, Ordering::Relaxed);
+        target.wake_waiters();
+    })
+}
+
+fn commit_staging(
+    target: &PaneLiveTarget,
+    st: StagingReplay,
+    trailing: Option<&DaemonMsg>,
+) {
+    let mut should_bump = false;
+    {
+        let mut guard = target.term.lock().unwrap_or_else(|e| e.into_inner());
+        match st.mode {
+            ReplayMode::Full => {
+                if let Some(mut full_term) = st.full_term {
+                    if let Some(msg) = trailing {
+                        full_term.apply_daemon_msg(msg);
+                    }
+                    guard.replace_terminal_state(full_term);
+                    should_bump = true;
+                }
+            }
+            ReplayMode::Delta => {
+                for msg in &st.delta_msgs {
+                    if guard.apply_daemon_msg(msg).grid_changed {
+                        should_bump = true;
+                    }
+                }
+                if let Some(msg) = trailing
+                    && guard.apply_daemon_msg(msg).grid_changed
+                {
+                    should_bump = true;
+                }
+                if target.revision() == 0 {
+                    should_bump = true;
+                }
+            }
+        }
+    }
+    if should_bump {
+        target.bump_revision();
+    }
 }
 
 #[uniffi::export]
@@ -425,6 +713,21 @@ impl MobileHostSession {
         true
     }
 
+    /// Notify `iroh` that the mobile network interface changed (e.g. Wi-Fi <-> 5G
+    /// handoff or iOS foreground resume) so QUIC migrates paths promptly.
+    pub fn notify_network_change(&self) {
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(client) = client {
+            self.rt.spawn(async move {
+                client.network_change().await;
+            });
+        }
+    }
+
     /// Actively probe whether the E2EE QUIC connection and control stream are
     /// still responsive (used on iOS foreground resume to detect dead/suspended
     /// sockets quickly without waiting for a full 30s QUIC idle timeout).
@@ -432,14 +735,24 @@ impl MobileHostSession {
         if !self.is_connected() {
             return false;
         }
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Ok(ctrl) = self.ensure_control() else {
             self.connected.store(false, Ordering::Relaxed);
             return false;
         };
-        let dur = Duration::from_millis(timeout_ms.clamp(300, 10_000));
+        let dur = Duration::from_millis(timeout_ms.clamp(200, 10_000));
         let ok = self
             .rt
-            .block_on(async { ctrl.request_with_timeout(ControlRequest::Routes, dur).await })
+            .block_on(async {
+                if let Some(client) = client {
+                    client.network_change().await;
+                }
+                ctrl.request_with_timeout(ControlRequest::Ping, dur).await
+            })
             .is_ok();
         if !ok {
             self.connected.store(false, Ordering::Relaxed);
@@ -454,22 +767,54 @@ impl MobileHostSession {
 
     /// Fetch the live desktop workspace snapshot (tabs, split panes, tags,
     /// coding-agent statuses, active listening ports, and SSH/WSL routes).
+    /// Pipelines metadata and per-pane port lookups concurrently (~2 RTTs total
+    /// instead of 3 + N serial RTTs).
     pub fn fetch_workspace(&self) -> Result<FfiWorkspaceSnapshot, MobileError> {
         let ctrl = self.ensure_control()?;
-        let (machine, agent_states, routes) = match self.rt.block_on(async {
-            let machine = match ctrl.request(ControlRequest::MachineGet).await? {
+        let (machine, agent_states, routes, ports_by_pane) = match self.rt.block_on(async {
+            let (machine_res, agents_res, routes_res) = tokio::join!(
+                ctrl.request(ControlRequest::MachineGet),
+                ctrl.request(ControlRequest::AgentStates),
+                ctrl.request(ControlRequest::Routes),
+            );
+            let machine = match machine_res? {
                 ReplyOk::MachineTree(m) => *m,
                 other => anyhow::bail!("unexpected MachineGet reply: {other:?}"),
             };
-            let agents = match ctrl.request(ControlRequest::AgentStates).await {
+            let agents = match agents_res {
                 Ok(ReplyOk::AgentStates(states)) => states,
                 _ => Vec::new(),
             };
-            let routes = match ctrl.request(ControlRequest::Routes).await {
+            let routes = match routes_res {
                 Ok(ReplyOk::Routes(routes)) => routes,
                 _ => Vec::new(),
             };
-            Ok::<_, anyhow::Error>((machine, agents, routes))
+
+            let mut ports_by_pane: HashMap<u64, Vec<u16>> = HashMap::new();
+            let mut join_set = tokio::task::JoinSet::new();
+            for pane in machine.panes.iter().filter(|p| p.live) {
+                let pane_id = pane.id;
+                let ctrl_clone = Arc::clone(&ctrl);
+                join_set.spawn(async move {
+                    let res = ctrl_clone
+                        .request_with_timeout(
+                            ControlRequest::PaneProcs { pane_id },
+                            Duration::from_millis(1500),
+                        )
+                        .await;
+                    (pane_id, res)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((pane_id, Ok(ReplyOk::PaneProcs(procs)))) = joined {
+                    let mut ports: Vec<u16> = procs.ports.into_iter().map(|p| p.port).collect();
+                    ports.sort_unstable();
+                    ports.dedup();
+                    ports_by_pane.insert(pane_id, ports);
+                }
+            }
+
+            Ok::<_, anyhow::Error>((machine, agents, routes, ports_by_pane))
         }) {
             Ok(tuple) => tuple,
             Err(e) => {
@@ -480,18 +825,6 @@ impl MobileHostSession {
                 return Err(e.into());
             }
         };
-
-        let mut ports_by_pane: HashMap<u64, Vec<u16>> = HashMap::new();
-        for pane in machine.panes.iter().filter(|p| p.live) {
-            if let Ok(ReplyOk::PaneProcs(procs)) = self.rt.block_on(
-                ctrl.request(ControlRequest::PaneProcs { pane_id: pane.id }),
-            ) {
-                let mut ports: Vec<u16> = procs.ports.into_iter().map(|p| p.port).collect();
-                ports.sort_unstable();
-                ports.dedup();
-                ports_by_pane.insert(pane.id, ports);
-            }
-        }
 
         Ok(build_workspace_snapshot(
             &self.host.host_name,
@@ -827,18 +1160,6 @@ impl MobileHostSession {
         pane_id: u64,
         resume_offset: u64,
     ) -> Result<Arc<MobilePaneSession>, MobileError> {
-        let conn = self.conn.clone();
-        let since_offset = (resume_offset > 0).then_some(resume_offset);
-        let mut stream: GatewayPaneStream = self.rt.block_on(async move {
-            conn.open_pane(PaneStreamOpen {
-                pane_id,
-                route_key: None,
-                since_offset,
-                compress_zstd: true,
-            })
-            .await
-        })?;
-
         let mut headless = HeadlessTerminal::new(100, 30);
         if let Some(theme) = self
             .current_theme
@@ -848,53 +1169,34 @@ impl MobileHostSession {
         {
             headless.set_palette(host_theme_to_palette(theme));
         }
-        let term = Arc::new(Mutex::new(headless));
+        let target = Arc::new(PaneLiveTarget::new(headless, 0));
+        self.attach_pane_target(pane_id, target, resume_offset)
+    }
+
+    /// Reattach an existing [`MobilePaneSession`] onto this (reconnected) host
+    /// session while preserving its in-memory `HeadlessTerminal`, using
+    /// `ObserveSince` delta replay so only bytes produced while away are shipped
+    /// and the UI never flashes blank or older scrollback segments.
+    pub fn resume_pane(
+        &self,
+        existing: Arc<MobilePaneSession>,
+    ) -> Result<Arc<MobilePaneSession>, MobileError> {
+        existing.pause_stream();
+        let pane_id = existing.pane_id;
+        let resume_offset = existing.consumed_offset();
+        if let Some(theme) = self
+            .current_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
         {
-            let mut panes = self.open_panes.lock().unwrap_or_else(|e| e.into_inner());
-            panes.retain(|w| w.strong_count() > 0);
-            panes.push(Arc::downgrade(&term));
-        }
-        let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
-        let alive = Arc::new(AtomicBool::new(true));
-
-        let term_bg = Arc::clone(&term);
-        let alive_bg = Arc::clone(&alive);
-        let handle = self.rt.spawn(async move {
-            loop {
-                tokio::select! {
-                    maybe_out = rx.recv() => {
-                        match maybe_out {
-                            Some(msg) => {
-                                if stream.send_msg(&msg).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    incoming = stream.recv_msg() => {
-                        match incoming {
-                            Ok(daemon_msg) => {
-                                let mut guard = term_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.apply_daemon_msg(&daemon_msg);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
+            let palette = host_theme_to_palette(theme);
+            let mut guard = existing.target.term.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.palette() != &palette {
+                guard.set_palette(palette);
             }
-            alive_bg.store(false, Ordering::Relaxed);
-        });
-
-        Ok(Arc::new(MobilePaneSession {
-            pane_id,
-            device_name: self.device_name.clone(),
-            term,
-            tx,
-            alive,
-            has_lease: AtomicBool::new(false),
-            task: Mutex::new(Some(handle)),
-        }))
+        }
+        self.attach_pane_target(pane_id, Arc::clone(&existing.target), resume_offset)
     }
 
     /// Open a Layer 1 native coding-agent transcript stream (`StreamKind::Transcript`).
@@ -912,6 +1214,8 @@ impl MobileHostSession {
         let (tx, rx) = mpsc::unbounded_channel::<FfiTranscriptBatch>();
         let cached = Arc::new(Mutex::new(Vec::<FfiTranscriptEntry>::new()));
         let cached_bg = Arc::clone(&cached);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_bg = Arc::clone(&alive);
         let handle = self.rt.spawn(async move {
             while let Ok(batch) = stream.next_batch().await {
                 let ffi_batch: FfiTranscriptBatch = batch.into();
@@ -926,12 +1230,14 @@ impl MobileHostSession {
                     break;
                 }
             }
+            alive_bg.store(false, Ordering::Relaxed);
         });
 
         Ok(Arc::new(MobileTranscriptSession {
             rt: Arc::clone(&self.rt),
             rx: Mutex::new(rx),
             cached,
+            alive,
             task: Mutex::new(Some(handle)),
         }))
     }
@@ -1013,7 +1319,8 @@ impl MobileHostSession {
 pub struct MobilePaneSession {
     pane_id: u64,
     device_name: String,
-    term: Arc<Mutex<HeadlessTerminal>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    target: Arc<PaneLiveTarget>,
     tx: mpsc::UnboundedSender<ClientMsg>,
     alive: Arc<AtomicBool>,
     has_lease: AtomicBool,
@@ -1031,19 +1338,33 @@ impl MobilePaneSession {
     }
 
     pub fn consumed_offset(&self) -> u64 {
-        self.term
+        self.target
+            .term
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .consumed_offset()
     }
 
-    /// Monotonic revision bumped whenever the terminal grid changes.
+    /// Monotonic revision bumped whenever a committed terminal grid update lands.
+    /// Remains `0` on a brand-new pane until its initial replay completes atomically.
     pub fn grid_revision(&self) -> u64 {
-        self.term
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mirror()
-            .grid_revision()
+        self.target.revision()
+    }
+
+    /// Wait up to `timeout_ms` for `grid_revision()` to differ from `last_revision`
+    /// (or for the pane stream to end), waking immediately with sub-millisecond
+    /// latency when new output arrives instead of fixed-interval polling.
+    pub fn wait_for_grid_change(&self, last_revision: u64, timeout_ms: u64) -> u64 {
+        let mut rx = self.target.rev_tx.subscribe();
+        let current = *rx.borrow_and_update();
+        if current != last_revision || !self.is_alive() {
+            return current;
+        }
+        let dur = Duration::from_millis(timeout_ms.clamp(10, 5_000));
+        self.rt.block_on(async {
+            let _ = tokio::time::timeout(dur, rx.changed()).await;
+            *rx.borrow()
+        })
     }
 
     pub fn has_size_lease(&self) -> bool {
@@ -1053,7 +1374,8 @@ impl MobilePaneSession {
     /// Pack the visible terminal grid into a compact 24-byte header + 16-byte/cell
     /// binary frame ready for direct Metal vertex/instance buffer upload.
     pub fn pack_metal_frame(&self) -> Vec<u8> {
-        self.term
+        self.target
+            .term
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pack_frame()
@@ -1063,7 +1385,7 @@ impl MobilePaneSession {
     /// Pass `target_cols == 0` to emit clean unwrapped logical lines for native
     /// pixel-accurate mobile text wrapping (zero double-wrapping).
     pub fn reflow_lines(&self, target_cols: u16, max_lines: u32) -> Vec<FfiReflowLine> {
-        let guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.target.term.lock().unwrap_or_else(|e| e.into_inner());
         let cols = if target_cols == 0 {
             0
         } else {
@@ -1092,10 +1414,14 @@ impl MobilePaneSession {
     }
 
     pub fn scroll_display(&self, delta: i32) {
-        self.term
+        self.target
+            .term
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .scroll_display(delta);
+        if self.target.revision() > 0 {
+            self.target.bump_revision();
+        }
     }
 
     pub fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), MobileError> {
@@ -1103,7 +1429,7 @@ impl MobilePaneSession {
             return Ok(());
         }
         {
-            let mut guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.target.term.lock().unwrap_or_else(|e| e.into_inner());
             guard.observe_local_input(&bytes);
         }
         self.tx
@@ -1151,12 +1477,19 @@ impl MobilePaneSession {
         Ok(())
     }
 
-    pub fn close(&self) {
-        let _ = self.release_size_lease();
+    /// Stop the background stream reader task without discarding the in-memory
+    /// `HeadlessTerminal`, so a subsequent `resume_pane` can catch up via delta.
+    pub fn pause_stream(&self) {
         self.alive.store(false, Ordering::Relaxed);
         if let Some(handle) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
+        self.target.wake_waiters();
+    }
+
+    pub fn close(&self) {
+        let _ = self.release_size_lease();
+        self.pause_stream();
     }
 }
 
@@ -1166,11 +1499,16 @@ pub struct MobileTranscriptSession {
     rt: Arc<tokio::runtime::Runtime>,
     rx: Mutex<mpsc::UnboundedReceiver<FfiTranscriptBatch>>,
     cached: Arc<Mutex<Vec<FfiTranscriptEntry>>>,
+    alive: Arc<AtomicBool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[uniffi::export]
 impl MobileTranscriptSession {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
     /// Wait up to `timeout_ms` for the next incremental transcript batch.
     pub fn poll_batch(&self, timeout_ms: u64) -> Option<FfiTranscriptBatch> {
         let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -1191,6 +1529,7 @@ impl MobileTranscriptSession {
     }
 
     pub fn close(&self) {
+        self.alive.store(false, Ordering::Relaxed);
         if let Some(handle) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
@@ -1272,7 +1611,7 @@ fn spawn_host_theme_sync(
     storage_dir: PathBuf,
     theme_cache: Arc<Mutex<CachedHostThemes>>,
     current_theme: Arc<Mutex<Option<HostThemeSnapshot>>>,
-    open_panes: Arc<Mutex<Vec<Weak<Mutex<HeadlessTerminal>>>>>,
+    open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>>,
     theme_ev_tx: mpsc::UnboundedSender<()>,
     cached_theme_id: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
@@ -1311,15 +1650,20 @@ fn spawn_host_theme_sync(
                 }
             }
             if changed {
-                let live_terms: Vec<Arc<Mutex<HeadlessTerminal>>> = {
+                let live_targets: Vec<Arc<PaneLiveTarget>> = {
                     let mut panes = open_panes.lock().unwrap_or_else(|e| e.into_inner());
                     panes.retain(|w| w.strong_count() > 0);
                     panes.iter().filter_map(Weak::upgrade).collect()
                 };
-                for term in live_terms {
-                    term.lock()
+                for target in live_targets {
+                    target
+                        .term
+                        .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .set_palette(palette.clone());
+                    if target.revision() > 0 {
+                        target.bump_revision();
+                    }
                 }
                 let _ = theme_ev_tx.send(());
             }

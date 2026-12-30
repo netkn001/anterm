@@ -26,7 +26,7 @@ struct WorkbenchView: View {
                 if store.activeHost == nil {
                     pairedHostsLandingSection
                 } else {
-                    if !store.isConnected || store.isReconnecting {
+                    if store.showReconnectingBanner || (!store.isConnected && !store.isReconnecting) {
                         connectionAlertStrip
                     }
 
@@ -129,7 +129,12 @@ struct WorkbenchView: View {
 
                 if !store.isConnected && !store.isReconnecting {
                     Button {
-                        Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
+                        Task {
+                            await store.reconnectActiveHost(
+                                reason: "Reconnecting...",
+                                showBannerImmediately: true
+                            )
+                        }
                     } label: {
                         Label("Reconnect", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -225,7 +230,12 @@ struct WorkbenchView: View {
                     .foregroundStyle(theme.warning)
                 Spacer()
                 Button("Reconnect") {
-                    Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
+                    Task {
+                        await store.reconnectActiveHost(
+                            reason: "Reconnecting...",
+                            showBannerImmediately: true
+                        )
+                    }
                 }
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderedProminent)

@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::wire;
 
 /// Client-side `iroh` endpoint managing E2EE connections to desktop/server hosts.
+#[derive(Clone)]
 pub struct GatewayClient {
     endpoint: Endpoint,
 }
@@ -57,6 +58,12 @@ impl GatewayClient {
 
     pub fn node_id(&self) -> String {
         self.endpoint.id().to_string()
+    }
+
+    /// Notify the underlying `iroh` endpoint that the OS network state or
+    /// foreground lifecycle changed (rebinds sockets & probes relay promptly).
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
     }
 
     /// Perform single-use QR pairing against the host named in `bundle`.
@@ -92,21 +99,35 @@ impl GatewayClient {
         Ok(reply)
     }
 
-    /// Open a persistent E2EE QUIC connection to an already-paired host.
+    /// Open a persistent E2EE QUIC connection to an already-paired host with a
+    /// default 12-second timeout.
     pub async fn connect(
         &self,
         node_id: &str,
         lan_addrs: &[String],
         relay_url: Option<&str>,
     ) -> anyhow::Result<GatewayConnection> {
+        self.connect_with_timeout(node_id, lan_addrs, relay_url, Duration::from_secs(12))
+            .await
+    }
+
+    /// Open a persistent E2EE QUIC connection to an already-paired host with an
+    /// explicit timeout so mobile foreground retries fail fast instead of
+    /// stalling for 12s on a transient post-wake interface hiccup.
+    pub async fn connect_with_timeout(
+        &self,
+        node_id: &str,
+        lan_addrs: &[String],
+        relay_url: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<GatewayConnection> {
         let addr = build_endpoint_addr(node_id, lan_addrs, relay_url)?;
-        let conn = tokio::time::timeout(
-            Duration::from_secs(12),
-            self.endpoint.connect(addr, GATEWAY_ALPN),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("gateway connect timed out after 12s"))?
-        .map_err(|e| anyhow::anyhow!("gateway connect failed: {e}"))?;
+        let conn = tokio::time::timeout(timeout, self.endpoint.connect(addr, GATEWAY_ALPN))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("gateway connect timed out after {}ms", timeout.as_millis())
+            })?
+            .map_err(|e| anyhow::anyhow!("gateway connect failed: {e}"))?;
         Ok(GatewayConnection { conn })
     }
 

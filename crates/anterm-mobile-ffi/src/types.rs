@@ -254,6 +254,7 @@ pub struct FfiTranscriptBatch {
     pub entries: Vec<FfiTranscriptEntry>,
     pub next_seq: u64,
     pub reset: bool,
+    pub available: bool,
 }
 
 impl From<TranscriptBatch> for FfiTranscriptBatch {
@@ -264,6 +265,7 @@ impl From<TranscriptBatch> for FfiTranscriptBatch {
             entries: batch.entries.into_iter().map(Into::into).collect(),
             next_seq: batch.next_seq,
             reset: batch.reset,
+            available: batch.available,
         }
     }
 }

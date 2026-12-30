@@ -50,7 +50,7 @@ pub mod cell_style {
 }
 
 /// Pre-resolved RGBA palette (`0xRRGGBBAA`) matching the active theme.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteRgba {
     pub fg: u32,
     pub bg: u32,

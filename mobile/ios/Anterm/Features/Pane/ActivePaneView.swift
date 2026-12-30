@@ -159,38 +159,6 @@ struct ActivePaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if store.isReconnecting || !store.isConnected {
-                HStack(spacing: 8) {
-                    if store.isReconnecting {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(store.connectionStatus)
-                            .font(.caption)
-                            .foregroundStyle(theme.warning)
-                    } else {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.caption)
-                            .foregroundStyle(theme.warning)
-                        Text(store.connectionStatus)
-                            .font(.caption)
-                            .foregroundStyle(theme.warning)
-                        Spacer()
-                        Button("Reconnect") {
-                            Task { await store.reconnectActiveHost(reason: "Reconnecting...") }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                    }
-                    if store.isReconnecting {
-                        Spacer()
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, isCompactHeight ? 4 : 6)
-                .background(theme.warning.opacity(theme.isDark ? 0.14 : 0.10))
-            }
-
             ZStack(alignment: .bottomTrailing) {
                 Group {
                     switch store.renderLayer {
@@ -205,12 +173,25 @@ struct ActivePaneView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea(.container, edges: extendContentToBottomEdge ? .bottom : [])
 
+                if store.showReconnectingBanner || (!store.isConnected && !store.isReconnecting) {
+                    floatingConnectionPill
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .padding(.top, isCompactHeight ? 6 : 10)
+                        .padding(.horizontal, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .zIndex(20)
+                }
+
                 if showFloatingDock {
                     floatingActionDock
                         .zIndex(10)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(
+                .easeInOut(duration: 0.18),
+                value: store.showReconnectingBanner || (!store.isConnected && !store.isReconnecting)
+            )
 
             if livePane.agentStatus == .waiting {
                 quickApprovalBar
@@ -612,6 +593,50 @@ struct ActivePaneView: View {
         }
     }
 
+    private var floatingConnectionPill: some View {
+        HStack(spacing: 8) {
+            if store.isReconnecting {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(store.connectionStatus)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.warning)
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.warning)
+                Text(store.connectionStatus)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.warning)
+                    .lineLimit(1)
+                Button("Reconnect") {
+                    Task {
+                        await store.reconnectActiveHost(
+                            reason: "Reconnecting...",
+                            showBannerImmediately: true
+                        )
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(
+            theme.elevatedSurface.opacity(theme.isDark ? 0.78 : 0.88),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .stroke(theme.warning.opacity(0.45), lineWidth: 0.9)
+        )
+        .shadow(color: theme.shadowColor, radius: 6, y: 2)
+    }
+
     // MARK: - Layer 1: Native Agent Transcript Stream (0% PC PTY impact)
 
     private var groupedTranscriptBlocks: [TranscriptDisplayBlock] {
@@ -620,116 +645,153 @@ struct ActivePaneView: View {
 
     private var transcriptStreamView: some View {
         let blocks = groupedTranscriptBlocks
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: isCompactHeight ? 8 : 10) {
-                    if blocks.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "sparkles")
-                                .font(.title2)
-                                .foregroundStyle(theme.mutedForeground)
-                            Text("Waiting for agent transcript...")
-                                .font(.subheadline)
-                                .foregroundStyle(theme.mutedForeground)
-                            Text("Zero interference with desktop PTY layout.")
-                                .font(.caption)
-                                .foregroundStyle(theme.mutedForeground.opacity(0.75))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, isCompactHeight ? 24 : 48)
+        return Group {
+            if blocks.isEmpty {
+                VStack(spacing: 8) {
+                    if store.isLoadingTranscript {
+                        ProgressView()
+                            .controlSize(.small)
                     } else {
-                        ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
-                            switch block {
-                            case .single(let entry):
-                                TranscriptEntryCard(entry: entry, theme: theme) {
-                                    selectedDiffEntry = entry
-                                    showTranscriptDiffSheet = true
+                        Image(systemName: "sparkles")
+                            .font(.title2)
+                            .foregroundStyle(theme.mutedForeground)
+                    }
+                    Text(
+                        store.isLoadingTranscript
+                            ? "Loading agent transcript..."
+                            : "Waiting for agent transcript..."
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(theme.mutedForeground)
+                    Text("Zero interference with desktop PTY layout.")
+                        .font(.caption)
+                        .foregroundStyle(theme.mutedForeground.opacity(0.75))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.top, isCompactHeight ? 24 : 48)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if composerFocused { dismissKeyboard() }
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: isCompactHeight ? 8 : 10) {
+                                ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
+                                    switch block {
+                                    case .single(let entry):
+                                        TranscriptEntryCard(entry: entry, theme: theme) {
+                                            selectedDiffEntry = entry
+                                            showTranscriptDiffSheet = true
+                                        }
+                                    case .activityGroup(let entries):
+                                        let isLiveTail = idx == blocks.count - 1 && livePane.agentStatus == .working
+                                        TranscriptActivityGroupCard(
+                                            entries: entries,
+                                            isLiveWorking: isLiveTail,
+                                            theme: theme
+                                        )
+                                    }
                                 }
-                            case .activityGroup(let entries):
-                                let isLiveTail = idx == blocks.count - 1 && livePane.agentStatus == .working
-                                TranscriptActivityGroupCard(
-                                    entries: entries,
-                                    isLiveWorking: isLiveTail,
-                                    theme: theme
-                                )
+
+                                Color.clear
+                                    .frame(height: bottomScrollClearance)
+                                    .id("transcript-bottom")
+                            }
+                            .padding(.horizontal, isCompactHeight ? 10 : 14)
+                            .padding(.vertical, isCompactHeight ? 6 : 12)
+                            .background(
+                                GeometryReader { contentGeo in
+                                    Color.clear
+                                        .onAppear {
+                                            if !usesNativeScrollGeometry {
+                                                transcriptContentHeight = contentGeo.size.height
+                                            }
+                                        }
+                                        .onChange(of: contentGeo.size.height) { _, newHeight in
+                                            if !usesNativeScrollGeometry {
+                                                transcriptContentHeight = newHeight
+                                                if !transcriptIsUserScrolling
+                                                    && transcriptFollowBottom
+                                                    && transcriptContentOverflows {
+                                                    scrollTranscriptToBottom(proxy, animated: false)
+                                                }
+                                            }
+                                        }
+                                }
+                            )
+                        }
+                        .applyBottomDefaultScrollAnchor(followBottom: transcriptFollowBottom)
+                        .trackScrollOverflow(
+                            onMetricsChange: { metrics in
+                                transcriptViewportHeight = metrics.containerHeight
+                                transcriptContentHeight = metrics.contentHeight
+                                if transcriptIsUserScrolling {
+                                    transcriptFollowBottom = metrics.isNearBottom
+                                } else if !metrics.overflows {
+                                    transcriptFollowBottom = true
+                                } else if transcriptFollowBottom && !metrics.isNearBottom {
+                                    scrollTranscriptToBottom(proxy, animated: false, force: true)
+                                }
+                            },
+                            onUserScrollingChange: { isUserScrolling in
+                                transcriptIsUserScrolling = isUserScrolling
+                                if isUserScrolling {
+                                    transcriptScrollTask?.cancel()
+                                }
+                            },
+                            onFallbackViewportHeightChange: { height in
+                                transcriptViewportHeight = height
+                            }
+                        )
+                        .scrollDismissesKeyboard(.interactively)
+                        .onTapGesture {
+                            if composerFocused { dismissKeyboard() }
+                        }
+                        .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
+                            if lastSeq != nil,
+                               !transcriptIsUserScrolling,
+                               transcriptFollowBottom,
+                               transcriptContentOverflows {
+                                scrollTranscriptToBottom(proxy, animated: false)
                             }
                         }
 
-                        Color.clear
-                            .frame(height: bottomScrollClearance)
-                            .id("transcript-bottom")
+                        if !transcriptFollowBottom && transcriptContentOverflows {
+                            Button {
+                                transcriptFollowBottom = true
+                                scrollTranscriptToBottom(proxy, animated: true, force: true)
+                            } label: {
+                                Label("Latest", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.foreground)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(theme.elevatedSurface.opacity(0.95), in: Capsule())
+                                    .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                                    .shadow(color: theme.shadowColor, radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, showFloatingDock ? (extendContentToBottomEdge ? (isCompactHeight ? 84 : 98) : 64) : 12)
+                        }
                     }
                 }
-                .padding(.horizontal, isCompactHeight ? 10 : 14)
-                .padding(.vertical, isCompactHeight ? 6 : 12)
-                .background(
-                    GeometryReader { contentGeo in
-                        Color.clear
-                            .onAppear {
-                                if !usesNativeScrollGeometry {
-                                    transcriptContentHeight = contentGeo.size.height
-                                }
-                            }
-                            .onChange(of: contentGeo.size.height) { _, newHeight in
-                                if !usesNativeScrollGeometry {
-                                    transcriptContentHeight = newHeight
-                                    if !transcriptIsUserScrolling
-                                        && transcriptFollowBottom
-                                        && transcriptContentOverflows {
-                                        scrollTranscriptToBottom(proxy, animated: false)
-                                    }
-                                }
-                            }
-                    }
-                )
             }
-            .trackScrollOverflow(
-                onMetricsChange: { metrics in
-                    transcriptViewportHeight = metrics.containerHeight
-                    transcriptContentHeight = metrics.contentHeight
-                    if transcriptIsUserScrolling {
-                        transcriptFollowBottom = metrics.isNearBottom
-                    } else if !metrics.overflows {
-                        transcriptFollowBottom = true
-                    } else if transcriptFollowBottom && !metrics.isNearBottom {
-                        scrollTranscriptToBottom(proxy, animated: false, force: true)
-                    }
-                },
-                onUserScrollingChange: { isUserScrolling in
-                    transcriptIsUserScrolling = isUserScrolling
-                    if isUserScrolling {
-                        transcriptScrollTask?.cancel()
-                    }
-                },
-                onFallbackViewportHeightChange: { height in
-                    transcriptViewportHeight = height
-                }
-            )
-            .scrollDismissesKeyboard(.interactively)
-            .onTapGesture {
-                if composerFocused { dismissKeyboard() }
-            }
-            .onAppear {
+        }
+        .onAppear {
+            transcriptFollowBottom = true
+            Task { await store.ensureTranscriptAttached(for: livePane) }
+        }
+        .onDisappear {
+            transcriptScrollTask?.cancel()
+            transcriptScrollTask = nil
+        }
+        .onChange(of: store.renderLayer) { _, nextLayer in
+            if nextLayer == .transcript {
                 transcriptFollowBottom = true
                 Task { await store.ensureTranscriptAttached(for: livePane) }
-                if transcriptContentOverflows {
-                    scrollTranscriptToBottom(proxy, animated: false)
-                }
-            }
-            .onDisappear {
-                transcriptScrollTask?.cancel()
-                transcriptScrollTask = nil
-            }
-            .onChange(of: store.renderLayer) { _, nextLayer in
-                if nextLayer == .transcript {
-                    transcriptFollowBottom = true
-                    Task { await store.ensureTranscriptAttached(for: livePane) }
-                }
-            }
-            .onChange(of: store.transcriptEntries.last?.seq) { _, lastSeq in
-                if lastSeq != nil, !transcriptIsUserScrolling, transcriptFollowBottom, transcriptContentOverflows {
-                    scrollTranscriptToBottom(proxy, animated: true)
-                }
             }
         }
     }
@@ -762,146 +824,163 @@ struct ActivePaneView: View {
     // MARK: - Layer 2: Zero-PC-Impact Reflow Terminal
 
     private var reflowTerminalView: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: isCompactHeight ? 2 : 3) {
-                        ForEach(store.reflowLines, id: \.rowIndex) { line in
-                            if isHorizontalDividerLine(line.text) {
-                                Divider()
-                                    .overlay(reflowDividerColor(for: line))
-                                    .padding(.vertical, isCompactHeight ? 2 : 4)
-                            } else {
-                                Text(reflowAttributedLine(line))
-                                    .font(.system(size: 13, weight: .regular, design: .monospaced))
-                                    .lineSpacing(isCompactHeight ? 1 : 2)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-
-                        Color.clear
-                            .frame(height: bottomScrollClearance)
-                            .id("reflow-bottom")
-                            .onAppear {
-                                if !usesNativeScrollGeometry {
-                                    reflowFollowBottom = true
-                                    reflowNeedsInitialScroll = false
-                                }
-                            }
-                            .onDisappear {
-                                if !usesNativeScrollGeometry && !reflowNeedsInitialScroll && reflowContentOverflows {
-                                    reflowFollowBottom = false
-                                }
-                            }
+        Group {
+            if store.reflowLines.isEmpty {
+                VStack(spacing: 8) {
+                    if !store.hasReceivedPaneFrame && (store.isConnected || store.isReconnecting) {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-                    .padding(.horizontal, isCompactHeight ? 8 : 12)
-                    .padding(.vertical, isCompactHeight ? 4 : 10)
-                    .background(
-                        GeometryReader { contentGeo in
-                            Color.clear
-                                .onAppear {
-                                    if !usesNativeScrollGeometry {
-                                        reflowContentHeight = contentGeo.size.height
-                                    }
-                                }
-                                .onChange(of: contentGeo.size.height) { _, newHeight in
-                                    if !usesNativeScrollGeometry {
-                                        reflowContentHeight = newHeight
-                                        if (reflowFollowBottom || reflowNeedsInitialScroll)
-                                            && reflowContentOverflows {
-                                            reflowNeedsInitialScroll = false
-                                            scrollReflowToBottom(proxy, animated: false, force: true)
-                                        }
-                                    }
-                                }
-                        }
-                    )
                 }
-                .trackScrollOverflow(
-                    onMetricsChange: { metrics in
-                        reflowViewportHeight = metrics.containerHeight
-                        reflowContentHeight = metrics.contentHeight
-                        if reflowIsUserScrolling {
-                            reflowFollowBottom = metrics.isNearBottom
-                            if !metrics.isNearBottom {
-                                reflowNeedsInitialScroll = false
-                            }
-                        } else if !metrics.overflows {
-                            reflowFollowBottom = true
-                            reflowNeedsInitialScroll = false
-                        } else if (reflowNeedsInitialScroll || reflowFollowBottom) && !metrics.isNearBottom {
-                            reflowNeedsInitialScroll = false
-                            scrollReflowToBottom(proxy, animated: false, force: true)
-                        }
-                    },
-                    onUserScrollingChange: { isUserScrolling in
-                        reflowIsUserScrolling = isUserScrolling
-                        if isUserScrolling {
-                            reflowScrollTask?.cancel()
-                        }
-                    },
-                    onFallbackViewportHeightChange: { height in
-                        reflowViewportHeight = height
-                    }
-                )
-                .scrollDismissesKeyboard(.interactively)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
                 .onTapGesture {
                     if composerFocused { dismissKeyboard() }
                 }
-                .onAppear {
-                    reflowFollowBottom = true
-                    reflowNeedsInitialScroll = true
-                    if reflowContentOverflows {
-                        reflowNeedsInitialScroll = false
-                        scrollReflowToBottom(proxy, animated: false, force: true)
-                    }
-                }
-                .onDisappear {
-                    reflowScrollTask?.cancel()
-                    reflowScrollTask = nil
-                }
-                .onChange(of: store.renderLayer) { _, layer in
-                    if layer == .reflow {
-                        reflowFollowBottom = true
-                        reflowNeedsInitialScroll = true
-                        if reflowContentOverflows {
-                            reflowNeedsInitialScroll = false
-                            scrollReflowToBottom(proxy, animated: false, force: true)
+            } else {
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: isCompactHeight ? 2 : 3) {
+                                ForEach(store.reflowLines, id: \.rowIndex) { line in
+                                    if isHorizontalDividerLine(line.text) {
+                                        Divider()
+                                            .overlay(reflowDividerColor(for: line))
+                                            .padding(.vertical, isCompactHeight ? 2 : 4)
+                                    } else {
+                                        Text(reflowAttributedLine(line))
+                                            .font(.system(size: 13, weight: .regular, design: .monospaced))
+                                            .lineSpacing(isCompactHeight ? 1 : 2)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+
+                                Color.clear
+                                    .frame(height: bottomScrollClearance)
+                                    .id("reflow-bottom")
+                                    .onAppear {
+                                        if !usesNativeScrollGeometry {
+                                            reflowFollowBottom = true
+                                            reflowNeedsInitialScroll = false
+                                        }
+                                    }
+                                    .onDisappear {
+                                        if !usesNativeScrollGeometry && !reflowNeedsInitialScroll && reflowContentOverflows {
+                                            reflowFollowBottom = false
+                                        }
+                                    }
+                            }
+                            .padding(.horizontal, isCompactHeight ? 8 : 12)
+                            .padding(.vertical, isCompactHeight ? 4 : 10)
+                            .background(
+                                GeometryReader { contentGeo in
+                                    Color.clear
+                                        .onAppear {
+                                            if !usesNativeScrollGeometry {
+                                                reflowContentHeight = contentGeo.size.height
+                                            }
+                                        }
+                                        .onChange(of: contentGeo.size.height) { _, newHeight in
+                                            if !usesNativeScrollGeometry {
+                                                reflowContentHeight = newHeight
+                                                if (reflowFollowBottom || reflowNeedsInitialScroll)
+                                                    && reflowContentOverflows {
+                                                    reflowNeedsInitialScroll = false
+                                                    scrollReflowToBottom(proxy, animated: false, force: true)
+                                                }
+                                            }
+                                        }
+                                }
+                            )
+                        }
+                        .applyBottomDefaultScrollAnchor(followBottom: reflowFollowBottom)
+                        .trackScrollOverflow(
+                            onMetricsChange: { metrics in
+                                reflowViewportHeight = metrics.containerHeight
+                                reflowContentHeight = metrics.contentHeight
+                                if reflowIsUserScrolling {
+                                    reflowFollowBottom = metrics.isNearBottom
+                                    if !metrics.isNearBottom {
+                                        reflowNeedsInitialScroll = false
+                                    }
+                                } else if !metrics.overflows {
+                                    reflowFollowBottom = true
+                                    reflowNeedsInitialScroll = false
+                                } else if (reflowNeedsInitialScroll || reflowFollowBottom) && !metrics.isNearBottom {
+                                    reflowNeedsInitialScroll = false
+                                    scrollReflowToBottom(proxy, animated: false, force: true)
+                                }
+                            },
+                            onUserScrollingChange: { isUserScrolling in
+                                reflowIsUserScrolling = isUserScrolling
+                                if isUserScrolling {
+                                    reflowScrollTask?.cancel()
+                                }
+                            },
+                            onFallbackViewportHeightChange: { height in
+                                reflowViewportHeight = height
+                            }
+                        )
+                        .scrollDismissesKeyboard(.interactively)
+                        .onTapGesture {
+                            if composerFocused { dismissKeyboard() }
+                        }
+                        .onAppear {
+                            reflowFollowBottom = true
+                            reflowNeedsInitialScroll = !usesNativeScrollGeometry
+                            if !usesNativeScrollGeometry && reflowContentOverflows {
+                                reflowNeedsInitialScroll = false
+                                scrollReflowToBottom(proxy, animated: false, force: true)
+                            }
+                        }
+                        .onDisappear {
+                            reflowScrollTask?.cancel()
+                            reflowScrollTask = nil
+                        }
+                        .onChange(of: store.renderLayer) { _, layer in
+                            if layer == .reflow {
+                                reflowFollowBottom = true
+                                reflowNeedsInitialScroll = !usesNativeScrollGeometry
+                                if reflowContentOverflows {
+                                    reflowNeedsInitialScroll = false
+                                    scrollReflowToBottom(proxy, animated: false, force: true)
+                                }
+                            }
+                        }
+                        .onChange(of: store.reflowRevision) { _, _ in
+                            if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
+                                scrollReflowToBottom(proxy, animated: false)
+                            }
+                        }
+                        .onChange(of: store.reflowLines.count) { _, _ in
+                            if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
+                                scrollReflowToBottom(proxy, animated: false)
+                            }
+                        }
+
+                        if !reflowFollowBottom && reflowContentOverflows && !store.reflowLines.isEmpty {
+                            Button {
+                                reflowFollowBottom = true
+                                reflowNeedsInitialScroll = false
+                                scrollReflowToBottom(proxy, animated: true, force: true)
+                            } label: {
+                                Label("Latest", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.foreground)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(theme.elevatedSurface.opacity(0.95), in: Capsule())
+                                    .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                                    .shadow(color: theme.shadowColor, radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, showFloatingDock ? (extendContentToBottomEdge ? (isCompactHeight ? 84 : 98) : 64) : 12)
                         }
                     }
-                }
-                .onChange(of: store.reflowRevision) { _, _ in
-                    if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
-                        scrollReflowToBottom(proxy, animated: false)
-                    }
-                }
-                .onChange(of: store.reflowLines.count) { _, _ in
-                    if !reflowIsUserScrolling && reflowFollowBottom && reflowContentOverflows {
-                        scrollReflowToBottom(proxy, animated: false)
-                    }
-                }
-
-                if !reflowFollowBottom && reflowContentOverflows && !store.reflowLines.isEmpty {
-                    Button {
-                        reflowFollowBottom = true
-                        reflowNeedsInitialScroll = false
-                        scrollReflowToBottom(proxy, animated: true, force: true)
-                    } label: {
-                        Label("Latest", systemImage: "arrow.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.foreground)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(theme.elevatedSurface.opacity(0.95), in: Capsule())
-                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
-                            .shadow(color: theme.shadowColor, radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 14)
-                    .padding(.bottom, showFloatingDock ? (extendContentToBottomEdge ? (isCompactHeight ? 84 : 98) : 64) : 12)
                 }
             }
         }
@@ -1927,6 +2006,21 @@ private struct ScrollOverflowMetrics: Equatable {
 }
 
 private extension View {
+    /// Starts overflowing terminal/transcript lists directly at the bottom (newest
+    /// records) on Frame 1 while keeping short content cleanly top-aligned, and
+    /// preserving the user's scroll position when reading earlier history.
+    @ViewBuilder
+    func applyBottomDefaultScrollAnchor(followBottom: Bool) -> some View {
+        if #available(iOS 18.0, *) {
+            self
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .alignment)
+                .defaultScrollAnchor(followBottom ? .bottom : .top, for: .sizeChanges)
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder
     func trackScrollOverflow(
         onMetricsChange: @escaping (ScrollOverflowMetrics) -> Void,

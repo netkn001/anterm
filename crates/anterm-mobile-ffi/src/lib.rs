@@ -185,14 +185,43 @@ mod tests {
         assert_eq!(renamed_host.host_name, "Office Mac Studio");
         assert_eq!(client.list_paired_hosts()[0].host_name, "Office Mac Studio");
 
-        // 3. Connect and read Layer 1 TranscriptBatch
+        // 3. Connect and read Layer 1 TranscriptBatch, then resume incrementally via since_seq
         let session = client.connect_host(paired.host_node_id.clone()).unwrap();
         assert!(session.is_connected());
         let transcript = session.open_transcript(1, 0).unwrap();
+        assert!(transcript.is_alive());
         let batch = transcript.poll_batch(3000).expect("received transcript batch");
+        assert!(batch.available);
+        assert!(!batch.reset);
         assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.next_seq, 1);
         assert!(batch.entries[0].body.contains("Hello from Claude via UniFFI"));
         transcript.close();
+
+        // Append a second turn while mobile is "backgrounded", then reopen with since_seq = 1
+        // and verify only the newer entry is returned (no duplicate older entries).
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_file)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Turn 2 while away\"}}]}}}}"
+            )
+            .unwrap();
+        }
+        let resumed_transcript = session.open_transcript(1, batch.next_seq).unwrap();
+        let delta_batch = resumed_transcript
+            .poll_batch(3000)
+            .expect("received delta transcript batch");
+        assert!(delta_batch.available);
+        assert!(!delta_batch.reset);
+        assert_eq!(delta_batch.entries.len(), 1);
+        assert_eq!(delta_batch.entries[0].seq, 2);
+        assert!(delta_batch.entries[0].body.contains("Turn 2 while away"));
+        resumed_transcript.close();
 
         // 4. Open local WKWebView preview proxy -> tunnels to host localhost HTTP server!
         let proxy = session.start_preview_proxy(http_port, Some(1)).unwrap();
@@ -384,6 +413,7 @@ mod tests {
         let session = client.connect_host(paired.host_node_id).unwrap();
 
         // 1. Live workspace snapshot (tabs, active tab, Waiting agent, listening ports)
+        assert!(session.probe_alive(1_000), "live session must pass Ping probe");
         let ws = session.fetch_workspace().unwrap();
         assert_eq!(ws.tabs.len(), 2);
         assert_eq!(ws.desktop_active_tab_id, Some(tab1.id.to_string()));
@@ -756,5 +786,240 @@ mod tests {
             build_quick_approval_bytes(Some("antigravity".into()), FfiQuickApproval::Deny),
             b"\x1b"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pane_stages_multi_segment_full_replay_and_resumes_via_delta_without_old_flash() {
+        use anterm_core::daemon::protocol::{ClientMsg, DaemonMsg, ReplayMode, WinSize};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let mobile_dir = tempfile::tempdir().unwrap();
+        let observed_offsets: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+        let attach_count = Arc::new(AtomicUsize::new(0));
+
+        struct StagedReplayBackend {
+            observed_offsets: Arc<Mutex<Vec<Option<u64>>>>,
+            attach_count: Arc<AtomicUsize>,
+        }
+
+        impl GatewayBackend for StagedReplayBackend {
+            fn host_name(&self) -> String {
+                "replay-mac".into()
+            }
+            fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                let (client_end, mut server_end) = std::os::unix::net::UnixStream::pair()?;
+                let offsets = Arc::clone(&self.observed_offsets);
+                let count = Arc::clone(&self.attach_count);
+                std::thread::spawn(move || {
+                    let Ok(ClientMsg::ObserveSince { since_offset, .. }) =
+                        ClientMsg::read(&mut server_end)
+                    else {
+                        return;
+                    };
+                    offsets.lock().unwrap().push(since_offset);
+                    let turn = count.fetch_add(1, Ordering::SeqCst);
+                    let size1 = WinSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_w: 8,
+                        cell_h: 17,
+                    };
+                    let size2 = WinSize {
+                        cols: 100,
+                        rows: 30,
+                        cell_w: 8,
+                        cell_h: 17,
+                    };
+
+                    match turn {
+                        0 => {
+                            // Turn 0: Multi-segment Full replay with a 90ms gap between
+                            // older segment 0 and newest segment 1. Mobile must stage
+                            // both segments and publish ONCE at the end.
+                            let _ = DaemonMsg::ReplayCursor {
+                                offset: 100,
+                                mode: ReplayMode::Full,
+                            }
+                            .encode(&mut server_end);
+                            let _ = DaemonMsg::Size(size1).encode(&mut server_end);
+                            let _ = DaemonMsg::Snapshot(b"older-seg-0\r\n".to_vec())
+                                .encode(&mut server_end);
+                            std::thread::sleep(Duration::from_millis(90));
+                            let _ = DaemonMsg::Size(size2).encode(&mut server_end);
+                            let _ = DaemonMsg::Snapshot(b"newest-seg-1".to_vec())
+                                .encode(&mut server_end);
+                            let _ = DaemonMsg::Prompt {
+                                active: true,
+                                at_prompt: true,
+                                last_exit: Some(0),
+                            }
+                            .encode(&mut server_end);
+                        }
+                        1 => {
+                            // Turn 1: Delta resume after reconnect — only ship delta bytes!
+                            assert_eq!(since_offset, Some(100));
+                            let _ = DaemonMsg::ReplayCursor {
+                                offset: 112,
+                                mode: ReplayMode::Delta,
+                            }
+                            .encode(&mut server_end);
+                            let _ = DaemonMsg::Size(size2).encode(&mut server_end);
+                            let _ = DaemonMsg::Snapshot(b"\r\ndelta-line".to_vec())
+                                .encode(&mut server_end);
+                            let _ = DaemonMsg::Prompt {
+                                active: true,
+                                at_prompt: true,
+                                last_exit: Some(0),
+                            }
+                            .encode(&mut server_end);
+                        }
+                        2 => {
+                            // Turn 2: Zero-change Delta resume — must NOT spuriously bump rev.
+                            assert_eq!(since_offset, Some(112));
+                            let _ = DaemonMsg::ReplayCursor {
+                                offset: 112,
+                                mode: ReplayMode::Delta,
+                            }
+                            .encode(&mut server_end);
+                            let _ = DaemonMsg::Size(size2).encode(&mut server_end);
+                            let _ = DaemonMsg::Prompt {
+                                active: true,
+                                at_prompt: true,
+                                last_exit: Some(0),
+                            }
+                            .encode(&mut server_end);
+                        }
+                        _ => {
+                            // Turn 3: Evicted-ring fallback to Full replay on resume_pane.
+                            assert_eq!(since_offset, Some(112));
+                            let _ = DaemonMsg::ReplayCursor {
+                                offset: 9000,
+                                mode: ReplayMode::Full,
+                            }
+                            .encode(&mut server_end);
+                            let _ = DaemonMsg::Size(size2).encode(&mut server_end);
+                            let _ = DaemonMsg::Snapshot(b"post-eviction-latest".to_vec())
+                                .encode(&mut server_end);
+                            let _ = DaemonMsg::Prompt {
+                                active: true,
+                                at_prompt: true,
+                                last_exit: Some(0),
+                            }
+                            .encode(&mut server_end);
+                        }
+                    }
+
+                    // Keep stream open briefly so the client observes live state.
+                    std::thread::sleep(Duration::from_millis(600));
+                });
+                Ok(client_end)
+            }
+            fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+                None
+            }
+            fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+                HashSet::new()
+            }
+        }
+
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (uri, server_holder) = host_rt.block_on(async {
+            let store = GatewayStore::open(host_dir.path().to_path_buf());
+            store
+                .update_config(|c| {
+                    c.enabled = true;
+                    c.lan_only = true;
+                })
+                .unwrap();
+            let backend = Arc::new(StagedReplayBackend {
+                observed_offsets: Arc::clone(&observed_offsets),
+                attach_count: Arc::clone(&attach_count),
+            });
+            let server = GatewayServer::start(store, backend).await.unwrap();
+            let bundle = server
+                .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+                .unwrap();
+            (bundle.to_uri(), Mutex::new(Some(server)))
+        });
+
+        let client =
+            MobileClient::new(mobile_dir.path().display().to_string(), "iPhone".into()).unwrap();
+        let paired = client.pair_with_uri(uri).unwrap();
+        let session1 = client
+            .connect_host_with_timeout(paired.host_node_id.clone(), 4_000)
+            .unwrap();
+
+        // 1. Fresh open: must stay at revision 0 while older-seg-0 is mid-replay,
+        // then commit atomically once newest-seg-1 + Prompt arrive.
+        let pane1 = session1.open_pane(42, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            pane1.grid_revision(),
+            0,
+            "must not publish partial older segment before full replay completes"
+        );
+        let rev1 = pane1.wait_for_grid_change(0, 2_000);
+        assert_eq!(rev1, 1);
+        assert_eq!(pane1.consumed_offset(), 100);
+        let lines1: Vec<String> = pane1
+            .reflow_lines(0, 50)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines1, vec!["older-seg-0", "newest-seg-1"]);
+
+        // 2. Simulate foreground reconnect with delta resume (`resume_pane`).
+        let session2 = client
+            .connect_host_with_timeout(paired.host_node_id.clone(), 4_000)
+            .unwrap();
+        let pane2 = session2.resume_pane(Arc::clone(&pane1)).unwrap();
+        let rev2 = pane2.wait_for_grid_change(rev1, 2_000);
+        assert!(rev2 > rev1, "delta bytes must advance grid_revision");
+        assert_eq!(pane2.consumed_offset(), 112);
+        let lines2: Vec<String> = pane2
+            .reflow_lines(0, 50)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines2, vec!["older-seg-0", "newest-seg-1", "delta-line"]);
+
+        // 3. Zero-change delta resume must NOT bump revision or flicker.
+        let pane3 = session2.resume_pane(Arc::clone(&pane2)).unwrap();
+        let rev3 = pane3.wait_for_grid_change(rev2, 120);
+        assert_eq!(rev3, rev2, "empty delta must not trigger redundant redraw");
+        assert_eq!(pane3.consumed_offset(), 112);
+
+        // 4. Evicted-ring fallback to Full replay swaps atomically with higher revision.
+        let pane4 = session2.resume_pane(Arc::clone(&pane3)).unwrap();
+        let rev4 = pane4.wait_for_grid_change(rev3, 2_000);
+        assert!(rev4 > rev3, "evicted full replay must advance revision");
+        assert_eq!(pane4.consumed_offset(), 9000);
+        let lines4: Vec<String> = pane4
+            .reflow_lines(0, 50)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines4, vec!["post-eviction-latest"]);
+
+        assert_eq!(
+            *observed_offsets.lock().unwrap(),
+            vec![None, Some(100), Some(112), Some(112)]
+        );
+
+        pane4.close();
+        session1.disconnect();
+        session2.disconnect();
+        if let Some(server) = server_holder.lock().unwrap().take() {
+            host_rt.block_on(server.shutdown());
+        }
     }
 }
