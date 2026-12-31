@@ -883,7 +883,7 @@ pub struct ActiveBackground {
 
 impl Global for ActiveBackground {}
 
-pub const DEFAULT_ID: &str = "light";
+pub const DEFAULT_ID: &str = "verdant";
 
 pub struct Themes(pub Vec<Theme>);
 

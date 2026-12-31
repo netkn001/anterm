@@ -240,8 +240,8 @@ fn auto_hide_titlebar_buttons_defaults_off_and_round_trips() {
 fn theme_follow_system_defaults_and_round_trips() {
     let cfg: Config = serde_json::from_str(r#"{"theme_preset":"dracula"}"#).unwrap();
     assert!(!cfg.theme_follow_system);
-    assert_eq!(cfg.theme_preset_light, "light");
-    assert_eq!(cfg.theme_preset_dark, "dark");
+    assert_eq!(cfg.theme_preset_light, "verdant");
+    assert_eq!(cfg.theme_preset_dark, "verdant_dark");
     assert_eq!(cfg.theme_preset, "dracula");
     // The palette rescue defaults on, and survives a round trip either way.
     assert!(cfg.theme_legible_palette);
@@ -342,7 +342,7 @@ fn stale_override_keys_are_ignored() {
     )
     .expect("stale override keys must be ignored");
     assert_eq!(cfg.font_size, 20.0);
-    assert_eq!(cfg.theme_preset, "light");
+    assert_eq!(cfg.theme_preset, "verdant");
 }
 
 #[test]
@@ -862,7 +862,7 @@ fn config_deserialize_fills_missing_fields_from_defaults() {
     assert_eq!(cfg.font_size, 20.0);
     assert_eq!(cfg.line_height, 1.4);
     assert_eq!(cfg.font_family, "Hack");
-    assert_eq!(cfg.theme_preset, "light");
+    assert_eq!(cfg.theme_preset, "verdant");
     assert!(cfg.keybindings.is_empty());
 }
 
