@@ -1759,13 +1759,13 @@ mod tests {
     fn a_lagged_connection_hears_a_resync_instead_of_the_superseded_backlog() {
         let (server_end, mut client_end) = UnixStream::pair().unwrap();
         let sink = Arc::new(Sink::new(server_end));
-        let (tx, rx) = smol::channel::bounded::<machine::LayoutDelta>(8);
+        let (tx, rx) = smol::channel::bounded::<Box<machine::LayoutDelta>>(8);
         let lagged = Arc::new(AtomicBool::new(false));
         let stale_id = machine::TabId::new();
         let fresh_id = machine::TabId::new();
 
         for _ in 0..4 {
-            tx.send_blocking(machine::LayoutDelta::TabClosed { tab: stale_id })
+            tx.send_blocking(Box::new(machine::LayoutDelta::TabClosed { tab: stale_id }))
                 .unwrap();
         }
         lagged.store(true, Ordering::Release);
@@ -1780,7 +1780,7 @@ mod tests {
             "the flag is consumed: one gap, one resync"
         );
 
-        tx.send_blocking(machine::LayoutDelta::TabClosed { tab: fresh_id })
+        tx.send_blocking(Box::new(machine::LayoutDelta::TabClosed { tab: fresh_id }))
             .unwrap();
         match ControlServerMsg::read(&mut client_end).unwrap() {
             ControlServerMsg::Event(ControlEvent::Layout { delta }) => {

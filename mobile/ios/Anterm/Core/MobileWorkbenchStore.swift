@@ -176,8 +176,12 @@ final class MobileWorkbenchStore: ObservableObject {
     private var lastTranscriptSessionId: [UInt64: String] = [:]
     private var lastRenderedReflowRevision: UInt64 = .max
     private var lastRenderedMetalRevision: UInt64 = .max
+    private var connectGeneration: UInt64 = 0
+    private var previewRequestGeneration: UInt64 = 0
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String?
+
+    private static let maxTranscriptEntries = 2_000
 
     init() {
         bootstrapClient()
@@ -381,6 +385,8 @@ final class MobileWorkbenchStore: ObservableObject {
     func connect(host: FfiPairedHost) async {
         guard let client, !isConnecting else { return }
         disconnect()
+        connectGeneration &+= 1
+        let generation = connectGeneration
         isConnecting = true
         defer { isConnecting = false }
         errorBanner = nil
@@ -392,6 +398,10 @@ final class MobileWorkbenchStore: ObservableObject {
             let session = try await Task.detached(priority: .userInitiated) {
                 try client.connectHost(hostNodeId: host.hostNodeId)
             }.value
+            guard self.connectGeneration == generation else {
+                session.disconnect()
+                return
+            }
             self.hostSession = session
             self.activeHost = host
             self.isConnected = true
@@ -401,15 +411,17 @@ final class MobileWorkbenchStore: ObservableObject {
             await refreshWorkspace()
             startWorkspaceEventLoop()
         } catch {
+            guard self.connectGeneration == generation else { return }
             self.isConnected = false
             self.connectionStatus = "Disconnected"
             self.errorBanner = error.localizedDescription
         }
     }
 
-    /// Called when iOS moves the app into background: pause polling tasks cleanly
-    /// while preserving in-memory terminal state and transcript cursors so
-    /// returning to foreground can resume incrementally without flashing old history.
+    /// Called when iOS moves the app into background: pause polling tasks and
+    /// close the transcript stream cleanly while preserving in-memory terminal
+    /// state and transcript cursors so returning to foreground resumes
+    /// incrementally without flashing old history or leaving the host polling.
     func handleEnterBackground() {
         isInBackground = true
         guard activeHost != nil else { return }
@@ -418,6 +430,8 @@ final class MobileWorkbenchStore: ObservableObject {
         panePollTask = nil
         transcriptPollTask?.cancel()
         transcriptPollTask = nil
+        transcriptSession?.close()
+        transcriptSession = nil
         workspaceEventTask?.cancel()
         workspaceEventTask = nil
         reconnectBannerTask?.cancel()
@@ -611,8 +625,12 @@ final class MobileWorkbenchStore: ObservableObject {
                     }
                     if let currentPane = self.activePane {
                         let reusable = preservedPane?.paneId() == currentPane.id ? preservedPane : nil
+                        if reusable == nil {
+                            preservedPane?.close()
+                        }
                         await self.resumeOrOpenActivePane(currentPane, reusing: reusable)
                     } else {
+                        preservedPane?.close()
                         await workspaceSync.value
                     }
                     return
@@ -621,6 +639,7 @@ final class MobileWorkbenchStore: ObservableObject {
                 }
             }
 
+            preservedPane?.close()
             self.isConnected = false
             self.isReconnecting = false
             self.showReconnectingBanner = true
@@ -757,6 +776,7 @@ final class MobileWorkbenchStore: ObservableObject {
     }
 
     func disconnect() {
+        connectGeneration &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectBannerTask?.cancel()
@@ -903,6 +923,7 @@ final class MobileWorkbenchStore: ObservableObject {
         transcriptSession = nil
         paneSession?.close()
         paneSession = nil
+        stopPreview()
         hasSizeLease = false
         isLoadingTranscript = false
         hasReceivedPaneFrame = false
@@ -1041,19 +1062,28 @@ final class MobileWorkbenchStore: ObservableObject {
     func openWebPreview(port: UInt16) async {
         guard let hostSession else { return }
         stopPreview()
+        let generation = previewRequestGeneration
         let paneId = activePane?.id
         do {
             let proxy = try await Task.detached(priority: .userInitiated) {
                 try hostSession.startPreviewProxy(remotePort: port, paneId: paneId)
             }.value
+            guard self.hostSession === hostSession,
+                  self.previewRequestGeneration == generation else {
+                proxy.stop()
+                return
+            }
             self.previewProxy = proxy
             self.activePreviewURL = URL(string: proxy.localUrl())
         } catch {
+            guard self.hostSession === hostSession,
+                  self.previewRequestGeneration == generation else { return }
             errorBanner = "Preview port \(port) unavailable: \(error.localizedDescription)"
         }
     }
 
     func stopPreview() {
+        previewRequestGeneration &+= 1
         previewProxy?.stop()
         previewProxy = nil
         activePreviewURL = nil
@@ -1257,6 +1287,10 @@ final class MobileWorkbenchStore: ObservableObject {
             } else {
                 self.transcriptEntries = batch.entries
             }
+        }
+        let overflow = self.transcriptEntries.count - Self.maxTranscriptEntries
+        if overflow > 0 {
+            self.transcriptEntries.removeFirst(overflow)
         }
         return false
     }

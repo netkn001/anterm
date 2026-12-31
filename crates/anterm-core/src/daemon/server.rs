@@ -738,7 +738,7 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
         registry.seed_ids_past(&store.machine());
         let probe = registry.clone();
         store.set_liveness_probe(Arc::new(move |id| {
-            probe.get(id).is_some_and(|pane| pane.info().alive)
+            probe.get(id).is_some_and(|pane| pane.alive())
         }));
     }
 

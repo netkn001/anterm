@@ -38,6 +38,8 @@ const DEVICE_KEY_FILE: &str = "mobile_device.key";
 const DEVICE_NAME_FILE: &str = "mobile_device_name.txt";
 const PAIRED_HOSTS_FILE: &str = "paired_hosts.json";
 const HOST_THEMES_FILE: &str = "host_themes.json";
+const PANE_INPUT_QUEUE: usize = 256;
+const TRANSCRIPT_BATCH_QUEUE: usize = 64;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CachedHostThemes {
@@ -214,9 +216,9 @@ impl MobileClient {
                 app_version: env!("CARGO_PKG_VERSION").to_string(),
                 requested_role: MobileRole::Interactive,
             };
-            let reply = client.pair(&bundle_for_pair, req).await?;
-            client.close().await;
-            Ok::<_, anyhow::Error>(reply)
+            let res = client.pair(&bundle_for_pair, req).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), client.close()).await;
+            res
         })?;
 
         if !reply.ok {
@@ -274,10 +276,16 @@ impl MobileClient {
 
         let (client, conn) = self.rt.block_on(async move {
             let client = GatewayClient::bind(secret_key, relay.as_deref(), lan_only).await?;
-            let conn = client
+            match client
                 .connect_with_timeout(&node_id, &lan_addrs, relay.as_deref(), timeout)
-                .await?;
-            Ok::<_, anyhow::Error>((client, conn))
+                .await
+            {
+                Ok(conn) => Ok::<_, anyhow::Error>((client, conn)),
+                Err(err) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), client.close()).await;
+                    Err(err)
+                }
+            }
         })?;
 
         let cached_for_host = self
@@ -289,7 +297,7 @@ impl MobileClient {
             .cloned();
         let current_theme = Arc::new(Mutex::new(cached_for_host.clone()));
         let open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>> = Arc::new(Mutex::new(Vec::new()));
-        let (theme_ev_tx, theme_ev_rx) = mpsc::unbounded_channel::<()>();
+        let (theme_ev_tx, theme_ev_rx) = mpsc::channel::<()>(1);
 
         let theme_task = spawn_host_theme_sync(
             &self.rt,
@@ -363,8 +371,8 @@ pub struct MobileHostSession {
     open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>>,
     /// Retained so `theme_ev_rx` never yields `None` when connected to older
     /// desktop hosts that do not support `StreamKind::Theme`.
-    _theme_ev_tx: mpsc::UnboundedSender<()>,
-    theme_ev_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>>,
+    _theme_ev_tx: mpsc::Sender<()>,
+    theme_ev_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<()>>>,
     theme_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -454,7 +462,7 @@ impl MobileHostSession {
             }
         }
 
-        let (tx, rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let (tx, rx) = mpsc::channel::<ClientMsg>(PANE_INPUT_QUEUE);
         let alive = Arc::new(AtomicBool::new(true));
         let handle = spawn_pane_stream_task(
             &self.rt,
@@ -497,7 +505,7 @@ fn spawn_pane_stream_task(
     rt: &tokio::runtime::Runtime,
     mut stream: GatewayPaneStream,
     target: Arc<PaneLiveTarget>,
-    mut rx: mpsc::UnboundedReceiver<ClientMsg>,
+    mut rx: mpsc::Receiver<ClientMsg>,
     alive: Arc<AtomicBool>,
     prev_consumed_offset: u64,
 ) -> tokio::task::JoinHandle<()> {
@@ -1182,6 +1190,7 @@ impl MobileHostSession {
         existing: Arc<MobilePaneSession>,
     ) -> Result<Arc<MobilePaneSession>, MobileError> {
         existing.pause_stream();
+        existing.has_lease.store(false, Ordering::Relaxed);
         let pane_id = existing.pane_id;
         let resume_offset = existing.consumed_offset();
         if let Some(theme) = self
@@ -1211,22 +1220,13 @@ impl MobileHostSession {
                 .await
         })?;
 
-        let (tx, rx) = mpsc::unbounded_channel::<FfiTranscriptBatch>();
-        let cached = Arc::new(Mutex::new(Vec::<FfiTranscriptEntry>::new()));
-        let cached_bg = Arc::clone(&cached);
+        let (tx, rx) = mpsc::channel::<FfiTranscriptBatch>(TRANSCRIPT_BATCH_QUEUE);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_bg = Arc::clone(&alive);
         let handle = self.rt.spawn(async move {
             while let Ok(batch) = stream.next_batch().await {
                 let ffi_batch: FfiTranscriptBatch = batch.into();
-                {
-                    let mut guard = cached_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    if ffi_batch.reset {
-                        guard.clear();
-                    }
-                    guard.extend(ffi_batch.entries.iter().cloned());
-                }
-                if tx.send(ffi_batch).is_err() {
+                if tx.send(ffi_batch).await.is_err() {
                     break;
                 }
             }
@@ -1236,7 +1236,6 @@ impl MobileHostSession {
         Ok(Arc::new(MobileTranscriptSession {
             rt: Arc::clone(&self.rt),
             rx: Mutex::new(rx),
-            cached,
             alive,
             task: Mutex::new(Some(handle)),
         }))
@@ -1255,30 +1254,50 @@ impl MobileHostSession {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let local_port = listener.local_addr()?.port();
             let handle = tokio::spawn(async move {
-                while let Ok((mut tcp, _peer)) = listener.accept().await {
-                    let conn = conn.clone();
-                    tokio::spawn(async move {
-                        let Ok((mut q_send, mut q_recv)) = conn
-                            .open_port_tunnel(PortTunnelOpen {
-                                target_port: remote_port,
-                                pane_id,
-                            })
-                            .await
-                        else {
-                            return;
-                        };
-                        let (mut tcp_read, mut tcp_write) = tcp.split();
-                        let up = async {
-                            let _ = tokio::io::copy(&mut tcp_read, &mut q_send).await;
-                            let _ = q_send.finish();
-                        };
-                        let down = async {
-                            let _ = tokio::io::copy(&mut q_recv, &mut tcp_write).await;
-                            let _ = tcp_write.shutdown().await;
-                        };
-                        tokio::join!(up, down);
-                    });
+                let mut children = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accept_res = listener.accept() => {
+                            let Ok((mut tcp, _peer)) = accept_res else {
+                                break;
+                            };
+                            let conn = conn.clone();
+                            children.spawn(async move {
+                                let Ok((mut q_send, mut q_recv)) = conn
+                                    .open_port_tunnel(PortTunnelOpen {
+                                        target_port: remote_port,
+                                        pane_id,
+                                    })
+                                    .await
+                                else {
+                                    return;
+                                };
+                                let (mut tcp_read, mut tcp_write) = tcp.split();
+                                let peer_stopped = tokio::sync::Notify::new();
+                                let up = async {
+                                    tokio::select! {
+                                        _ = q_send.stopped() => {
+                                            peer_stopped.notify_one();
+                                        }
+                                        _ = tokio::io::copy(&mut tcp_read, &mut q_send) => {
+                                            let _ = q_send.finish();
+                                        }
+                                    }
+                                };
+                                let down = async {
+                                    tokio::select! {
+                                        _ = peer_stopped.notified() => {}
+                                        _ = tokio::io::copy(&mut q_recv, &mut tcp_write) => {}
+                                    }
+                                    let _ = tcp_write.shutdown().await;
+                                };
+                                tokio::join!(up, down);
+                            });
+                        }
+                        Some(_) = children.join_next(), if !children.is_empty() => {}
+                    }
                 }
+                children.abort_all();
             });
             Ok::<_, anyhow::Error>((local_port, handle))
         })?;
@@ -1300,6 +1319,10 @@ impl MobileHostSession {
         {
             handle.abort();
         }
+        self.open_panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(ctrl) = self.control.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = self.rt.spawn(async move {
                 ctrl.close().await;
@@ -1314,6 +1337,12 @@ impl MobileHostSession {
     }
 }
 
+impl Drop for MobileHostSession {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
 /// Active mobile pane session (Layer 2 zero-PC-impact reflow & Layer 3 opt-in Metal).
 #[derive(uniffi::Object)]
 pub struct MobilePaneSession {
@@ -1321,7 +1350,7 @@ pub struct MobilePaneSession {
     device_name: String,
     rt: Arc<tokio::runtime::Runtime>,
     target: Arc<PaneLiveTarget>,
-    tx: mpsc::UnboundedSender<ClientMsg>,
+    tx: mpsc::Sender<ClientMsg>,
     alive: Arc<AtomicBool>,
     has_lease: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1433,8 +1462,11 @@ impl MobilePaneSession {
             guard.observe_local_input(&bytes);
         }
         self.tx
-            .send(ClientMsg::Input(bytes))
-            .map_err(|_| MobileError::msg("pane stream closed"))
+            .try_send(ClientMsg::Input(bytes))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => MobileError::msg("pane input queue full"),
+                mpsc::error::TrySendError::Closed(_) => MobileError::msg("pane stream closed"),
+            })
     }
 
     pub fn send_text(&self, text: String) -> Result<(), MobileError> {
@@ -1460,11 +1492,14 @@ impl MobilePaneSession {
             cell_h: 0,
         };
         self.tx
-            .send(ClientMsg::Lease(LeaseRequest::Take {
+            .try_send(ClientMsg::Lease(LeaseRequest::Take {
                 size,
                 by: self.device_name.clone(),
             }))
-            .map_err(|_| MobileError::msg("pane stream closed"))?;
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => MobileError::msg("pane input queue full"),
+                mpsc::error::TrySendError::Closed(_) => MobileError::msg("pane stream closed"),
+            })?;
         self.has_lease.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -1472,7 +1507,7 @@ impl MobilePaneSession {
     /// Explicitly release temporary PTY size lease back to the desktop.
     pub fn release_size_lease(&self) -> Result<(), MobileError> {
         if self.has_lease.swap(false, Ordering::Relaxed) {
-            let _ = self.tx.send(ClientMsg::Lease(LeaseRequest::Release));
+            let _ = self.tx.try_send(ClientMsg::Lease(LeaseRequest::Release));
         }
         Ok(())
     }
@@ -1493,12 +1528,17 @@ impl MobilePaneSession {
     }
 }
 
+impl Drop for MobilePaneSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Active Layer 1 coding-agent structured transcript stream.
 #[derive(uniffi::Object)]
 pub struct MobileTranscriptSession {
     rt: Arc<tokio::runtime::Runtime>,
-    rx: Mutex<mpsc::UnboundedReceiver<FfiTranscriptBatch>>,
-    cached: Arc<Mutex<Vec<FfiTranscriptEntry>>>,
+    rx: Mutex<mpsc::Receiver<FfiTranscriptBatch>>,
     alive: Arc<AtomicBool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1520,12 +1560,11 @@ impl MobileTranscriptSession {
         })
     }
 
-    /// Return all cached transcript entries accumulated so far.
+    /// Retained for UniFFI API compatibility; transcripts are streamed
+    /// incrementally via [`Self::poll_batch`] so the FFI layer does not keep a
+    /// duplicate copy of the entire session history in memory.
     pub fn cached_entries(&self) -> Vec<FfiTranscriptEntry> {
-        self.cached
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        Vec::new()
     }
 
     pub fn close(&self) {
@@ -1533,6 +1572,12 @@ impl MobileTranscriptSession {
         if let Some(handle) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
+    }
+}
+
+impl Drop for MobileTranscriptSession {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1562,6 +1607,12 @@ impl MobilePreviewProxy {
         if let Some(handle) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
+    }
+}
+
+impl Drop for MobilePreviewProxy {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1612,7 +1663,7 @@ fn spawn_host_theme_sync(
     theme_cache: Arc<Mutex<CachedHostThemes>>,
     current_theme: Arc<Mutex<Option<HostThemeSnapshot>>>,
     open_panes: Arc<Mutex<Vec<Weak<PaneLiveTarget>>>>,
-    theme_ev_tx: mpsc::UnboundedSender<()>,
+    theme_ev_tx: mpsc::Sender<()>,
     cached_theme_id: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
@@ -1665,7 +1716,7 @@ fn spawn_host_theme_sync(
                         target.bump_revision();
                     }
                 }
-                let _ = theme_ev_tx.send(());
+                let _ = theme_ev_tx.try_send(());
             }
         }
     })

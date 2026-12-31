@@ -793,13 +793,23 @@ async fn handle_port_tunnel(
     .await?;
 
     let (mut tcp_r, mut tcp_w) = tcp.split();
+    let peer_stopped = tokio::sync::Notify::new();
     let up = async {
-        let _ = tokio::io::copy(&mut recv, &mut tcp_w).await;
+        tokio::select! {
+            _ = peer_stopped.notified() => {}
+            _ = tokio::io::copy(&mut recv, &mut tcp_w) => {}
+        }
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut tcp_w).await;
     };
     let down = async {
-        let _ = tokio::io::copy(&mut tcp_r, &mut send).await;
-        let _ = send.finish();
+        tokio::select! {
+            _ = send.stopped() => {
+                peer_stopped.notify_one();
+            }
+            _ = tokio::io::copy(&mut tcp_r, &mut send) => {
+                let _ = send.finish();
+            }
+        }
     };
     tokio::join!(up, down);
     Ok(())

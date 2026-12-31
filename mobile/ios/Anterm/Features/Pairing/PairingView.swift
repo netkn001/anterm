@@ -139,8 +139,18 @@ struct QRScannerView: UIViewControllerRepresentable {
 final class QRScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onFound: ((String) -> Void)?
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "dev.anterm.mobile.qr.camera", qos: .userInitiated)
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var delivered = false
+
+    deinit {
+        let captureSession = session
+        sessionQueue.async {
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -164,9 +174,14 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         self.previewLayer = preview
+    }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.startRunning()
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        let alreadyDelivered = delivered
+        sessionQueue.async { [weak self] in
+            guard let self, !alreadyDelivered, !self.session.isRunning else { return }
+            self.session.startRunning()
         }
     }
 
@@ -177,8 +192,9 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if session.isRunning {
-            session.stopRunning()
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
         }
     }
 
@@ -194,7 +210,10 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
             return
         }
         delivered = true
-        session.stopRunning()
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
         onFound?(value)
     }
 }

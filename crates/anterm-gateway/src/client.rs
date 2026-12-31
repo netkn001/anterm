@@ -308,6 +308,8 @@ impl GatewayThemeStream {
 
 type PendingReply = oneshot::Sender<anyhow::Result<(ReplyOk, Vec<u8>)>>;
 
+const CONTROL_EVENT_QUEUE: usize = 256;
+
 /// Async, multiplexed control-plane client over a QUIC [`StreamKind::Control`]
 /// stream. Compiles identically on iOS and desktop with zero local-daemon deps.
 pub struct GatewayControlClient {
@@ -315,7 +317,7 @@ pub struct GatewayControlClient {
     next_id: AtomicU64,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, PendingReply>>>,
-    events_rx: Mutex<mpsc::UnboundedReceiver<ControlEvent>>,
+    events_rx: Mutex<mpsc::Receiver<ControlEvent>>,
     closed: Arc<AtomicBool>,
     io_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -338,7 +340,7 @@ impl GatewayControlClient {
         .map_err(|_| anyhow::anyhow!("control handshake timed out"))??;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
+        let (ev_tx, ev_rx) = mpsc::channel::<ControlEvent>(CONTROL_EVENT_QUEUE);
         let pending: Arc<Mutex<HashMap<u64, PendingReply>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_bg = Arc::clone(&pending);
@@ -359,7 +361,11 @@ impl GatewayControlClient {
                 while let Ok(msg) = read_control_frame(&mut recv).await {
                     match msg {
                         ControlServerMsg::Event(ev) => {
-                            let _ = ev_tx.send(ev);
+                            if let Err(mpsc::error::TrySendError::Full(_)) = ev_tx.try_send(ev) {
+                                log::debug!(
+                                    "dropping gateway control event: client queue full ({CONTROL_EVENT_QUEUE})"
+                                );
+                            }
                         }
                         ControlServerMsg::Response { req_id, reply } => {
                             if let Some(tx) = pending_bg.lock().await.remove(&req_id) {
@@ -450,6 +456,20 @@ impl GatewayControlClient {
             handle.abort();
         }
     }
+}
+
+impl Drop for GatewayControlClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.io_task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl GatewayControlClient {
 
     async fn call_internal(
         &self,

@@ -1022,4 +1022,196 @@ mod tests {
             host_rt.block_on(server.shutdown());
         }
     }
+
+    #[test]
+    fn dropping_preview_proxy_aborts_active_keepalive_tunnels_and_closes_host_tcp() {
+        use std::io::Read as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let mobile_dir = tempfile::tempdir().unwrap();
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (host_eof_tx, host_eof_rx) = mpsc::channel::<bool>();
+        let host_path = host_dir.path().to_path_buf();
+        let (uri, http_port, server_holder) = host_rt.block_on(async move {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let http_port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    // Simulate a keep-alive / WebSocket / HMR server that writes a
+                    // greeting and holds the socket open until the client closes.
+                    let _ = sock.write_all(b"H").await;
+                    let mut buf = [0u8; 16];
+                    let saw_eof = matches!(
+                        tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await,
+                        Ok(Ok(0)) | Ok(Err(_))
+                    );
+                    let _ = host_eof_tx.send(saw_eof);
+                }
+            });
+
+            let store = GatewayStore::open(host_path.clone());
+            store
+                .update_config(|c| {
+                    c.enabled = true;
+                    c.lan_only = true;
+                })
+                .unwrap();
+            let mut ports = HashSet::new();
+            ports.insert(http_port);
+            let backend = Arc::new(TestBackend {
+                transcript_path: host_path.join("unused.jsonl"),
+                ports,
+            });
+            let server = GatewayServer::start(store, backend).await.unwrap();
+            let bundle = server
+                .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+                .unwrap();
+            (bundle.to_uri(), http_port, Mutex::new(Some(server)))
+        });
+
+        let client =
+            MobileClient::new(mobile_dir.path().display().to_string(), "iPhone".into()).unwrap();
+        let paired = client.pair_with_uri(uri).unwrap();
+        let session = client.connect_host(paired.host_node_id).unwrap();
+
+        let proxy = session.start_preview_proxy(http_port, Some(1)).unwrap();
+        let local_port = proxy.local_port();
+        let mut local_tcp = std::net::TcpStream::connect(("127.0.0.1", local_port)).unwrap();
+        local_tcp
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut first_byte = [0u8; 1];
+        local_tcp.read_exact(&mut first_byte).unwrap();
+        assert_eq!(&first_byte, b"H");
+
+        // Drop `proxy` WITHOUT calling `proxy.stop()` while keeping the QUIC
+        // session open. `Drop` must abort both the listener and active child
+        // keep-alive tunnel, closing both loopback and host TCP sockets promptly.
+        drop(proxy);
+
+        let mut eof_buf = [0u8; 1];
+        match local_tcp.read(&mut eof_buf) {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected local tunnel close after proxy drop, read {n} bytes"),
+        }
+        assert!(
+            host_eof_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("host TCP server should observe tunnel close"),
+            "host TCP connection must close promptly when mobile preview proxy drops"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", local_port)).is_err(),
+            "loopback preview listener must be closed after proxy drop"
+        );
+
+        drop(session);
+        if let Some(server) = server_holder.lock().unwrap().take() {
+            host_rt.block_on(server.shutdown());
+        }
+    }
+
+    #[test]
+    fn dropping_transcript_session_stops_host_polling_and_avoids_duplicate_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct CountingTranscriptBackend {
+            path: PathBuf,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl GatewayBackend for CountingTranscriptBackend {
+            fn host_name(&self) -> String {
+                "counting-mac".into()
+            }
+            fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Some(PaneTranscriptSource {
+                    agent: Some(CLIAgent::Claude),
+                    session_id: Some("sess-drop".into()),
+                    path: Some(self.path.clone()),
+                })
+            }
+            fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+                HashSet::new()
+            }
+        }
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let mobile_dir = tempfile::tempdir().unwrap();
+        let transcript_file = host_dir.path().join("claude.jsonl");
+        std::fs::write(
+            &transcript_file,
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (uri, server_holder) = host_rt.block_on(async {
+            let store = GatewayStore::open(host_dir.path().to_path_buf());
+            store
+                .update_config(|c| {
+                    c.enabled = true;
+                    c.lan_only = true;
+                })
+                .unwrap();
+            let backend = Arc::new(CountingTranscriptBackend {
+                path: transcript_file.clone(),
+                calls: Arc::clone(&calls),
+            });
+            let server = GatewayServer::start(store, backend).await.unwrap();
+            let bundle = server
+                .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+                .unwrap();
+            (bundle.to_uri(), Mutex::new(Some(server)))
+        });
+
+        let client =
+            MobileClient::new(mobile_dir.path().display().to_string(), "iPhone".into()).unwrap();
+        let paired = client.pair_with_uri(uri).unwrap();
+        let session = client.connect_host(paired.host_node_id).unwrap();
+
+        let transcript = session.open_transcript(7, 0).unwrap();
+        let first = transcript.poll_batch(3_000).expect("initial transcript batch");
+        assert!(first.available);
+        assert_eq!(first.entries.len(), 1);
+        assert!(
+            transcript.cached_entries().is_empty(),
+            "FFI transcript session must not duplicate full transcript history in Rust RAM"
+        );
+
+        // Drop `transcript` WITHOUT calling `close()` while keeping `session` alive.
+        drop(transcript);
+        std::thread::sleep(Duration::from_millis(350));
+        let after_drop = calls.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(650));
+        let later = calls.load(Ordering::Relaxed);
+        assert_eq!(
+            later, after_drop,
+            "dropping MobileTranscriptSession must stop host transcript polling ({after_drop} -> {later})"
+        );
+
+        drop(session);
+        if let Some(server) = server_holder.lock().unwrap().take() {
+            host_rt.block_on(server.shutdown());
+        }
+    }
 }

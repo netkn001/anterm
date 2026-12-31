@@ -942,3 +942,137 @@ async fn control_stream_bridge_does_not_deadlock_when_down_channel_is_full() {
     phone_ep.close().await;
     host_ep.close().await;
 }
+
+#[tokio::test]
+async fn gateway_control_client_drops_excess_events_when_unpolled_without_stalling_rpcs() {
+    use anterm_core::daemon::control::{
+        CONTROL_VERSION, ControlClientMsg, ControlEvent, ControlHelloOk, ControlReply,
+        ControlRequest, ControlServerMsg, ReplyOk,
+    };
+    use std::time::Duration;
+
+    struct FloodEventsBackend {
+        stream: Mutex<Option<anterm_core::daemon::transport::Stream>>,
+    }
+
+    impl GatewayBackend for FloodEventsBackend {
+        fn host_name(&self) -> String {
+            "Event-Flood".into()
+        }
+        fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            self.stream
+                .lock()
+                .expect("stream mutex")
+                .take()
+                .ok_or_else(|| io::Error::other("already taken"))
+        }
+        fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+            None
+        }
+        fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+            HashSet::new()
+        }
+    }
+
+    let (client_end, mut server_end) = loopback_stream_pair().expect("loopback stream pair");
+    let peer = std::thread::spawn(move || {
+        let Ok(ControlClientMsg::Hello(_)) = ControlClientMsg::read(&mut server_end) else {
+            return;
+        };
+        let ok = ControlHelloOk {
+            control_version: CONTROL_VERSION,
+            protocol_version: 1,
+            build: "test".into(),
+            separator: '/',
+            home: "/tmp".into(),
+            features: Vec::new(),
+            instance: "flood".into(),
+        };
+        ControlServerMsg::HelloOk(ok)
+            .encode(&mut server_end)
+            .unwrap();
+        let _ = std::io::Write::flush(&mut server_end);
+
+        // Push more events than the bounded client queue (256) before serving Ping.
+        for _ in 0..400 {
+            if ControlServerMsg::Event(ControlEvent::LayoutResync)
+                .encode(&mut server_end)
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = std::io::Write::flush(&mut server_end);
+
+        if let Ok(ControlClientMsg::Request { req_id, .. }) =
+            ControlClientMsg::read(&mut server_end)
+        {
+            let _ = ControlServerMsg::Response {
+                req_id,
+                reply: ControlReply::Ok(ReplyOk::Pong),
+            }
+            .encode(&mut server_end);
+            let _ = std::io::Write::flush(&mut server_end);
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = GatewayStore::open(dir.path().to_path_buf());
+    store
+        .update_config(|c| {
+            c.enabled = true;
+            c.lan_only = true;
+        })
+        .unwrap();
+    let backend = Arc::new(FloodEventsBackend {
+        stream: Mutex::new(Some(client_end)),
+    });
+    let server = GatewayServer::start(store, backend).await.unwrap();
+    let bundle = server
+        .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+        .unwrap();
+
+    let phone = GatewayClient::bind(SecretKey::generate(), None, true)
+        .await
+        .unwrap();
+    let reply = phone
+        .pair(
+            &bundle,
+            PairRequest {
+                secret_b64: bundle.secret_b64.clone(),
+                device_name: "Test iPhone".into(),
+                platform: "ios".into(),
+                app_version: "0.7.0".into(),
+                requested_role: MobileRole::Interactive,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reply.ok);
+
+    let conn = phone
+        .connect(&bundle.node_id, &bundle.lan_addrs, None)
+        .await
+        .unwrap();
+    let ctrl = conn.open_control_client("Test iPhone", None).await.unwrap();
+
+    // Give the mock peer time to overflow the client's bounded event queue.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Even without calling `next_event()`, Ping RPC must still succeed promptly.
+    let ping = ctrl
+        .request_with_timeout(ControlRequest::Ping, Duration::from_secs(2))
+        .await
+        .expect("Ping must succeed even when event queue is full");
+    assert_eq!(ping, ReplyOk::Pong);
+
+    // Drop `ctrl` without calling `close()` to verify `Drop` aborts io_task cleanly.
+    drop(ctrl);
+    let _ = peer.join();
+    conn.close();
+    phone.close().await;
+    server.shutdown().await;
+}
