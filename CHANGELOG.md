@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-31
+
+### Changed
+
+- **Default light & dark themes**: set `Verdant Light` and `Verdant Dark` as the default light and dark themes across fresh configurations and theme presets.
+
+### Fixed
+
+- **macOS ad-hoc code-signing auto-update verification**: updated `anterm-updater` on macOS to parse `codesign -d -v -r-` signing identities across ad-hoc (`Signature=adhoc` / `# designated => cdhash …`) and certificate-signed bundles—allowing cross-version `cdhash` updates for matching `CFBundleIdentifier` bundles, cryptographically enforcing `codesign -R` on certificate-signed updates, and blocking certificate-to-ad-hoc downgrades—while adding a cross-version `anterm-updater verify` packaging smoke check to `scripts/package-release.sh` and `anterm-updater` binary unit tests to CI.
+
 ## [0.7.1] - 2026-12-31
 
 ### Fixed
@@ -147,7 +157,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/netkn001/anterm/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/netkn001/anterm/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/netkn001/anterm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/netkn001/anterm/compare/v0.6.2...v0.6.3
