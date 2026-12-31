@@ -242,7 +242,7 @@ impl GatewayRuntime {
 
         match rt.block_on(GatewayServer::start(
             store.clone(),
-            Arc::new(LocalDaemonBackend),
+            Arc::new(LocalDaemonBackend::default()),
         )) {
             Ok(server) => {
                 let node_id = server.node_id();

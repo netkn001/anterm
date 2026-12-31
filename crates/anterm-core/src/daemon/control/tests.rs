@@ -1629,6 +1629,62 @@ fn close_reaps_the_reader_when_the_link_can_be_shut_down() {
 }
 
 #[test]
+fn connect_timeout_client_sends_fin_and_reaps_reader_promptly() {
+    use std::io::Read as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (eof_tx, eof_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        match ControlClientMsg::read(&mut sock).unwrap() {
+            ControlClientMsg::Hello(h) => assert_eq!(h.control_version, CONTROL_VERSION),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        ControlServerMsg::HelloOk(hello_ok())
+            .encode(&mut sock)
+            .unwrap();
+        sock.flush().unwrap();
+
+        match ControlClientMsg::read(&mut sock).unwrap() {
+            ControlClientMsg::Request { req_id, .. } => reply_to(&mut sock, req_id, ReplyOk::Pong),
+            other => panic!("expected Ping request, got {other:?}"),
+        }
+
+        // Wait for EOF from the client's `shutdown(Shutdown::Both)`.
+        // Keep the server socket open briefly after seeing EOF so the test also
+        // verifies that client-side reader reaping does not depend on the peer
+        // closing back.
+        let mut byte = [0u8; 1];
+        let eof = matches!(sock.read(&mut byte), Ok(0));
+        let _ = eof_tx.send(eof);
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).unwrap();
+    let _ = sock.set_nodelay(true);
+    let client = ControlClient::over_tcp(sock, &hello(), no_events()).unwrap();
+    assert_eq!(client.call(ControlRequest::Ping).unwrap(), ReplyOk::Pong);
+
+    // Let the reader thread park inside blocking `read_frame`.
+    thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    client.close();
+    assert!(
+        started.elapsed() < CLOSE_GRACE,
+        "reader should have been reaped promptly after connect_timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        true,
+        "peer must observe TCP FIN rather than staying ESTABLISHED"
+    );
+    let _ = server.join();
+}
+
+#[test]
 fn a_malformed_frame_tears_the_connection_down() {
     let client = client_with_peer(no_events(), |mut sock| {
         let _ = ControlClientMsg::read(&mut sock);

@@ -335,15 +335,18 @@ struct LinkWriter {
     /// `write(2)` on that socket — which is exactly the state teardown has to
     /// be able to break, and exactly what a handle behind the sender's own lock
     /// could not do.
-    closer: Stream,
+    closer: anterm_core::daemon::duplex::SharedStream,
     queue: Arc<(Mutex<SendQueue>, std::sync::Condvar)>,
     loss: InputLoss,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LinkWriter {
-    fn new(stream: Stream, loss: InputLoss) -> std::io::Result<LinkWriter> {
-        let closer = stream.try_clone()?;
+    fn new(
+        stream: anterm_core::daemon::duplex::SharedStream,
+        loss: InputLoss,
+    ) -> std::io::Result<LinkWriter> {
+        let closer = stream.clone();
         let queue = Arc::new((Mutex::new(SendQueue::default()), std::sync::Condvar::new()));
         let sending = Arc::clone(&queue);
         let sender_loss = loss.clone();
@@ -423,7 +426,7 @@ impl LinkWriter {
                 drop(waited);
             }
         }
-        let _ = self.closer.shutdown(std::net::Shutdown::Both);
+        let _ = self.closer.shutdown_both();
         drop(self.thread.take());
     }
 }
@@ -435,7 +438,7 @@ impl Drop for LinkWriter {
 }
 
 fn send_loop(
-    mut stream: Stream,
+    mut stream: anterm_core::daemon::duplex::SharedStream,
     queue: Arc<(Mutex<SendQueue>, std::sync::Condvar)>,
     loss: InputLoss,
 ) {
@@ -859,7 +862,8 @@ impl RemoteTerminal {
         }
         self.clipboard_write_busy.store(false, Ordering::Release);
 
-        let read_half = stream.try_clone()?;
+        let shared = anterm_core::daemon::duplex::SharedStream::new(stream);
+        let read_half = shared.clone();
 
         // A relink keeps the view, and the view keeps the status it last saw
         // before the link dropped. That is already a baseline, and the better
@@ -933,7 +937,7 @@ impl RemoteTerminal {
         // Installed after `reader_quit`, so the sender reports a refusal
         // against the reader this link actually has. Assigning retires the old
         // `LinkWriter` through its `Drop`, which is what closes the old socket.
-        self.link = LinkWriter::new(stream, self.input_loss())?;
+        self.link = LinkWriter::new(shared, self.input_loss())?;
         self.route = route.clone();
         // The new link has told us nothing yet; the daemon repeats a lease
         // that still stands when we ask again.
@@ -993,8 +997,9 @@ impl RemoteTerminal {
         pty: PtySource,
         awaiting_replay: bool,
     ) -> anyhow::Result<Self> {
-        let read_half = stream.try_clone()?;
-        let write_half = stream;
+        let shared = anterm_core::daemon::duplex::SharedStream::new(stream);
+        let read_half = shared.clone();
+        let write_half = shared;
 
         let (tx, rx) = smol::channel::unbounded();
         let wakeup_queued = Arc::new(AtomicBool::new(false));

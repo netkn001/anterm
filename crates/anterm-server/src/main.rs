@@ -291,49 +291,24 @@ fn bridge_panes() -> io::Result<()> {
     bridge(upstream)
 }
 
-/// What [`bridge`] needs from the connection to the daemon: a unix socket on
-/// Linux and macOS, a loopback TCP stream on Windows.
-trait Upstream: io::Read + io::Write + Send + Sized + 'static {
-    fn duplicate(&self) -> io::Result<Self>;
-    fn shutdown_both(&self);
-}
-
-#[cfg(unix)]
-impl Upstream for std::os::unix::net::UnixStream {
-    fn duplicate(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-
-    fn shutdown_both(&self) {
-        let _ = self.shutdown(std::net::Shutdown::Both);
-    }
-}
-
-#[cfg(windows)]
-impl Upstream for std::net::TcpStream {
-    fn duplicate(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-
-    fn shutdown_both(&self) {
-        let _ = self.shutdown(std::net::Shutdown::Both);
-    }
-}
-
 #[cfg(any(unix, windows))]
-fn bridge<S: Upstream>(upstream: S) -> io::Result<()> {
-    use std::io::Write as _;
+fn bridge(upstream: anterm_core::daemon::transport::Stream) -> io::Result<()> {
+    use std::io::{Read as _, Write as _};
 
-    let mut up_read = upstream.duplicate()?;
-    let mut up_write = upstream.duplicate()?;
+    // Share one OS socket handle across read/write/shutdown instead of calling
+    // `try_clone()` (`WSADuplicateSocket` on Windows), and cancel blocking I/O
+    // via `SharedStream::shutdown_both()` so teardown wakes immediately.
+    let shared = anterm_core::daemon::duplex::SharedStream::new(upstream);
+    let mut up_read = shared.clone();
+    let mut up_write = shared.clone();
+    let feeder_socket = shared.clone();
 
-    let feeder_socket = upstream.duplicate()?;
     let feeder = std::thread::Builder::new()
         .name("anterm-stdio-bridge-in".into())
         .spawn(move || {
             let mut stdin = io::stdin().lock();
             let _ = io::copy(&mut stdin, &mut up_write);
-            feeder_socket.shutdown_both();
+            let _ = feeder_socket.shutdown_both();
         })?;
 
     let mut stdout = io::stdout().lock();
@@ -347,14 +322,14 @@ fn bridge<S: Upstream>(upstream: S) -> io::Result<()> {
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                upstream.shutdown_both();
+                let _ = shared.shutdown_both();
                 drop(feeder);
                 return Err(e);
             }
         }
     }
 
-    upstream.shutdown_both();
+    let _ = shared.shutdown_both();
     drop(feeder);
     Ok(())
 }

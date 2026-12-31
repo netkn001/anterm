@@ -1535,6 +1535,27 @@ impl DaemonPane {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn info_with_procs(&self, procs: &[crate::daemon::winproc::Proc]) -> PaneInfo {
+        let (cwd, osc_title, alive) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.cwd.clone(), st.osc_title.clone(), st.alive)
+        };
+        let title = self
+            .pty()
+            .and_then(|pty| pty.shell_pid)
+            .and_then(|pid| crate::daemon::winproc::foreground_name(procs, pid))
+            .unwrap_or_default();
+        PaneInfo {
+            pane_id: self.id,
+            cwd: cwd.or_else(|| self.foreground_cwd()),
+            title,
+            osc_title,
+            alive,
+            owner: self.owner.clone(),
+        }
+    }
+
     pub(crate) fn remote_context(&self) -> Option<RemoteContext> {
         let cached = self.state.lock().unwrap_or_else(|e| e.into_inner()).remote.clone();
         cached.or_else(|| self.foreground_remote_context())

@@ -33,7 +33,7 @@ pub trait LinkShutdown: Send + Sync + 'static {
 
 impl LinkShutdown for std::net::TcpStream {
     fn shutdown_link(&self) -> io::Result<()> {
-        self.shutdown(std::net::Shutdown::Both)
+        crate::daemon::duplex::shutdown_tcp_both(self)
     }
 }
 
@@ -87,9 +87,10 @@ impl ControlClient {
         hello: &ControlHello,
         events: EventSink,
     ) -> io::Result<ControlClient> {
-        let r = sock.try_clone()?;
-        let closer: Arc<dyn LinkShutdown> = Arc::new(sock.try_clone()?);
-        Self::connect_with(r, sock, Some(closer), hello, events)
+        let shared = crate::daemon::duplex::SharedTcpStream::new(sock);
+        let r = shared.clone();
+        let closer: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
+        Self::connect_with(r, shared, Some(closer), hello, events)
     }
 
     #[cfg(unix)]
@@ -98,9 +99,10 @@ impl ControlClient {
         hello: &ControlHello,
         events: EventSink,
     ) -> io::Result<ControlClient> {
-        let r = sock.try_clone()?;
-        let closer: Arc<dyn LinkShutdown> = Arc::new(sock.try_clone()?);
-        Self::connect_with(r, sock, Some(closer), hello, events)
+        let shared = crate::daemon::duplex::SharedUnixStream::new(sock);
+        let r = shared.clone();
+        let closer: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
+        Self::connect_with(r, shared, Some(closer), hello, events)
     }
 
     pub fn connect_with<R, W>(
@@ -311,7 +313,7 @@ impl ControlClient {
         if let Some(closer) = &self.inner.shutdown
             && let Err(e) = closer.shutdown_link()
         {
-            log::trace!("control link shutdown reported {e}");
+            log::debug!("control link shutdown reported {e}");
         }
 
         let Ok(mut slot) = self.reader.lock() else {
@@ -331,7 +333,7 @@ impl ControlClient {
         if reaped {
             let _ = handle.join();
         } else {
-            log::debug!(
+            log::warn!(
                 "control reader did not exit within {CLOSE_GRACE:?}; detaching it \
                  rather than blocking the caller"
             );

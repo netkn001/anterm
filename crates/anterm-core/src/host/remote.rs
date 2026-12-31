@@ -43,9 +43,10 @@ impl RemoteHost {
         connection_key: &str,
         hello: &ControlHello,
     ) -> io::Result<Arc<RemoteHost>> {
-        let r = sock.try_clone()?;
-        let closer: Arc<dyn LinkShutdown> = Arc::new(sock.try_clone()?);
-        Self::connect_with(r, sock, Some(closer), connection_key, hello)
+        let shared = crate::daemon::duplex::SharedTcpStream::new(sock);
+        let r = shared.clone();
+        let closer: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
+        Self::connect_with(r, shared, Some(closer), connection_key, hello)
     }
 
     #[cfg(unix)]
@@ -54,9 +55,10 @@ impl RemoteHost {
         connection_key: &str,
         hello: &ControlHello,
     ) -> io::Result<Arc<RemoteHost>> {
-        let r = sock.try_clone()?;
-        let closer: Arc<dyn LinkShutdown> = Arc::new(sock.try_clone()?);
-        Self::connect_with(r, sock, Some(closer), connection_key, hello)
+        let shared = crate::daemon::duplex::SharedUnixStream::new(sock);
+        let r = shared.clone();
+        let closer: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
+        Self::connect_with(r, shared, Some(closer), connection_key, hello)
     }
 
     pub fn connect_with<R, W>(

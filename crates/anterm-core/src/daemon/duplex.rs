@@ -1,9 +1,179 @@
 use std::io;
+use std::ops::Deref;
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
 
 use crate::daemon::control::LinkShutdown;
+
+/// Shuts down both directions of a TCP socket and, on Windows, cancels any
+/// pending blocking I/O parked on the same socket handle in another thread.
+///
+/// On Windows, `shutdown(SD_BOTH)` sends a TCP `FIN` to the peer, but does not
+/// wake a thread already blocked inside synchronous `recv()` on that socket
+/// until the remote peer closes back. Issuing `CancelIoEx` after `shutdown`
+/// unblocks the reader immediately while `shutdown` guarantees that any read
+/// racing in afterwards fails immediately instead of parking.
+pub fn shutdown_tcp_both(sock: &std::net::TcpStream) -> io::Result<()> {
+    let res = sock.shutdown(std::net::Shutdown::Both);
+    #[cfg(windows)]
+    cancel_tcp_io(sock);
+    res
+}
+
+/// Shuts down the read half of a TCP socket and, on Windows, cancels any
+/// pending blocking I/O parked on the same socket handle in another thread.
+///
+/// On Windows, `shutdown(SD_RECEIVE)` does not wake a thread already blocked in
+/// synchronous `recv()`. Calling `CancelIoEx` afterwards unblocks the parked
+/// reader immediately without prematurely tearing down unread peer writes.
+pub fn shutdown_tcp_read(sock: &std::net::TcpStream) -> io::Result<()> {
+    let res = sock.shutdown(std::net::Shutdown::Read);
+    #[cfg(windows)]
+    cancel_tcp_io(sock);
+    res
+}
+
+#[cfg(windows)]
+fn cancel_tcp_io(sock: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::CancelIoEx;
+
+    // SAFETY: `sock` owns a valid Windows socket handle for the duration of
+    // this call; passing NULL cancels all pending I/O on that handle.
+    unsafe {
+        let _ = CancelIoEx(sock.as_raw_socket() as HANDLE, std::ptr::null());
+    }
+}
+
+/// Clonable shared owner of a single OS `TcpStream` handle (`Arc<TcpStream>`).
+///
+/// Unlike [`std::net::TcpStream::try_clone`], cloning this wrapper shares the
+/// exact same socket handle instead of calling `WSADuplicateSocket` on Windows.
+/// After an asynchronous `TcpStream::connect_timeout`, an untouched duplicated
+/// Winsock handle can retain stale user-space `mswsock` state and reject
+/// `shutdown(Shutdown::Both)` with `WSAENOTCONN` (10057) while leaving the
+/// underlying connection `ESTABLISHED`. Sharing one handle eliminates that
+/// failure mode and lets `CancelIoEx` wake a blocked reader on the same handle.
+#[derive(Clone, Debug)]
+pub struct SharedTcpStream(Arc<std::net::TcpStream>);
+
+impl SharedTcpStream {
+    pub fn new(stream: std::net::TcpStream) -> Self {
+        Self(Arc::new(stream))
+    }
+
+    pub fn shutdown_both(&self) -> io::Result<()> {
+        shutdown_tcp_both(&self.0)
+    }
+
+    pub fn shutdown_read(&self) -> io::Result<()> {
+        shutdown_tcp_read(&self.0)
+    }
+}
+
+impl From<std::net::TcpStream> for SharedTcpStream {
+    fn from(stream: std::net::TcpStream) -> Self {
+        Self::new(stream)
+    }
+}
+
+impl Deref for SharedTcpStream {
+    type Target = std::net::TcpStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl io::Read for SharedTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl io::Write for SharedTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+impl LinkShutdown for SharedTcpStream {
+    fn shutdown_link(&self) -> io::Result<()> {
+        self.shutdown_both()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct SharedUnixStream(Arc<std::os::unix::net::UnixStream>);
+
+#[cfg(unix)]
+impl SharedUnixStream {
+    pub fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        Self(Arc::new(stream))
+    }
+
+    pub fn shutdown_both(&self) -> io::Result<()> {
+        self.0.shutdown(std::net::Shutdown::Both)
+    }
+
+    pub fn shutdown_read(&self) -> io::Result<()> {
+        self.0.shutdown(std::net::Shutdown::Read)
+    }
+}
+
+#[cfg(unix)]
+impl From<std::os::unix::net::UnixStream> for SharedUnixStream {
+    fn from(stream: std::os::unix::net::UnixStream) -> Self {
+        Self::new(stream)
+    }
+}
+
+#[cfg(unix)]
+impl Deref for SharedUnixStream {
+    type Target = std::os::unix::net::UnixStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+impl io::Read for SharedUnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl io::Write for SharedUnixStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(unix)]
+impl LinkShutdown for SharedUnixStream {
+    fn shutdown_link(&self) -> io::Result<()> {
+        self.shutdown_both()
+    }
+}
+
+#[cfg(windows)]
+pub type SharedStream = SharedTcpStream;
+
+#[cfg(unix)]
+pub type SharedStream = SharedUnixStream;
 
 pub struct Halves<R, W> {
     pub read: R,
@@ -22,15 +192,16 @@ pub trait Duplex: Send + 'static {
 
 #[cfg(unix)]
 impl Duplex for std::os::unix::net::UnixStream {
-    type Read = std::os::unix::net::UnixStream;
-    type Write = std::os::unix::net::UnixStream;
+    type Read = SharedUnixStream;
+    type Write = SharedUnixStream;
 
     fn split(self) -> io::Result<Halves<Self::Read, Self::Write>> {
-        let read = self.try_clone()?;
-        let shutdown: Arc<dyn LinkShutdown> = Arc::new(self.try_clone()?);
+        let shared = SharedUnixStream::new(self);
+        let read = shared.clone();
+        let shutdown: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
         Ok(Halves {
             read,
-            write: self,
+            write: shared,
             shutdown,
         })
     }
@@ -41,15 +212,16 @@ impl Duplex for std::os::unix::net::UnixStream {
 }
 
 impl Duplex for std::net::TcpStream {
-    type Read = std::net::TcpStream;
-    type Write = std::net::TcpStream;
+    type Read = SharedTcpStream;
+    type Write = SharedTcpStream;
 
     fn split(self) -> io::Result<Halves<Self::Read, Self::Write>> {
-        let read = self.try_clone()?;
-        let shutdown: Arc<dyn LinkShutdown> = Arc::new(self.try_clone()?);
+        let shared = SharedTcpStream::new(self);
+        let read = shared.clone();
+        let shutdown: Arc<dyn LinkShutdown> = Arc::new(shared.clone());
         Ok(Halves {
             read,
-            write: self,
+            write: shared,
             shutdown,
         })
     }
@@ -170,6 +342,64 @@ fn redirect_to_null(fd: libc::c_int) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shared_tcp_stream_shutdown_unblocks_blocked_reader_and_signals_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_eof_tx, peer_eof_rx) = mpsc::channel();
+
+        let peer = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut b = [0u8; 1];
+            let got_eof = matches!(sock.read(&mut b), Ok(0));
+            let _ = peer_eof_tx.send(got_eof);
+            // Hold the peer socket open briefly so the client's reader can only
+            // unblock via local shutdown/CancelIoEx rather than the peer's FIN.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).unwrap();
+        let shared = SharedTcpStream::new(stream);
+        let mut read_half = shared.clone();
+
+        let (reader_done_tx, reader_done_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let _ = read_half.read(&mut buf);
+            let _ = reader_done_tx.send(());
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        shared.shutdown_both().unwrap();
+
+        reader_done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("blocked reader must wake up immediately on shutdown_both");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "reader took too long to wake: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            peer_eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peer should see EOF"),
+            "peer must receive TCP FIN"
+        );
+        let _ = reader.join();
+        let _ = peer.join();
+    }
 }
 
 #[cfg(all(test, unix))]

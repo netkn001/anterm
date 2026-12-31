@@ -301,6 +301,200 @@ async fn end_to_end_iroh_pairing_transcript_port_tunnel_and_revocation() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn transcript_stream_stops_polling_when_client_drops_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTranscriptBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl GatewayBackend for CountingTranscriptBackend {
+        fn host_name(&self) -> String {
+            "Counting-Host".into()
+        }
+
+        fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+
+        fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+
+        fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+            HashSet::new()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = GatewayStore::open(dir.path().to_path_buf());
+    store
+        .update_config(|c| {
+            c.enabled = true;
+            c.lan_only = true;
+        })
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(CountingTranscriptBackend {
+        calls: Arc::clone(&calls),
+    });
+    let server = GatewayServer::start(store, backend).await.unwrap();
+    let bundle = server
+        .issue_pairing_bundle(MobileRole::Interactive, Some(300))
+        .unwrap();
+
+    let phone = GatewayClient::bind(SecretKey::generate(), None, true)
+        .await
+        .unwrap();
+    let reply = phone
+        .pair(
+            &bundle,
+            PairRequest {
+                secret_b64: bundle.secret_b64.clone(),
+                device_name: "Test iPhone".into(),
+                platform: "ios".into(),
+                app_version: "0.6.3".into(),
+                requested_role: MobileRole::Interactive,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reply.ok);
+
+    let conn = phone
+        .connect(&bundle.node_id, &bundle.lan_addrs, None)
+        .await
+        .unwrap();
+    let mut tstream = conn
+        .open_transcript(TranscriptStreamOpen {
+            pane_id: 99,
+            since_seq: 0,
+        })
+        .await
+        .unwrap();
+    let first = tstream.next_batch().await.unwrap();
+    assert!(!first.available);
+
+    // Drop ONLY the transcript stream while keeping the QUIC connection alive.
+    // The server must detect `send.stopped()` and exit instead of polling forever.
+    drop(tstream);
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let after_drop = calls.load(Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    let later = calls.load(Ordering::Relaxed);
+    assert_eq!(
+        later, after_drop,
+        "handle_transcript_stream kept polling after client dropped the stream ({after_drop} -> {later})"
+    );
+
+    conn.close();
+    phone.close().await;
+    server.shutdown().await;
+}
+
+#[test]
+fn local_daemon_backend_reuses_and_reconnects_control_client() {
+    use anterm_core::daemon::control::{
+        CONTROL_VERSION, ControlClient, ControlClientMsg, ControlHello, ControlHelloOk,
+        ControlReply, ControlRequest, ControlServerMsg, ReplyOk,
+    };
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+
+    std::thread::spawn(move || {
+        for incoming in listener.incoming().take(2) {
+            let Ok(mut sock) = incoming else { break };
+            let n = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+            let Ok(ControlClientMsg::Hello(_)) = ControlClientMsg::read(&mut sock) else {
+                continue;
+            };
+            let ok = ControlHelloOk {
+                control_version: CONTROL_VERSION,
+                protocol_version: 1,
+                build: "test".into(),
+                separator: '/',
+                home: "/tmp".into(),
+                features: Vec::new(),
+                instance: format!("inst-{n}"),
+            };
+            if ControlServerMsg::HelloOk(ok).encode(&mut sock).is_err() {
+                continue;
+            }
+            let _ = std::io::Write::flush(&mut sock);
+
+            let mut handled = 0usize;
+            while let Ok(ControlClientMsg::Request { req_id, .. }) =
+                ControlClientMsg::read(&mut sock)
+            {
+                handled += 1;
+                let resp = ControlServerMsg::Response {
+                    req_id,
+                    reply: ControlReply::Ok(ReplyOk::AgentStates(Vec::new())),
+                };
+                if resp.encode(&mut sock).is_err() || std::io::Write::flush(&mut sock).is_err() {
+                    break;
+                }
+                // Drop the first connection after serving 2 requests to verify
+                // transparent reconnect on the 3rd request.
+                if n == 1 && handled == 2 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let backend = crate::server::LocalDaemonBackend::new();
+    let connect = || -> io::Result<ControlClient> {
+        let sock = TcpStream::connect(addr)?;
+        let hello = ControlHello::host_rpc("", "anterm-gateway");
+        ControlClient::over_tcp(sock, &hello, Box::new(|_| {}))
+    };
+
+    assert!(matches!(
+        backend
+            .control_request_with(ControlRequest::AgentStates, connect)
+            .unwrap(),
+        ReplyOk::AgentStates(_)
+    ));
+    assert!(matches!(
+        backend
+            .control_request_with(ControlRequest::AgentStates, connect)
+            .unwrap(),
+        ReplyOk::AgentStates(_)
+    ));
+    assert_eq!(
+        accepts.load(Ordering::Relaxed),
+        1,
+        "two consecutive RPCs must reuse one persistent control connection"
+    );
+
+    // Peer closed after request #2; request #3 must transparently reconnect once.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(matches!(
+        backend
+            .control_request_with(ControlRequest::AgentStates, connect)
+            .unwrap(),
+        ReplyOk::AgentStates(_)
+    ));
+    assert_eq!(
+        accepts.load(Ordering::Relaxed),
+        2,
+        "backend must reconnect cleanly after the local daemon drops the link"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn control_request_timeout_does_not_close_shared_control_stream() {
@@ -536,4 +730,215 @@ async fn live_relay_pairing_and_connect() {
     conn.close();
     phone.close().await;
     server.shutdown().await;
+}
+
+fn loopback_stream_pair() -> io::Result<(
+    anterm_core::daemon::transport::Stream,
+    anterm_core::daemon::transport::Stream,
+)> {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::pair()
+    }
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))?;
+        let (server, _) = listener.accept()?;
+        Ok((client, server))
+    }
+}
+
+async fn connected_quic_pair() -> (
+    iroh::Endpoint,
+    iroh::Endpoint,
+    iroh::endpoint::Connection,
+    iroh::endpoint::Connection,
+) {
+    use iroh::endpoint::presets;
+    let host_ep = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![anterm_protocol::gateway::GATEWAY_ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("bind host endpoint");
+    let phone_ep = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("bind phone endpoint");
+
+    let host_addr = host_ep.addr();
+    let accept_fut = async {
+        host_ep
+            .accept()
+            .await
+            .expect("incoming conn")
+            .await
+            .expect("accept handshake")
+    };
+    let connect_fut = async {
+        phone_ep
+            .connect(host_addr, anterm_protocol::gateway::GATEWAY_ALPN)
+            .await
+            .expect("connect handshake")
+    };
+    let (server_conn, client_conn) = tokio::join!(accept_fut, connect_fut);
+    (host_ep, phone_ep, server_conn, client_conn)
+}
+
+#[tokio::test]
+async fn pane_stream_teardown_does_not_deadlock_when_down_channel_is_full() {
+    use anterm_core::daemon::protocol::{ClientMsg, DaemonMsg};
+    use anterm_protocol::gateway::PaneStreamOpen;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct BurstPaneBackend {
+        stream: Mutex<Option<anterm_core::daemon::transport::Stream>>,
+    }
+
+    impl GatewayBackend for BurstPaneBackend {
+        fn host_name(&self) -> String {
+            "Burst-Pane".into()
+        }
+        fn open_control_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn open_pane_stream(&self) -> io::Result<anterm_core::daemon::transport::Stream> {
+            self.stream
+                .lock()
+                .expect("stream mutex")
+                .take()
+                .ok_or_else(|| io::Error::other("already taken"))
+        }
+        fn pane_transcript(&self, _pane_id: u64) -> Option<PaneTranscriptSource> {
+            None
+        }
+        fn allowed_preview_ports(&self, _pane_id: Option<u64>) -> HashSet<u16> {
+            HashSet::new()
+        }
+    }
+
+    let (client_end, mut daemon_end) = loopback_stream_pair().expect("loopback stream pair");
+    let stop_producer = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_producer);
+    let producer = std::thread::spawn(move || {
+        // Consume the ObserveSince request, then saturate `down_tx(64)` and the
+        // QUIC flow-control window while the mobile client deliberately does not read.
+        let Ok(ClientMsg::ObserveSince { .. }) = ClientMsg::read(&mut daemon_end) else {
+            return;
+        };
+        let payload = vec![b'A'; 16 * 1024];
+        while !stop_flag.load(Ordering::Acquire) {
+            if DaemonMsg::Output(payload.clone())
+                .encode(&mut daemon_end)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let backend: Arc<dyn GatewayBackend> = Arc::new(BurstPaneBackend {
+        stream: Mutex::new(Some(client_end)),
+    });
+    let (host_ep, phone_ep, server_conn, client_conn) = connected_quic_pair().await;
+
+    let (mut client_send, client_recv) = client_conn.open_bi().await.expect("open_bi");
+    let open = PaneStreamOpen {
+        pane_id: 1,
+        since_offset: None,
+        compress_zstd: false,
+        route_key: None,
+    };
+    crate::wire::write_json_msg(&mut client_send, &open)
+        .await
+        .expect("write PaneStreamOpen");
+
+    let (server_send, server_recv) = server_conn.accept_bi().await.expect("accept_bi");
+    let handler = tokio::spawn(async move {
+        crate::server::handle_pane_stream(
+            MobileRole::Interactive,
+            "Test Phone".into(),
+            server_send,
+            server_recv,
+            &backend,
+        )
+        .await
+    });
+
+    // Give the producer + reader_task enough time to fill the bounded down_tx
+    // channel (capacity 64) and park inside `down_tx.blocking_send`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Close the client send half (or whole stream) without ever reading `client_recv`.
+    let _ = client_send.finish();
+    drop(client_recv);
+
+    let res = tokio::time::timeout(Duration::from_secs(3), handler)
+        .await
+        .expect("handle_pane_stream deadlocked awaiting reader_task with a full down_tx");
+    assert!(res.is_ok(), "handler task panicked: {res:?}");
+
+    stop_producer.store(true, Ordering::Release);
+    let _ = producer.join();
+    client_conn.close(0u32.into(), b"done");
+    server_conn.close(0u32.into(), b"done");
+    phone_ep.close().await;
+    host_ep.close().await;
+}
+
+#[tokio::test]
+async fn control_stream_bridge_does_not_deadlock_when_down_channel_is_full() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (client_end, mut daemon_end) = loopback_stream_pair().expect("loopback stream pair");
+    let stop_producer = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_producer);
+    let producer = std::thread::spawn(move || {
+        let chunk = vec![0x5Au8; 16 * 1024];
+        while !stop_flag.load(Ordering::Acquire) {
+            if daemon_end.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let (host_ep, phone_ep, server_conn, client_conn) = connected_quic_pair().await;
+    let (mut client_send, client_recv) = client_conn.open_bi().await.expect("open_bi");
+    // Write 1 byte so the peer actually accepts the bi stream on QUIC.
+    tokio::io::AsyncWriteExt::write_all(&mut client_send, b"x")
+        .await
+        .expect("write initial byte");
+
+    let (mut server_send, mut server_recv) = server_conn.accept_bi().await.expect("accept_bi");
+    let handler = tokio::spawn(async move {
+        crate::server::bridge_blocking_stream(client_end, &mut server_send, &mut server_recv).await
+    });
+
+    // Let `r_handle` fill `down_tx(32)` and park in `blocking_send`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Close the client side without draining `client_recv`.
+    let _ = client_send.finish();
+    drop(client_recv);
+
+    let res = tokio::time::timeout(Duration::from_secs(3), handler)
+        .await
+        .expect("bridge_blocking_stream deadlocked joining r_handle with a full down_tx");
+    assert!(res.is_ok(), "bridge task panicked: {res:?}");
+
+    stop_producer.store(true, Ordering::Release);
+    let _ = producer.join();
+    client_conn.close(0u32.into(), b"done");
+    server_conn.close(0u32.into(), b"done");
+    phone_ep.close().await;
+    host_ep.close().await;
 }

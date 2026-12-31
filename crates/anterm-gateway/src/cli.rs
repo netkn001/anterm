@@ -54,7 +54,7 @@ pub fn run_pair_cli(opts: PairCliOptions) -> anyhow::Result<()> {
         .build()?;
 
     rt.block_on(async move {
-        let server = GatewayServer::start(store, Arc::new(LocalDaemonBackend)).await?;
+        let server = GatewayServer::start(store, Arc::new(LocalDaemonBackend::default())).await?;
         let bundle = server.issue_pairing_bundle(opts.role, Some(opts.ttl_secs))?;
         let uri = bundle.to_uri();
         let ascii = render_qr_ascii(&uri)?;
@@ -93,7 +93,7 @@ pub fn run_gateway_cli(lan_only: bool, relay_url: Option<String>) -> anyhow::Res
         .build()?;
 
     rt.block_on(async move {
-        let server = GatewayServer::start(store, Arc::new(LocalDaemonBackend)).await?;
+        let server = GatewayServer::start(store, Arc::new(LocalDaemonBackend::default())).await?;
         eprintln!("anterm-server: mobile gateway listening as {}", server.node_id());
         tokio::signal::ctrl_c().await?;
         server.shutdown().await;

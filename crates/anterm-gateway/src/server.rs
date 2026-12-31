@@ -68,7 +68,69 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
 /// Production backend bridging into the local `anterm-server` Unix/TCP sockets.
 #[derive(Default)]
-pub struct LocalDaemonBackend;
+pub struct LocalDaemonBackend {
+    /// Persistent host-RPC control client reused across `pane_transcript` polls
+    /// so active transcript streams do not churn fresh TCP/Unix control
+    /// connections (and server threads). Uses a no-op event sink so unsolicited
+    /// `LayoutDelta` pushes are discarded without buffering.
+    control: std::sync::Mutex<Option<anterm_core::daemon::control::ControlClient>>,
+}
+
+impl LocalDaemonBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn connect_control_client(
+        &self,
+    ) -> io::Result<anterm_core::daemon::control::ControlClient> {
+        let stream = self.open_control_stream()?;
+        let hello = anterm_core::daemon::control::ControlHello::host_rpc("", "anterm-gateway");
+        let sink: anterm_core::daemon::control::EventSink = Box::new(|_| {});
+        #[cfg(unix)]
+        let client =
+            anterm_core::daemon::control::ControlClient::over_unix(stream, &hello, sink)?;
+        #[cfg(windows)]
+        let client =
+            anterm_core::daemon::control::ControlClient::over_tcp(stream, &hello, sink)?;
+        Ok(client)
+    }
+
+    fn control_request(
+        &self,
+        req: anterm_core::daemon::control::ControlRequest,
+    ) -> io::Result<anterm_core::daemon::control::ReplyOk> {
+        self.control_request_with(req, || self.connect_control_client())
+    }
+
+    pub(crate) fn control_request_with(
+        &self,
+        req: anterm_core::daemon::control::ControlRequest,
+        mut connect: impl FnMut() -> io::Result<anterm_core::daemon::control::ControlClient>,
+    ) -> io::Result<anterm_core::daemon::control::ReplyOk> {
+        let mut slot = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_connect = slot.as_ref().is_none_or(|c| !c.is_connected());
+        if needs_connect {
+            *slot = Some(connect()?);
+        }
+        if let Some(client) = slot.as_ref() {
+            match client.call(req.clone()) {
+                Ok(reply) => return Ok(reply),
+                Err(_) => {
+                    // Drop the stale/broken client and reconnect once in case
+                    // the local daemon restarted.
+                    *slot = None;
+                }
+            }
+        }
+        let client = connect()?;
+        let reply = client.call(req);
+        if reply.is_ok() && client.is_connected() {
+            *slot = Some(client);
+        }
+        reply
+    }
+}
 
 impl GatewayBackend for LocalDaemonBackend {
     fn host_name(&self) -> String {
@@ -117,15 +179,12 @@ impl GatewayBackend for LocalDaemonBackend {
     }
 
     fn pane_transcript(&self, pane_id: u64) -> Option<PaneTranscriptSource> {
-        let hello = anterm_core::daemon::control::ControlHello::host_rpc("", "anterm-gateway");
-        let client = anterm_core::client::ControlClient::connect(&hello).ok()?;
-
         let mut agent = None;
         let mut session_id = None;
         let mut explicit_path = None;
 
         if let Ok(anterm_core::daemon::control::ReplyOk::AgentStates(states)) =
-            client.request(anterm_core::daemon::control::ControlRequest::AgentStates)
+            self.control_request(anterm_core::daemon::control::ControlRequest::AgentStates)
             && let Some(found) = states.into_iter().find(|s| s.pane_id == pane_id)
         {
             agent = found.agent;
@@ -138,7 +197,7 @@ impl GatewayBackend for LocalDaemonBackend {
         // `agy --conversation <id>` session was restored from `machine.json`).
         if (agent.is_none() || session_id.is_none())
             && let Ok(anterm_core::daemon::control::ReplyOk::MachineTree(machine)) =
-                client.request(anterm_core::daemon::control::ControlRequest::MachineGet)
+                self.control_request(anterm_core::daemon::control::ControlRequest::MachineGet)
             && let Some(rec) = machine.panes.into_iter().find(|p| p.id == pane_id)
             && let Some(facts) = rec.agent
         {
@@ -425,7 +484,7 @@ async fn handle_control_stream(
     bridge_blocking_stream(local, &mut send, &mut recv).await
 }
 
-async fn handle_pane_stream(
+pub(crate) async fn handle_pane_stream(
     role: MobileRole,
     device_name: String,
     mut send: SendStream,
@@ -433,12 +492,12 @@ async fn handle_pane_stream(
     backend: &Arc<dyn GatewayBackend>,
 ) -> anyhow::Result<()> {
     let open: PaneStreamOpen = wire::read_json_msg(&mut recv).await?;
-    let local_write = backend.open_pane_stream()?;
-    let local_read = local_write.try_clone()?;
+    let local = anterm_core::daemon::duplex::SharedStream::new(backend.open_pane_stream()?);
+    let mut local_write = local.clone();
+    let local_read = local;
 
     // Open the pane using delta-capable ObserveSince (zero impact on PC PTY!).
     {
-        let mut w = &local_write;
         ClientMsg::ObserveSince {
             pane_id: open.pane_id,
             size: WinSize {
@@ -449,7 +508,7 @@ async fn handle_pane_stream(
             },
             since_offset: open.since_offset,
         }
-        .encode(&mut w)?;
+        .encode(&mut local_write)?;
     }
 
     let (down_tx, mut down_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -470,7 +529,8 @@ async fn handle_pane_stream(
     });
 
     let pane_id = open.pane_id;
-    let up_task = async {
+    let mut up_write = local_write.clone();
+    let up_task = async move {
         loop {
             let Ok(raw) = wire::read_bytes_msg(&mut recv).await else {
                 break;
@@ -496,15 +556,13 @@ async fn handle_pane_stream(
                         {
                             *by = device_name.clone();
                         }
-                        let mut w = &local_write;
-                        if ClientMsg::Lease(req).encode(&mut w).is_err() {
+                        if ClientMsg::Lease(req).encode(&mut up_write).is_err() {
                             break;
                         }
                     }
                 }
                 ClientMsg::Detach => {
-                    let mut w = &local_write;
-                    let _ = ClientMsg::Detach.encode(&mut w);
+                    let _ = ClientMsg::Detach.encode(&mut up_write);
                     break;
                 }
                 _ => {}
@@ -513,9 +571,17 @@ async fn handle_pane_stream(
     };
 
     let down_task = async {
-        while let Some(chunk) = down_rx.recv().await {
-            if wire::write_bytes_msg(&mut send, &chunk).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                _ = send.stopped() => break,
+                maybe = down_rx.recv() => {
+                    let Some(chunk) = maybe else {
+                        break;
+                    };
+                    if wire::write_bytes_msg(&mut send, &chunk).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     };
@@ -525,7 +591,11 @@ async fn handle_pane_stream(
         _ = down_task => {}
     }
 
-    let _ = local_write.shutdown(std::net::Shutdown::Both);
+    // Drop `down_rx` before awaiting `reader_task` so a blocking reader parked
+    // on a full `down_tx.blocking_send(...)` unblocks immediately rather than
+    // deadlocking while `shutdown_both()` only cancels socket I/O.
+    drop(down_rx);
+    let _ = local_write.shutdown_both();
     drop(local_write);
     let _ = reader_task.await;
     let _ = send.finish();
@@ -735,14 +805,16 @@ async fn handle_port_tunnel(
     Ok(())
 }
 
-async fn bridge_blocking_stream(
+pub(crate) async fn bridge_blocking_stream(
     local: anterm_core::daemon::transport::Stream,
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> anyhow::Result<()> {
     use std::io::{Read as _, Write as _};
-    let mut local_r = local.try_clone()?;
-    let mut local_w = local;
+    let shared = anterm_core::daemon::duplex::SharedStream::new(local);
+    let mut local_r = shared.clone();
+    let mut local_w = shared.clone();
+    let closer = shared;
 
     let (down_tx, mut down_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
@@ -767,16 +839,24 @@ async fn bridge_blocking_stream(
                 break;
             }
         }
-        let _ = local_w.shutdown(std::net::Shutdown::Both);
+        let _ = local_w.shutdown_both();
     });
 
     let send_loop = async {
-        while let Some(chunk) = down_rx.recv().await {
-            if tokio::io::AsyncWriteExt::write_all(send, &chunk)
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            tokio::select! {
+                _ = send.stopped() => break,
+                maybe = down_rx.recv() => {
+                    let Some(chunk) = maybe else {
+                        break;
+                    };
+                    if tokio::io::AsyncWriteExt::write_all(send, &chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     };
@@ -800,7 +880,11 @@ async fn bridge_blocking_stream(
         _ = recv_loop => {}
     }
 
+    // Drop both receivers/senders held by the async halves before joining the
+    // blocking tasks so neither can remain parked on a full channel.
     drop(up_tx);
+    drop(down_rx);
+    let _ = closer.shutdown_both();
     let _ = send.finish();
     let _ = tokio::join!(r_handle, w_handle);
     Ok(())

@@ -313,10 +313,11 @@ impl PaneSession {
     }
 
     fn over(stream: transport::Stream, pane_id: u64) -> io::Result<PaneSession> {
-        let reader = stream.try_clone()?;
+        let shared = crate::daemon::duplex::SharedStream::new(stream);
+        let reader = shared.clone();
         Ok(PaneSession {
             input: PaneInput {
-                writer: stream,
+                writer: shared,
                 pane_id,
             },
             output: PaneOutput {
@@ -371,7 +372,7 @@ impl PaneSession {
 
 #[derive(Debug)]
 pub struct PaneInput {
-    writer: transport::Stream,
+    writer: crate::daemon::duplex::SharedStream,
     pane_id: u64,
 }
 
@@ -416,7 +417,7 @@ impl PaneInput {
 
 #[derive(Debug)]
 pub struct PaneOutput {
-    reader: transport::Stream,
+    reader: crate::daemon::duplex::SharedStream,
     buffered: Vec<u8>,
 }
 

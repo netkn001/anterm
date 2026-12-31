@@ -13,8 +13,8 @@ use alacritty_terminal::vte::ansi;
 use anterm_core::term_modes::{COLOR_SCHEME_UPDATES, Query, TerminalModes};
 
 use anterm_core::osc::{Note, OscTokenizer, TitleEffect, TitleLifetime};
+use anterm_core::daemon::duplex::SharedStream;
 use anterm_core::daemon::protocol::{DaemonMsg, RemoteKind, WinSize};
-use anterm_core::daemon::transport::Stream;
 use crate::prompt::command_cursor::{CommandCursorStyle, CommandMark};
 use crate::prompt::parked_cursor::{ParkedCursorRepair, ParkedCursorScanner};
 use crate::prompt::prompt_reflow::PromptBreak;
@@ -284,7 +284,7 @@ enum TimeoutStep {
 struct ReaderLoop {
     term: Arc<FairMutex<Term<EventProxy>>>,
     proxy: EventProxy,
-    stream: Stream,
+    stream: SharedStream,
     pending: Vec<u8>,
     quit: Arc<AtomicBool>,
     signals: ReaderSignals,
@@ -322,7 +322,7 @@ impl ReaderLoop {
     fn new(
         term: Arc<FairMutex<Term<EventProxy>>>,
         proxy: EventProxy,
-        stream: Stream,
+        stream: SharedStream,
         buffered: Vec<u8>,
         quit: Arc<AtomicBool>,
         signals: ReaderSignals,
@@ -975,7 +975,7 @@ impl RemoteTerminal {
     pub(super) fn spawn_reader(
         term: Arc<FairMutex<Term<EventProxy>>>,
         proxy: EventProxy,
-        read_half: Stream,
+        read_half: SharedStream,
         buffered: Vec<u8>,
         quit: Arc<AtomicBool>,
         signals: ReaderSignals,

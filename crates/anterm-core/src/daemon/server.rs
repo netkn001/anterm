@@ -79,11 +79,35 @@ impl Registry {
     }
 
     fn list(&self) -> Vec<crate::daemon::protocol::PaneInfo> {
+        let panes = self.all();
+        #[cfg(windows)]
+        {
+            if panes.is_empty() {
+                return Vec::new();
+            }
+            let procs = crate::daemon::winproc::snapshot();
+            panes.iter().map(|p| p.info_with_procs(&procs)).collect()
+        }
+        #[cfg(not(windows))]
+        {
+            panes.iter().map(|p| p.info()).collect()
+        }
+    }
+
+    fn ids(&self) -> std::collections::HashSet<u64> {
         self.panes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|p| p.info())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn live_ids(&self) -> std::collections::HashSet<u64> {
+        self.all()
+            .into_iter()
+            .filter(|p| p.alive())
+            .map(|p| p.id)
             .collect()
     }
 }
@@ -184,10 +208,9 @@ fn spawn_orphan_sweep(registry: Arc<Registry>) {
                     .flat_map(|t| t.root.pane_ids())
                     .collect();
                 let orphans: std::collections::HashSet<u64> = registry
-                    .list()
+                    .live_ids()
                     .into_iter()
-                    .filter(|p| p.alive && !referenced.contains(&p.pane_id))
-                    .map(|p| p.pane_id)
+                    .filter(|id| !referenced.contains(id))
                     .collect();
                 for id in orphans.intersection(&previous) {
                     log::info!(
@@ -211,8 +234,7 @@ fn spawn_orphan_sweep(registry: Arc<Registry>) {
 /// snapshot of a pane that is very much alive, and the writer would put it
 /// back seconds later.
 fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
-    let mut ids: std::collections::HashSet<u64> =
-        registry.list().into_iter().map(|p| p.pane_id).collect();
+    let mut ids = registry.ids();
     if let Some(store) = crate::machine::observed_store() {
         let machine = store.machine();
         ids.extend(machine.tabs.iter().flat_map(|t| t.root.pane_ids()));
@@ -262,8 +284,7 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                         kill_pane(&registry, pane);
                     }
                 }
-                let live: std::collections::HashSet<u64> =
-                    registry.list().into_iter().map(|p| p.pane_id).collect();
+                let live = registry.ids();
                 let restorable = restorable_pane_ids(&registry);
                 crate::daemon::scrollback::sweep_budgeted(&restorable, &live);
                 crate::daemon::history::sweep(&restorable);
@@ -837,17 +858,18 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
 
     transport::authenticate(&mut read_stream)?;
 
-    let write_stream = read_stream.try_clone()?;
-
     let (first_kind, first_payload) = crate::daemon::protocol::read_frame(&mut read_stream)?;
     if first_kind == crate::daemon::router::ROUTE_KIND {
-        drop(write_stream);
         let header = crate::daemon::router::RouteHeader::decode(&first_payload)?;
         return Ok(crate::daemon::router::RemoteRouter::route(
             read_stream,
             &header,
         )?);
     }
+
+    let shared = crate::daemon::duplex::SharedStream::new(read_stream);
+    let read_stream = shared.clone();
+    let mut write_stream = shared;
 
     let first = ClientMsg::from_frame(first_kind, first_payload)?;
     match first {
@@ -908,10 +930,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             log::info!("pane {id} spawned");
             registry.insert(pane.clone());
 
-            {
-                let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
-            }
+            DaemonMsg::Spawned { pane_id: id }.encode(&mut write_stream)?;
             stream_pane(
                 pane,
                 id,
@@ -955,10 +974,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             };
             log::info!("pane {id} spawned");
             registry.insert(pane.clone());
-            {
-                let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
-            }
+            DaemonMsg::Spawned { pane_id: id }.encode(&mut write_stream)?;
             stream_pane(
                 pane,
                 id,
@@ -1296,8 +1312,8 @@ fn forward_pane_connection(
 fn stream_pane_with_attach(
     pane: Arc<DaemonPane>,
     id: u64,
-    read_stream: Stream,
-    write_stream: Stream,
+    read_stream: crate::daemon::duplex::SharedStream,
+    write_stream: crate::daemon::duplex::SharedStream,
     registry: Arc<Registry>,
     allow_remote_clipboard_write: bool,
 ) -> anyhow::Result<()> {
@@ -1309,8 +1325,8 @@ fn stream_pane_with_attach(
 fn stream_pane(
     pane: Arc<DaemonPane>,
     id: u64,
-    read_stream: Stream,
-    write_stream: Stream,
+    read_stream: crate::daemon::duplex::SharedStream,
+    write_stream: crate::daemon::duplex::SharedStream,
     registry: Arc<Registry>,
     allow_remote_clipboard_write: bool,
 ) -> anyhow::Result<()> {
@@ -1321,8 +1337,8 @@ fn stream_pane(
 
 fn stream_observer(
     pane: Arc<DaemonPane>,
-    mut read_stream: Stream,
-    write_stream: Stream,
+    mut read_stream: crate::daemon::duplex::SharedStream,
+    write_stream: crate::daemon::duplex::SharedStream,
     since_mode: Option<Option<u64>>,
 ) -> anyhow::Result<()> {
     // The pane holds the channel's only sender, and refusals go through it,
@@ -1375,8 +1391,8 @@ fn run_stream(
     id: u64,
     epoch: u64,
     rx: Receiver<DaemonMsg>,
-    mut read_stream: Stream,
-    write_stream: Stream,
+    mut read_stream: crate::daemon::duplex::SharedStream,
+    write_stream: crate::daemon::duplex::SharedStream,
     registry: Arc<Registry>,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
@@ -1453,7 +1469,7 @@ fn run_stream(
     let displaced = !pane.controls(epoch);
     let reclaimable = pane.detach(epoch);
     if displaced {
-        let _ = read_stream.shutdown(std::net::Shutdown::Both);
+        let _ = read_stream.shutdown_both();
     }
     let _ = writer.join();
 
@@ -1469,9 +1485,10 @@ const OUTPUT_COALESCE_CAP: usize = 256 * 1024;
 
 pub(crate) fn spawn_writer(
     rx: Receiver<DaemonMsg>,
-    mut write_stream: Stream,
+    write_stream: impl Into<crate::daemon::duplex::SharedStream>,
     gate: Arc<crate::daemon::pane::OutputGate>,
 ) -> std::thread::JoinHandle<()> {
+    let mut write_stream = write_stream.into();
     std::thread::Builder::new()
         .name("anterm-daemon-writer".to_string())
         .spawn(move || {
@@ -1510,14 +1527,14 @@ pub(crate) fn spawn_writer(
                 }
                 let _ = write_stream.flush();
             }
-            // This half and the connection's read half are try_clone'd views of
-            // one socket, so shutting the read side down here unblocks whoever
-            // is parked in read() on the other handle. The writer's channel
-            // closing IS the handover signal — a new controller replaces the
-            // subscriber, the old Sender drops, rx.recv() fails, and we land
-            // here — so the displaced reader wakes at once and nobody has to
-            // poll for it.
-            let _ = write_stream.shutdown(std::net::Shutdown::Read);
+            // This half and the connection's read half share the same socket
+            // handle (`SharedStream`), so shutting the read side down here
+            // (plus `CancelIoEx` on Windows) unblocks whoever is parked in
+            // read() on the other handle. The writer's channel closing IS the
+            // handover signal — a new controller replaces the subscriber, the
+            // old Sender drops, rx.recv() fails, and we land here — so the
+            // displaced reader wakes at once and nobody has to poll for it.
+            let _ = write_stream.shutdown_read();
         })
         .expect("spawn daemon writer thread")
 }
@@ -1631,6 +1648,50 @@ mod tests {
         );
         drop(tx);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_writer_channel_wakes_the_controller_parked_in_read_over_tcp() {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let shared = crate::daemon::duplex::SharedStream::new(server);
+        let mut reader = shared.clone();
+        let (tx, rx) = mpsc::channel::<DaemonMsg>();
+        let writer = spawn_writer(rx, shared, Arc::new(crate::daemon::pane::OutputGate::new()));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let parked = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let mut buf = [0u8; 64];
+            reader.read(&mut buf)
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Displace the controller while the client stays completely silent.
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !parked.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            parked.is_finished(),
+            "spawn_writer must wake a Windows TCP reader parked in recv() via CancelIoEx"
+        );
+        let _ = parked.join().unwrap();
+        writer.join().unwrap();
+        drop(client);
     }
 
     #[cfg(unix)]

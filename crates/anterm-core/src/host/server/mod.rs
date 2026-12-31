@@ -532,11 +532,14 @@ impl Conn {
 
 fn subscribe_machine(services: &Services, sink: &Arc<Sink>) -> Option<machine::Subscription> {
     let store = services.machine.as_ref()?;
-    let (tx, rx) = smol::channel::bounded::<machine::LayoutDelta>(LAYOUT_EVENT_QUEUE);
+    // Box each `LayoutDelta` in the bounded ring so idle connections allocate
+    // `LAYOUT_EVENT_QUEUE` pointers (~16 KiB) instead of `LAYOUT_EVENT_QUEUE`
+    // inline `LayoutDelta` structs (~344 KiB per control connection).
+    let (tx, rx) = smol::channel::bounded::<Box<machine::LayoutDelta>>(LAYOUT_EVENT_QUEUE);
     let lagged = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_drop = Arc::clone(&lagged);
     let subscription = store.subscribe(Arc::new(move |delta: &machine::LayoutDelta| {
-        if tx.try_send(delta.clone()).is_err() {
+        if tx.try_send(Box::new(delta.clone())).is_err() {
             saw_drop.store(true, Ordering::Release);
             log::warn!(
                 "dropping a layout delta for a peer {LAYOUT_EVENT_QUEUE} deltas behind; \
@@ -549,7 +552,7 @@ fn subscribe_machine(services: &Services, sink: &Arc<Sink>) -> Option<machine::S
 }
 
 fn spawn_layout_forwarder(
-    rx: smol::channel::Receiver<machine::LayoutDelta>,
+    rx: smol::channel::Receiver<Box<machine::LayoutDelta>>,
     sink: Arc<Sink>,
     lagged: Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -574,7 +577,7 @@ fn spawn_layout_forwarder(
                     }
                     continue;
                 }
-                let event = ControlEvent::Layout { delta };
+                let event = ControlEvent::Layout { delta: *delta };
                 if sink.send(&ControlServerMsg::Event(event)).is_err() {
                     return;
                 }
