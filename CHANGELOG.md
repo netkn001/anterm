@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+### Fixed
+
+- **Windows & cross-platform memory, thread, handle & ephemeral-port leaks**: replaced `TcpStream::try_clone()` / `UnixStream::try_clone()` across `ControlClient`, `RemoteHost`, `Duplex`, daemon `handle_conn` / `spawn_writer`, `PaneSession`, `RemoteTerminal`, and `anterm-server --stdio` with shared OS socket handles (`SharedStream`) plus Windows `CancelIoEx` on `shutdown_both` / `shutdown_read`, preventing `WSAENOTCONN` (10057) after `connect_timeout` and immediately unblocking parked synchronous readers.
+- **Gateway persistent control client & stream teardown deadlock fixes**: reused a single persistent `ControlClient` inside `LocalDaemonBackend` (with transparent reconnect and a no-op event sink) instead of churning control sockets during transcript polling, watched `send.stopped()` in `handle_pane_stream` / `bridge_blocking_stream`, and dropped `down_rx` before joining blocking reader tasks so disconnected high-output mobile streams never deadlock.
+- **Daemon layout channel memory & process-snapshot overhead**: boxed `LayoutDelta` in per-connection daemon layout queues (~344 KiB → ~16 KiB per connection), shared a single Windows `winproc::snapshot()` across all panes in `Registry::list()`, and added lightweight `Registry::ids()` / `live_ids()` for periodic snapshot and orphan sweeps.
+- **iOS foreground recovery & bottom-anchored history**: accelerated foreground resume via early `willEnterForegroundNotification` / `NWPathMonitor` handoff, pipelined workspace RPCs, delta `ObserveSince` terminal replay with atomic staging, incremental `since_seq` transcript resumption, and bottom-anchored overflowing Reflow/Agent scroll views.
+
 ## [0.6.3] - 2026-12-28
 
 ### Added
@@ -130,7 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/netkn001/anterm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/netkn001/anterm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/netkn001/anterm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/netkn001/anterm/compare/v0.6.0...v0.6.1
