@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-31
+
+### Fixed
+
+- **Mobile FFI session, preview tunnel & channel leaks**: implemented `Drop` across `MobileHostSession`, `MobilePaneSession`, `MobileTranscriptSession`, `MobilePreviewProxy`, and `GatewayControlClient`; managed and aborted active keep-alive/WebSocket child tunnels with `JoinSet` + `q_send.stopped()` / host `send.stopped()`; bounded control-event, pane-input, theme, and transcript queues; removed duplicate unused Rust-side transcript caching while keeping the UniFFI ABI intact; and explicitly closed `iroh::Endpoint` on failed pair/connect attempts.
+- **iOS async teardown races & camera cleanup**: guarded `connect` and `openWebPreview` against concurrent cancellation races, closed active transcript streams on backgrounding, capped `transcriptEntries` at 2,000 items, and serialized `QRScannerController` camera start/stop with `deinit` cleanup.
+- **Unix test build & daemon liveness probe**: updated the Unix `spawn_layout_forwarder` test for `Box<LayoutDelta>` and switched the daemon machine-store liveness probe to lightweight `pane.alive()`.
+
 ## [0.7.0] - 2026-12-31
 
 ### Fixed
@@ -139,7 +147,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Startup & split initial PTY grid sizing**: estimate exact initial PTY rows/cols and Retina device-pixel cell metrics from window/pane bounds + font shaping before spawning local and native SSH PTYs, and skip redundant Frame 1 `ClientMsg::Resize` / `SIGWINCH` signals to prevent zsh `PROMPT_SP` `%%` artifacts.
 
-[Unreleased]: https://github.com/netkn001/anterm/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/netkn001/anterm/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/netkn001/anterm/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/netkn001/anterm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/netkn001/anterm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/netkn001/anterm/compare/v0.6.1...v0.6.2
