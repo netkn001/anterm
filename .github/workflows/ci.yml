@@ -70,7 +70,9 @@ jobs:
           fi
 
       - name: Test headless crates
-        run: cargo test -p anterm-protocol -p anterm-i18n -p anterm-editor -p anterm-core -p anterm-client-core -p anterm-gateway -p anterm-mobile-ffi --lib
+        run: |
+          cargo test -p anterm-protocol -p anterm-i18n -p anterm-editor -p anterm-core -p anterm-client-core -p anterm-gateway -p anterm-mobile-ffi --lib
+          cargo test -p anterm-updater --bins
 
       - name: Cross-check mobile Rust core for iOS
         if: matrix.os == 'macos-latest'

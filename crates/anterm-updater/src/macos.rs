@@ -172,13 +172,16 @@ fn verify_update(
             .arg(replacement),
         "verifying the staged app's code signature",
     )?;
-    let current_requirement = signing_requirement(current)?;
-    let replacement_requirement = signing_requirement(replacement)?;
-    if current_requirement != replacement_requirement {
-        return Err(format!(
-            "the staged app has a different designated requirement: current \
-             {current_requirement:?}, staged {replacement_requirement:?}"
-        ));
+    let current_identity = signing_identity(current)?;
+    let replacement_identity = signing_identity(replacement)?;
+    if let Some(requirement) = verify_signing_lineage(&current_identity, &replacement_identity)? {
+        run_checked(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(format!("-R={requirement}"))
+                .arg(replacement),
+            "verifying the staged app satisfies the designated requirement",
+        )?;
     }
     Ok(())
 }
@@ -198,30 +201,96 @@ fn bundle_version(app: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The designated requirement out of what `codesign -d -r-` printed.
+#[derive(Debug, PartialEq, Eq)]
+enum SigningRequirement {
+    /// Explicit `designated => …` requirement on a certificate-signed bundle.
+    /// Must stay invariant across updates and be satisfied under `codesign -R`.
+    Designated(String),
+    /// Ad-hoc signature (`Signature=adhoc` or synthesized `# designated => …`),
+    /// whose implicit requirement is pinned to each build's own `cdhash`.
+    AdHoc,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SigningIdentity {
+    identifier: Option<String>,
+    requirement: SigningRequirement,
+}
+
+/// Parses the signing identity out of what `codesign -d -v -r-` printed.
 ///
 /// Split from the call below so the parse can be exercised without a
 /// bundle to point at — which is why nothing caught it reading the wrong
-/// stream. `codesign` writes the requirement to **stdout** and puts only
-/// the `-d` display header (`Executable=…`) on stderr, so a parse that
-/// read stderr could never match: every in-app update on macOS failed
-/// with "codesign did not report a designated requirement", on every
-/// build and every release, with nothing a user could do about it (#708).
+/// stream. `codesign` writes the requirement to **stdout** and puts the
+/// `-dv` metadata (`Executable=…`, `Identifier=…`, `Signature=adhoc`) on
+/// stderr. Both streams are scanned so a future stream shift cannot break
+/// verification (#708).
 ///
-/// Both streams are read, stdout first. Which stream carries which half is
-/// codesign's own business and has moved before; a requirement found
-/// anywhere in the output is the requirement, and the updater has no
-/// reason to be the stricter party about where it was printed.
-fn designated_requirement(stdout: &str, stderr: &str) -> Option<String> {
-    [stdout, stderr]
-        .into_iter()
-        .flat_map(str::lines)
-        .find_map(|line| line.strip_prefix("designated => ").map(str::to_string))
+/// For ad-hoc signed bundles (`--sign -`), `codesign` prints
+/// `Signature=adhoc` and prefixes the synthesized cdhash requirement with
+/// `# ` (`# designated => cdhash H"…"`). `Signature=adhoc` always takes
+/// precedence over an explicit `designated => …` line so an ad-hoc bundle
+/// signed with a custom `-r` cannot masquerade as certificate-signed.
+fn parse_signing_identity(stdout: &str, stderr: &str) -> Result<SigningIdentity, String> {
+    let mut identifier = None;
+    let mut is_adhoc = false;
+    let mut explicit_designated = None;
+    let mut implicit_designated = None;
+
+    for line in [stdout, stderr].into_iter().flat_map(str::lines) {
+        let trimmed = line.trim();
+        if identifier.is_none()
+            && let Some(id) = line.strip_prefix("Identifier=")
+        {
+            let id = id.trim();
+            if !id.is_empty() && id != "not set" {
+                identifier = Some(id.to_string());
+            }
+        }
+        if trimmed == "Signature=adhoc" {
+            is_adhoc = true;
+        }
+        if explicit_designated.is_none()
+            && let Some(req) = line.strip_prefix("designated => ")
+        {
+            let req = req.trim();
+            if !req.is_empty() {
+                explicit_designated = Some(req.to_string());
+            }
+        }
+        if implicit_designated.is_none()
+            && let Some(req) = line.strip_prefix("# designated => ")
+        {
+            let req = req.trim();
+            if !req.is_empty() {
+                implicit_designated = Some(req.to_string());
+            }
+        }
+    }
+
+    let requirement = if is_adhoc {
+        if implicit_designated.is_some() || explicit_designated.is_some() {
+            SigningRequirement::AdHoc
+        } else {
+            return Err("codesign did not report a designated requirement".to_string());
+        }
+    } else if let Some(req) = explicit_designated {
+        SigningRequirement::Designated(req)
+    } else if implicit_designated.is_some() {
+        SigningRequirement::AdHoc
+    } else {
+        return Err("codesign did not report a designated requirement".to_string());
+    };
+
+    Ok(SigningIdentity {
+        identifier,
+        requirement,
+    })
 }
 
-fn signing_requirement(app: &Path) -> Result<String, String> {
+fn signing_identity(app: &Path) -> Result<SigningIdentity, String> {
     let output = Command::new("/usr/bin/codesign")
-        .args(["-d", "-r-"])
+        .args(["-d", "-v", "-r-"])
         .arg(app)
         .output()
         .map_err(|error| {
@@ -237,11 +306,62 @@ fn signing_requirement(app: &Path) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    designated_requirement(
+    parse_signing_identity(
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
     )
-    .ok_or_else(|| "codesign did not report a designated requirement".to_string())
+}
+
+/// Checks whether `replacement` is an allowed successor to `current`, returning
+/// an optional explicit designated requirement that `codesign --verify -R=...`
+/// must evaluate against `replacement`.
+fn verify_signing_lineage(
+    current: &SigningIdentity,
+    replacement: &SigningIdentity,
+) -> Result<Option<String>, String> {
+    match (&current.requirement, &replacement.requirement) {
+        (SigningRequirement::Designated(cur_req), SigningRequirement::Designated(rep_req)) => {
+            if cur_req != rep_req {
+                return Err(format!(
+                    "the staged app has a different designated requirement: current \
+                     {cur_req:?}, staged {rep_req:?}"
+                ));
+            }
+            Ok(Some(cur_req.clone()))
+        }
+        (SigningRequirement::Designated(cur_req), SigningRequirement::AdHoc) => Err(format!(
+            "the staged app is ad-hoc signed, refusing to replace a certificate-signed \
+             app (current designated requirement: {cur_req:?})"
+        )),
+        (SigningRequirement::AdHoc, SigningRequirement::AdHoc) => {
+            match (current.identifier.as_deref(), replacement.identifier.as_deref()) {
+                (Some(cur_id), Some(rep_id)) if cur_id == rep_id => Ok(None),
+                (Some(cur_id), Some(rep_id)) => Err(format!(
+                    "the staged app has a different signing identifier: current {cur_id:?}, \
+                     staged {rep_id:?}"
+                )),
+                _ => Err(
+                    "codesign did not report a signing identifier for ad-hoc bundle \
+                     verification"
+                        .to_string(),
+                ),
+            }
+        }
+        (SigningRequirement::AdHoc, SigningRequirement::Designated(rep_req)) => {
+            match (current.identifier.as_deref(), replacement.identifier.as_deref()) {
+                (Some(cur_id), Some(rep_id)) if cur_id == rep_id => Ok(Some(rep_req.clone())),
+                (Some(cur_id), Some(rep_id)) => Err(format!(
+                    "the staged app has a different signing identifier: current {cur_id:?}, \
+                     staged {rep_id:?}"
+                )),
+                _ => Err(
+                    "codesign did not report a signing identifier for ad-hoc bundle \
+                     verification"
+                        .to_string(),
+                ),
+            }
+        }
+    }
 }
 
 fn replace_and_relaunch(
@@ -295,19 +415,25 @@ mod tests {
     #[test]
     fn the_designated_requirement_is_read_off_the_stream_codesign_uses() {
         let out = Command::new("/usr/bin/codesign")
-            .args(["-d", "-r-", "/bin/ls"])
+            .args(["-d", "-v", "-r-", "/bin/ls"])
             .output()
             .expect("codesign is part of macOS");
         assert!(out.status.success(), "codesign refused /bin/ls");
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let requirement = designated_requirement(&stdout, &stderr)
-            .expect("codesign reports a designated requirement for /bin/ls");
-        assert!(
-            requirement.contains("identifier"),
-            "a designated requirement names an identifier: {requirement:?}"
-        );
+        let identity = parse_signing_identity(&stdout, &stderr)
+            .expect("codesign reports a signing identity for /bin/ls");
+        assert_eq!(identity.identifier.as_deref(), Some("com.apple.ls"));
+        match identity.requirement {
+            SigningRequirement::Designated(requirement) => {
+                assert!(
+                    requirement.contains("identifier"),
+                    "a designated requirement names an identifier: {requirement:?}"
+                );
+            }
+            SigningRequirement::AdHoc => panic!("expected /bin/ls to be certificate-signed"),
+        }
 
         // Named rather than merely relied on: the updater used to read
         // only the stream that carries none of it.
@@ -322,12 +448,222 @@ mod tests {
     #[test]
     fn a_requirement_on_either_stream_is_found_and_neither_is_an_error() {
         let line = "designated => identifier \"com.example.app\" and anchor apple";
-        let want = Some("identifier \"com.example.app\" and anchor apple".to_string());
+        let want = Ok(SigningIdentity {
+            identifier: None,
+            requirement: SigningRequirement::Designated(
+                "identifier \"com.example.app\" and anchor apple".to_string(),
+            ),
+        });
 
-        assert_eq!(designated_requirement(line, "Executable=/x"), want);
-        assert_eq!(designated_requirement("Executable=/x", line), want);
-        assert_eq!(designated_requirement("Executable=/x", ""), None);
-        assert_eq!(designated_requirement("", ""), None);
+        assert_eq!(parse_signing_identity(line, "Executable=/x"), want);
+        assert_eq!(parse_signing_identity("Executable=/x", line), want);
+        assert!(parse_signing_identity("Executable=/x", "").is_err());
+        assert!(parse_signing_identity("", "").is_err());
+    }
+
+    #[test]
+    fn adhoc_signing_identity_is_parsed_across_streams_and_ignores_forged_explicit_requirement() {
+        let adhoc_req = "# designated => cdhash H\"a07e8b7c5bcecce3e51cec55187b176807df5a40\"";
+        let adhoc_meta = "Executable=/Applications/anterm.app/Contents/MacOS/anterm-app\n\
+                          Identifier=com.anterm.app\n\
+                          Signature=adhoc\n\
+                          TeamIdentifier=not set\n";
+        let want = Ok(SigningIdentity {
+            identifier: Some("com.anterm.app".to_string()),
+            requirement: SigningRequirement::AdHoc,
+        });
+
+        assert_eq!(parse_signing_identity(adhoc_req, adhoc_meta), want);
+        assert_eq!(parse_signing_identity(adhoc_meta, adhoc_req), want);
+
+        // Even if an ad-hoc signature carries a custom explicit `designated => ...`,
+        // `Signature=adhoc` must keep it classified as AdHoc.
+        let forged_req = "designated => identifier \"com.anterm.app\" and anchor apple";
+        assert_eq!(parse_signing_identity(forged_req, adhoc_meta), want);
+    }
+
+    #[test]
+    fn signing_lineage_enforces_transitions_across_adhoc_and_designated() {
+        let adhoc_anterm = SigningIdentity {
+            identifier: Some("com.anterm.app".to_string()),
+            requirement: SigningRequirement::AdHoc,
+        };
+        let adhoc_other = SigningIdentity {
+            identifier: Some("com.other.app".to_string()),
+            requirement: SigningRequirement::AdHoc,
+        };
+        let adhoc_missing_id = SigningIdentity {
+            identifier: None,
+            requirement: SigningRequirement::AdHoc,
+        };
+        let cert_a = SigningIdentity {
+            identifier: Some("com.anterm.app".to_string()),
+            requirement: SigningRequirement::Designated(
+                "identifier \"com.anterm.app\" and anchor apple generic".to_string(),
+            ),
+        };
+        let cert_b = SigningIdentity {
+            identifier: Some("com.anterm.app".to_string()),
+            requirement: SigningRequirement::Designated(
+                "identifier \"com.anterm.app\" and certificate leaf[subject.OU] = \"OTHER\""
+                    .to_string(),
+            ),
+        };
+        let cert_other_id = SigningIdentity {
+            identifier: Some("com.other.app".to_string()),
+            requirement: SigningRequirement::Designated(
+                "identifier \"com.other.app\" and anchor apple generic".to_string(),
+            ),
+        };
+
+        // AdHoc -> AdHoc
+        assert_eq!(verify_signing_lineage(&adhoc_anterm, &adhoc_anterm), Ok(None));
+        assert!(
+            verify_signing_lineage(&adhoc_anterm, &adhoc_other)
+                .unwrap_err()
+                .contains("different signing identifier")
+        );
+        assert!(
+            verify_signing_lineage(&adhoc_anterm, &adhoc_missing_id)
+                .unwrap_err()
+                .contains("did not report a signing identifier")
+        );
+        assert!(
+            verify_signing_lineage(&adhoc_missing_id, &adhoc_anterm)
+                .unwrap_err()
+                .contains("did not report a signing identifier")
+        );
+
+        // AdHoc -> Designated (upgrade path)
+        assert_eq!(
+            verify_signing_lineage(&adhoc_anterm, &cert_a),
+            Ok(Some(
+                "identifier \"com.anterm.app\" and anchor apple generic".to_string()
+            ))
+        );
+        assert!(
+            verify_signing_lineage(&adhoc_anterm, &cert_other_id)
+                .unwrap_err()
+                .contains("different signing identifier")
+        );
+
+        // Designated -> Designated
+        assert_eq!(
+            verify_signing_lineage(&cert_a, &cert_a),
+            Ok(Some(
+                "identifier \"com.anterm.app\" and anchor apple generic".to_string()
+            ))
+        );
+        assert!(
+            verify_signing_lineage(&cert_a, &cert_b)
+                .unwrap_err()
+                .contains("different designated requirement")
+        );
+
+        // Designated -> AdHoc (downgrade rejected)
+        assert!(
+            verify_signing_lineage(&cert_a, &adhoc_anterm)
+                .unwrap_err()
+                .contains("ad-hoc signed")
+        );
+    }
+
+    fn signed_adhoc_bundle(
+        path: &Path,
+        identifier: &str,
+        version: &str,
+        extra_sign_args: &[&str],
+    ) {
+        let macos = path.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        fs::copy(&exe, macos.join("anterm-app")).unwrap();
+        fs::copy(&exe, macos.join("anterm-updater")).unwrap();
+        fs::write(
+            path.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>anterm-app</string>
+    <key>CFBundleIdentifier</key>
+    <string>{identifier}</string>
+    <key>CFBundleName</key>
+    <string>anterm</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{version}</string>
+    <key>CFBundleVersion</key>
+    <string>{version}</string>
+</dict>
+</plist>
+"#
+            ),
+        )
+        .unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep"])
+            .args(extra_sign_args)
+            .args(["--sign", "-"])
+            .arg(path)
+            .status()
+            .expect("codesign is part of macOS");
+        assert!(status.success(), "codesign failed on {}", path.display());
+    }
+
+    #[test]
+    fn adhoc_signed_update_with_different_cdhash_verifies() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("current.app");
+        let replacement = root.path().join("replacement.app");
+        signed_adhoc_bundle(&current, "com.anterm.app", "0.5.0", &[]);
+        signed_adhoc_bundle(&replacement, "com.anterm.app", "0.6.2", &[]);
+
+        // Confirm the two builds genuinely have distinct ad-hoc cdhashes.
+        let cur_out = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(&current)
+            .output()
+            .unwrap();
+        let rep_out = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(&replacement)
+            .output()
+            .unwrap();
+        assert_ne!(cur_out.stdout, rep_out.stdout);
+
+        verify_update(&current, &replacement, "0.6.2").unwrap();
+    }
+
+    #[test]
+    fn adhoc_signed_update_rejects_mismatched_bundle_identifier() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("current.app");
+        let replacement = root.path().join("replacement.app");
+        signed_adhoc_bundle(&current, "com.anterm.app", "0.5.0", &[]);
+        signed_adhoc_bundle(&replacement, "com.other.app", "0.6.2", &[]);
+
+        let error = verify_update(&current, &replacement, "0.6.2").unwrap_err();
+        assert!(error.contains("different signing identifier"), "{error}");
+    }
+
+    #[test]
+    fn adhoc_bundle_with_explicit_requirement_cannot_masquerade_as_designated() {
+        let root = tempfile::tempdir().unwrap();
+        let forged = root.path().join("forged.app");
+        signed_adhoc_bundle(
+            &forged,
+            "com.anterm.app",
+            "0.6.2",
+            &["-r=designated => identifier \"com.anterm.app\" and anchor apple"],
+        );
+
+        let identity = signing_identity(&forged).unwrap();
+        assert_eq!(identity.identifier.as_deref(), Some("com.anterm.app"));
+        assert_eq!(identity.requirement, SigningRequirement::AdHoc);
     }
 
     fn bundle(path: &Path, marker: &str) {

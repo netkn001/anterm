@@ -198,6 +198,8 @@ EOF
             -srcfolder "$staging" \
             -ov -format UDZO \
             "$dmg"
+        rm -rf "$staging"
+        trap - RETURN
         checksum_files+=("$(basename "$dmg")")
     fi
 
@@ -210,6 +212,30 @@ EOF
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
         echo "==> Smoke check:"
         "$srv" --version
+        local verify_root
+        verify_root="$(mktemp -d)"
+        trap 'rm -rf "$verify_root"' RETURN
+        local baseline_app="$app"
+        if [[ "$SIGN_IDENTITY" == "-" ]]; then
+            # Simulate upgrading from a prior ad-hoc signed release whose
+            # version and cdhash differ from the newly packaged bundle.
+            baseline_app="$verify_root/previous-anterm.app"
+            cp -R "$app" "$baseline_app"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.0.0" \
+                "$baseline_app/Contents/Info.plist"
+            codesign --force --deep --sign - "$baseline_app"
+        fi
+        mkdir -p "$verify_root/stage"
+        "$BIN_DIR/anterm-updater" verify \
+            "$baseline_app" \
+            "$zip" \
+            "$OUT_DIR/checksums.txt" \
+            "$(basename "$zip")" \
+            "$verify_root/stage" \
+            "$VERSION"
+        rm -rf "$verify_root"
+        trap - RETURN
+        echo "  -> anterm-updater verify: OK"
     else
         echo "==> Skipping smoke check (cross-built $ARCH on $HOST_ARCH host)"
     fi
